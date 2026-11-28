@@ -260,20 +260,27 @@ public:
         beginTest("a_reader_never_sees_a_record_half_written");
         {
             // Every word of each record is the same rising count (its bits, so no float rounding hides a tear).
-            auto tap = std::make_unique<LiveTap>();
+            // Three times, a second each: records back to back, where nearly every read meets a store and gives up,
+            // then with a short and a longer wait between records, where many reads land whole and many are cut.
             constexpr std::size_t words = sizeof(LiveFrame) / sizeof(std::uint32_t);
+            for (const int spinsBetween : { 0, 40, 400 })
+            {
+            auto tap = std::make_unique<LiveTap>();
             std::atomic<bool> stop { false };
             std::atomic<std::uint64_t> written { 0 };
             std::thread writer([&]
             {
                 auto frame = std::make_unique<LiveFrame>();
                 auto* bytes = reinterpret_cast<unsigned char*>(frame.get());
+                std::atomic<int> spun { 0 };
                 for (std::uint32_t count = 1; ! stop.load(std::memory_order_relaxed); ++count)
                 {
                     for (std::size_t i = 0; i < words; ++i)
                         std::memcpy(bytes + i * sizeof(count), &count, sizeof(count));
                     tap->publish(*frame);
                     written.store(count, std::memory_order_relaxed);
+                    for (int s = 0; s < spinsBetween; ++s)
+                        spun.fetch_add(1, std::memory_order_relaxed); // a wait the compiler keeps
                 }
             });
 
@@ -307,13 +314,15 @@ public:
             }
             stop.store(true);
             writer.join();
-            logMessage("in a second: " + juce::String(static_cast<juce::int64>(written.load())) + " records published, "
+            logMessage("in a second, " + juce::String(spinsBetween) + " spins between records: "
+                       + juce::String(static_cast<juce::int64>(written.load())) + " published, "
                        + juce::String(reads) + " read whole, " + juce::String(empty) + " reads gave none (nothing new or three tries), "
                        + juce::String(torn) + " torn");
             // Published back to back, with no block's time between, most reads meet a store and give up after three tries.
             expect(reads >= 10, "the reader got records");
             expectEquals(static_cast<int>(torn), 0, "no record read holds two different numbers");
             expectEquals(static_cast<int>(backwards), 0, "the records come in order");
+            }
         }
 
         beginTest("publish_takes_little_time_and_never_allocates_or_waits");
