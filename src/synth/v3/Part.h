@@ -131,14 +131,21 @@ namespace coolsynth::synth::v3
 
         /** Writes (not adds) the part's host-rate output. Event offsets are relative to this call. `tapOut`, one per
             CircuitWatch light (null where a light is in the mix; null for none): the 808's drums on their own
-            outputs, written too, at the host's rate (CoolSynth's D343). */
+            outputs, written too, at the host's rate (CoolSynth's D343). `live`: a window wants this block's live
+            record, so the voices keep what each slot is given (LiveTap.h). */
         void render(float* left,
                     float* right,
                     int numSamples,
                     std::span<const EngineMidiEvent> events,
                     const PartSettings& settings,
                     const EngineTransportInfo& transport,
-                    float* const* tapOut = nullptr) noexcept;
+                    float* const* tapOut = nullptr,
+                    bool live = false) noexcept;
+
+        /** The live tap (LiveTap.h), after a render: the newest sounding voice's sources, slots, offsets, envelopes and
+            LFOs, or with none sounding the layer-wide sources and each slot's base values from `settings`; the global
+            LFOs' phases, the global envelope, the step and the voices sounding. Not the inserts or the peaks. */
+        void fillLive(LiveLayer& into, const PartSettings& settings) const noexcept;
 
         /** True once after an All Sound Off, so the engine clears its effect tails too. */
         [[nodiscard]] bool consumeSoundOff() noexcept

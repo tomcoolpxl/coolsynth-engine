@@ -341,6 +341,11 @@ namespace coolsynth::synth::v3
                            const EngineSettings& settings, const EngineTransportInfo& transport,
                            float fadeFrom, float fadeTo, StageTiming& slowest, float* const* tapOut) noexcept
     {
+        // The live tap (LiveTap.h): filled over this block and published at its end, only while a window wants it.
+        LiveFrame* const live = liveTap != nullptr && liveTap->wanted() ? &liveFrame : nullptr;
+        if (live != nullptr)
+            liveFrame = {};
+
         // The drums on their own outputs (CoolSynth's D343): layer A's lights given a tap.
         std::uint32_t separate = 0;
         if (tapOut != nullptr)
@@ -391,7 +396,7 @@ namespace coolsynth::synth::v3
             const bool tapped = p == 0 && separate != 0u;
             part.render(partBuffers[p].getWritePointer(0), partBuffers[p].getWritePointer(1), n,
                         std::span<const EngineMidiEvent>(partEvents[p].data(), static_cast<std::size_t>(partEventCount[p])), patch, transport,
-                        tapped ? tapOut : nullptr);
+                        tapped ? tapOut : nullptr, live != nullptr);
             int broken = scrubBroken(partBuffers[p].getWritePointer(0), partBuffers[p].getWritePointer(1), n);
             for (int l = 0; tapped && l < CircuitWatch::lightCount; ++l)
                 if (((separate >> l) & 1u) != 0u)
@@ -405,6 +410,9 @@ namespace coolsynth::synth::v3
             phraseStart = part.consumePhraseStart() || phraseStart;
             rendered[p] = true;
         }
+        if (live != nullptr)
+            for (std::size_t p = 0; p < held; ++p)
+                parts[p]->fillLive(live->layers[p], rendered[p] ? resolved[p] : settings.parts[p]);
 
         if (soundOff)
             clearEffects();
@@ -453,12 +461,18 @@ namespace coolsynth::synth::v3
             for (std::size_t slot = 0; unitShape.effects && slot < inserts[p].size(); ++slot)
             {
                 if (! routesMove)
+                {
                     inserts[p][slot].process(partAudio, withSpace(settings.inserts[p][slot], settings.space), beat);
+                    if (live != nullptr)
+                        live->layers[p].inserts[slot] = settings.inserts[p][slot].p;
+                }
                 else
                     runInSteps(partAudio, n, beat, [&](juce::AudioBuffer<float>& piece, float t, const InsertContext& at)
                     {
                         auto moved = settings.inserts[p][slot];
                         applyEffectRoutes(moved, false, static_cast<int>(slot), routes, between(sourcesBefore[p], after, t));
+                        if (live != nullptr)
+                            live->layers[p].inserts[slot] = moved.p; // the block's last step is the one kept
                         inserts[p][slot].process(piece, withSpace(moved, settings.space), at);
                     });
                 if (const int broken = scrubBroken(partAudio.getWritePointer(0), partAudio.getWritePointer(1), n); broken > 0)
@@ -470,6 +484,18 @@ namespace coolsynth::synth::v3
 
             const float* pl = partAudio.getReadPointer(0);
             const float* pr = partAudio.getReadPointer(1);
+            if (live != nullptr)
+            {
+                // The layer's peak as it leaves its inserts, before its level and pan.
+                float peakLeft = 0.0f, peakRight = 0.0f;
+                for (int i = 0; i < n; ++i)
+                {
+                    peakLeft = std::max(peakLeft, std::abs(pl[i]));
+                    peakRight = std::max(peakRight, std::abs(pr[i]));
+                }
+                live->layers[p].peakLeft = peakLeft;
+                live->layers[p].peakRight = peakRight;
+            }
             const bool dry = from.anyDry() || target.anyDry();
             if (dry && ! dryUsed)
             {
@@ -530,7 +556,11 @@ namespace coolsynth::synth::v3
         {
             const StageClock masterClock { slowest, 10 + static_cast<int>(slot) };
             if (! masterRoutesMove)
+            {
                 (*masterSlots)[slot].process(stereo, withSpace(settings.master[slot], settings.space), beat);
+                if (live != nullptr)
+                    live->master[slot] = settings.master[slot].p;
+            }
             else
                 runInSteps(stereo, n, beat, [&](juce::AudioBuffer<float>& piece, float t, const InsertContext& at)
                 {
@@ -538,6 +568,8 @@ namespace coolsynth::synth::v3
                     for (std::size_t p = 0; p < held; ++p)
                         applyEffectRoutes(moved, true, static_cast<int>(slot), settings.parts[p].effectRoutes,
                                           between(sourcesBefore[p], parts[p]->effectSources(), t));
+                    if (live != nullptr)
+                        live->master[slot] = moved.p; // the block's last step is the one kept
                     (*masterSlots)[slot].process(piece, withSpace(moved, settings.space), at);
                 });
             if (const int broken = scrubBroken(l, r, n); broken > 0)
@@ -582,6 +614,22 @@ namespace coolsynth::synth::v3
                 tap[i] = tap[i] * g * tapFade;
             }
         }
+        if (live != nullptr)
+        {
+            // The sound's peak as it goes into the engine's sum, left and right: from a copy of the gain's ramp, as the
+            // taps above, so the mix below moves it on as ever.
+            auto gain = masterGain;
+            float liveFade = fadeFrom, peakLeft = 0.0f, peakRight = 0.0f;
+            for (int i = 0; i < n; ++i)
+            {
+                const float g = gain.getNextValue();
+                liveFade += fadeStep;
+                peakLeft = std::max(peakLeft, std::abs(l[i] * g * liveFade));
+                peakRight = std::max(peakRight, std::abs(r[i] * g * liveFade));
+            }
+            live->peakLeft = peakLeft;
+            live->peakRight = peakRight;
+        }
         float fade = fadeFrom;
         float blockPeak = 0.0f;
         for (int i = 0; i < n; ++i)
@@ -594,5 +642,7 @@ namespace coolsynth::synth::v3
             sumRight[i] += b * fade;
         }
         peak = blockPeak;
+        if (live != nullptr)
+            liveTap->publish(*live);
     }
 }

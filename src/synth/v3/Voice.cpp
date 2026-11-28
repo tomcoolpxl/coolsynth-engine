@@ -637,6 +637,8 @@ namespace coolsynth::synth::v3
             SlotOffsets offsets = matrixOffsets.generators[i];
             offsets.pan += note.pan + matrixOffsets.pan;
             SlotParams params = buildSlotParams(g.slot.descriptor(), g.base, offsets);
+            if (globals.live)
+                keepLiveSlot(liveSlots[i], params);
             params.frequencyHz = dsp::pitchToHz((gs.keyTrack ? pitch : 60.0f) + params.pitchSemitones);
             params.combine = i == 0 ? Combine::off : gs.combine;
             params.userSound = gs.userSound;
@@ -703,6 +705,8 @@ namespace coolsynth::synth::v3
             if (const int type = settings.processors[j].type; type == processorType::ladder || type == processorType::svf)
                 offsets.p[0] += brightness;
             SlotParams params = buildSlotParams(p.slot.descriptor(), p.base, offsets);
+            if (globals.live)
+                keepLiveSlot(liveSlots[generators.size() + j], params);
             params.frequencyHz = noteHz;
             params.modulator = generators.back().slot.link().signal; // generator 3, for a filter that it shakes
             p.slot.process(mixL, mixR, n, params);
@@ -747,6 +751,25 @@ namespace coolsynth::synth::v3
             }
         }
         lastSubBlockPeak = peak;
+    }
+
+    void Voice::fillLive(LiveLayer& into) const noexcept
+    {
+        static_assert(std::tuple_size_v<decltype(LiveLayer::sources)> == static_cast<std::size_t>(ModSources::count));
+        into.sources = sources.values;
+        into.slots = liveSlots;
+        into.pitchSemitones = matrixOffsets.pitchSemitones;
+        into.loudness = matrixOffsets.vca;
+        into.pan = matrixOffsets.pan;
+        into.lfoRateOctaves = matrixOffsets.lfoRateOctaves;
+        into.envelopeTimeOctaves = matrixOffsets.envelopeTimeOctaves;
+        for (std::size_t k = 0; k < envelopes.size(); ++k)
+        {
+            into.envelopeLevel[k] = envelopes[k].getValue();
+            into.envelopeStage[k] = static_cast<std::int32_t>(envelopes[k].getStage());
+        }
+        for (std::size_t k = 0; k < lfos.size(); ++k)
+            into.lfoPhase[k] = static_cast<float>(lfos[k].phaseForTesting());
     }
 
     void Voice::advancePitch(int n, const VoiceSettings& settings) noexcept

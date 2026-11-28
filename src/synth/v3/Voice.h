@@ -13,6 +13,7 @@
 #include "CircuitWatch.h"
 #include "Envelope.h"
 #include "LiveBuffer.h"
+#include "LiveTap.h"
 #include "Fm4Generator.h"
 #include "FmGenerator.h"
 #include "GrainGenerator.h"
@@ -199,7 +200,19 @@ namespace coolsynth::synth::v3
         int frameCount = 0;
         std::uint32_t* takeTurn = nullptr;   // the part's count of takes played: each part its own, no global (D162)
         CircuitWatch* watch = nullptr;       // the app's watch on the 808's circuits, or none (CoolSynth's D313)
+        bool live = false;                   // a window wants this block's live record: keep what each slot is given (LiveTap.h)
     };
+
+    /** The live tap's copy of what a module is given. */
+    inline void keepLiveSlot(LiveSlot& into, const SlotParams& params) noexcept
+    {
+        static_assert(std::tuple_size_v<decltype(LiveSlot::value)> == maxSlotParameters);
+        into.value = params.p;
+        into.level = params.level;
+        into.pan = params.pan;
+        into.pitch = params.pitchSemitones;
+        into.amount = params.combineAmount;
+    }
 
     struct NoteStart
     {
@@ -279,6 +292,9 @@ namespace coolsynth::synth::v3
         [[nodiscard]] bool isStealing() const noexcept { return stealRemaining > 0; }
         [[nodiscard]] int currentNote() const noexcept { return pending ? pendingNote.note : note.note; }
         [[nodiscard]] float ampLevel() const noexcept { return envelopes[0].getValue(); }
+        /** The live tap (LiveTap.h): this voice's sources, its slots as given in its last sub-block (kept while
+            VoiceGlobals::live is on), its own offsets, its envelopes and its LFOs. */
+        void fillLive(LiveLayer& into) const noexcept;
 
         [[nodiscard]] const ModSources& sourcesForTesting() const noexcept { return sources; }
         [[nodiscard]] float pitchForTesting() const noexcept { return currentPitch; }
@@ -338,6 +354,7 @@ namespace coolsynth::synth::v3
         // voice's sum of them at their levels. On the heap, from prepare: a voice is kept in an array.
         std::vector<float> tapMemory;
         ModSources sources;
+        std::array<LiveSlot, generatorSlotCount + processorSlotCount> liveSlots {}; // what each slot was given, while live
 
         NoteStart note, pendingNote;
         /** The kit's strikes that came while a note waited to start, played right after it starts (D252). */

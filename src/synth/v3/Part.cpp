@@ -211,6 +211,63 @@ namespace coolsynth::synth::v3
             globalEnvelope.noteOff();
     }
 
+    void Part::fillLive(LiveLayer& into, const PartSettings& settings) const noexcept
+    {
+        // The newest sounding voice: the active one that last started a note.
+        int newest = -1;
+        int sounding = 0;
+        for (std::size_t i = 0; i < voices.size(); ++i)
+        {
+            if (! voices[i].isActive())
+                continue;
+            ++sounding;
+            if (newest < 0 || state[i].order > state[static_cast<std::size_t>(newest)].order)
+                newest = static_cast<int>(i);
+        }
+        if (newest >= 0)
+            voices[static_cast<std::size_t>(newest)].fillLive(into);
+        else
+        {
+            // None sounds: the layer-wide sources, and what each slot would be given with no modulation.
+            into.sources = effectSourceValues.values;
+            const auto baseOf = [](const ModuleDescriptor& d, const SlotBase& base)
+            {
+                LiveSlot slot;
+                keepLiveSlot(slot, buildSlotParams(d, base, SlotOffsets {}));
+                return slot;
+            };
+            for (std::size_t i = 0; i < settings.voice.generators.size(); ++i)
+            {
+                const auto& s = settings.voice.generators[i];
+                SlotBase base;
+                for (int k = 0; k < maxSlotParameters; ++k)
+                    base.setTarget(k, s.p[static_cast<std::size_t>(k)]);
+                base.setLevelTarget(s.level);
+                base.setPanTarget(s.pan);
+                base.setPitchTarget(s.pitchSemitones);
+                base.setAmountTarget(s.combineAmount);
+                base.snapToTargets();
+                into.slots[i] = baseOf(GeneratorSlot::typeTable().descriptor(std::clamp(s.type, 0, GeneratorSlot::typeCount - 1)), base);
+            }
+            for (std::size_t j = 0; j < settings.voice.processors.size(); ++j)
+            {
+                const auto& s = settings.voice.processors[j];
+                SlotBase base;
+                for (int k = 0; k < maxSlotParameters; ++k)
+                    base.setTarget(k, s.p[static_cast<std::size_t>(k)]);
+                base.snapToTargets();
+                into.slots[settings.voice.generators.size() + j]
+                    = baseOf(ProcessorSlot::typeTable().descriptor(std::clamp(s.type, 0, ProcessorSlot::typeCount - 1)), base);
+            }
+        }
+        for (std::size_t k = 0; k < globalLfos.size(); ++k)
+            into.globalLfoPhase[k] = static_cast<float>(globalLfos[k].phaseForTesting());
+        into.globalEnvelope = globalEnvelope.getValue();
+        const int length = std::clamp(settings.step.length, 1, stepCount);
+        into.stepPosition = static_cast<std::int32_t>(static_cast<long long>(std::floor(stepModulator.positionForTesting())) % length);
+        into.voices = sounding;
+    }
+
     int Part::activeVoiceCountForTesting() const noexcept
     {
         int count = 0;
@@ -225,8 +282,10 @@ namespace coolsynth::synth::v3
                       std::span<const EngineMidiEvent> events,
                       const PartSettings& settings,
                       const EngineTransportInfo& transport,
-                      float* const* tapOut) noexcept
+                      float* const* tapOut,
+                      bool live) noexcept
     {
+        globals.live = live; // the live tap (LiveTap.h): the voices keep what each slot is given
         // The drums on their own outputs (CoolSynth's D343): the lights given a tap. A light given one anew starts its
         // decimator from silence, as what it held is from long ago.
         std::uint32_t separate = 0;

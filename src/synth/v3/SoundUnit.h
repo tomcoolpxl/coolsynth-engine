@@ -102,6 +102,9 @@ namespace coolsynth::synth::v3
                 if (p != nullptr)
                     p->setCircuitWatch(w);
         }
+        /** The live tap (LiveTap.h): the engine gives it to the unit playing the sound being played, and null to the
+            others. A unit that has it and finds it wanted fills its record over the block and publishes it at the end. */
+        void setLiveTap(LiveTap* t) noexcept { liveTap = t; }
         /** Silent and idle at once: voices, held keys, effect tails, the mix's and the master gain's ramps. */
         void panic() noexcept;
         /** Every random number of the sound back to where prepare left it, the beat count at 0: a defined start (D222). */
@@ -210,5 +213,17 @@ namespace coolsynth::synth::v3
         double hostRate = 48000.0;
         double freeBeats = 0.0; // the beat count while no host position drives it
         std::array<int, partCount> limitsNow {}; // each layer's voices after the cap, 0 when not playing
+
+        LiveTap* liveTap = nullptr; // the app's, while this unit plays the sound being played (LiveTap.h)
+        LiveFrame liveFrame {};     // filled over a block while the tap is wanted, then published
+        static_assert(std::tuple_size_v<decltype(LiveFrame::layers)> == partCount
+                      && std::tuple_size_v<decltype(LiveLayer::slots)> == generatorSlotCount + processorSlotCount
+                      && std::tuple_size_v<decltype(LiveLayer::inserts)> == insertSlotCount
+                      && std::tuple_size_v<decltype(LiveFrame::master)> == masterSlotCount
+                      && std::tuple_size_v<decltype(LiveLayer::envelopeLevel)> == envelopeCount
+                      && std::tuple_size_v<decltype(LiveLayer::lfoPhase)> == localLfoCount
+                      && std::tuple_size_v<decltype(LiveLayer::globalLfoPhase)> == globalLfoCount
+                      && std::tuple_size_v<decltype(LiveFrame::master)::value_type> == maxSlotParameters,
+                      "the live record has the engine's shape");
     };
 }

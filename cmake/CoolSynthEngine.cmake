@@ -98,6 +98,7 @@ if(BUILD_TESTING AND COOLSYNTH_ENGINE_TESTS)
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3GeneratorTests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3KickTests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3LiveGrainTests.cpp"
+            "${COOLSYNTH_ENGINE_ROOT}/tests/V3LiveTapTests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3ModalTests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3ModulationTests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3ModuleCostReport.cpp"

@@ -461,6 +461,13 @@ namespace coolsynth::synth::v3
         const int n = buffer.getNumSamples();
         slowest = {};
         followSoundChange(settings);
+        // The live tap goes with the sound being played (LiveTap.h): only that unit publishes.
+        if (liveTap != nullptr && liveHolder != current)
+        {
+            units[static_cast<std::size_t>(liveHolder)]->setLiveTap(nullptr);
+            units[static_cast<std::size_t>(current)]->setLiveTap(liveTap);
+            liveHolder = current;
+        }
         routeEvents(events);
 
         // Short of time: the oldest earlier sound gives way, as on the Kronos. With none left and a dropout near, the

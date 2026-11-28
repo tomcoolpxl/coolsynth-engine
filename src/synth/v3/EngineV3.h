@@ -67,6 +67,18 @@ namespace coolsynth::synth::v3
                 if (u != nullptr)
                     u->setCircuitWatch(w);
         }
+        /** Where the engine publishes its live record once per block while a window wants it (LiveTap.h); null, the
+            default, for none. Only the unit playing the sound being played has it; when that unit changes, the tap goes
+            with it at the block's start. Set it before playing; the tap outlives the engine's use of it. */
+        void setLiveTap(LiveTap* t) noexcept
+        {
+            for (auto& u : units)
+                if (u != nullptr)
+                    u->setLiveTap(nullptr);
+            liveTap = t;
+            liveHolder = current;
+            units[static_cast<std::size_t>(current)]->setLiveTap(t);
+        }
         void releaseResources() noexcept {}
         /**
             `tapOut`: the 808's drums on their own outputs (CoolSynth's D343), CircuitWatch::lightCount mono buffers
@@ -177,6 +189,8 @@ namespace coolsynth::synth::v3
 
         EngineShape engineShape;
         CircuitWatch* watch = nullptr; // the app's, for the drums it separates (D343)
+        LiveTap* liveTap = nullptr;    // the app's live tap (LiveTap.h), or none
+        int liveHolder = 0;            // the unit that has it
         bool oversampling = true;
         int unitsHeld = unitCount; // 1 without earlier sounds: the other units are then null and stay idle
         std::array<std::unique_ptr<SoundUnit>, unitCount> units;
