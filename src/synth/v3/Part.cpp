@@ -555,7 +555,7 @@ namespace coolsynth::synth::v3
             LfoClock frameClock = clock;
             frameClock.ppq += static_cast<double>(f * Voice::maxSubBlock) * ppqPerVoiceSample;
             auto& frame = frames[static_cast<std::size_t>(f)];
-            // Order as in trackedGlobalSources: GLFO1, GLFO2, GENV, STEP, CHAOS, MACRO1..4.
+            // Order as in trackedGlobalSources: GLFO1, GLFO2, GENV, STEP, CHAOS, MACRO1..8.
             frame.values[0] = globalLfos[0].advance(samples, settings.globalLfos[0], frameClock);
             frame.values[1] = globalLfos[1].advance(samples, settings.globalLfos[1], frameClock);
             frame.values[2] = globalEnvelope.getValue();

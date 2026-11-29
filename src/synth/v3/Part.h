@@ -53,7 +53,15 @@ namespace coolsynth::synth::v3
     enum class KeyPriority : int { last = 0, low, high };
     /** When the global envelope starts: at the first key of a phrase (none other held), or at every key. */
     enum class GenvTrigger : int { firstNote = 0, everyNote };
-    inline constexpr int macroCount = 4;
+    /** The sound's macros (CoolSynth's D375, D380): one set of 8 for the whole sound. The app gives both parts the same
+        8 values; each part smooths and reads its copy as before. */
+    inline constexpr int macroCount = 8;
+    /** The ModSource of macro `index` (0 to macroCount - 1): 1 to 4 sit after Step, 5 to 8 after Chaos. */
+    [[nodiscard]] inline constexpr ModSource macroSource(int index) noexcept
+    {
+        return index < 4 ? static_cast<ModSource>(static_cast<int>(ModSource::macro1) + index)
+                         : static_cast<ModSource>(static_cast<int>(ModSource::macro5) + index - 4);
+    }
 
     /** How the two layers share the keys (D190): both on every key, by key (A low, B high, by each layer's key
         range), or by velocity (soft A, hard B, with a crossfade). A layer with every slot Off is left out. */

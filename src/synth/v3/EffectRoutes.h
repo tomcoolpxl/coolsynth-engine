@@ -50,6 +50,7 @@ namespace coolsynth::synth::v3
         {
             case ModSource::glfo1: case ModSource::glfo2: case ModSource::genv: case ModSource::step: case ModSource::chaos:
             case ModSource::macro1: case ModSource::macro2: case ModSource::macro3: case ModSource::macro4:
+            case ModSource::macro5: case ModSource::macro6: case ModSource::macro7: case ModSource::macro8:
             case ModSource::wheel: case ModSource::bend: case ModSource::aftertouch: case ModSource::expression:
                 return true;
             default:

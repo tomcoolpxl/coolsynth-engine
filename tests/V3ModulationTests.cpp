@@ -163,6 +163,13 @@ public:
             expectEquals(sources.get(ModSource::velocity), 0.9f);
             expectEquals(sources.get(ModSource::none), 0.0f);
             expectEquals(ModSources::count, static_cast<int>(ModSource::count));
+            // Macros 5 to 8 came after Chaos (CoolSynth's D375): every number saved before keeps its meaning.
+            expectEquals(static_cast<int>(ModSource::macro1), 18);
+            expectEquals(static_cast<int>(ModSource::macro4), 21);
+            expectEquals(static_cast<int>(ModSource::chaos), 25);
+            expectEquals(static_cast<int>(ModSource::macro5), 26);
+            expectEquals(static_cast<int>(ModSource::macro8), 29);
+            expectEquals(ModSources::count, 30);
             sources.clear();
             expectEquals(sources.get(ModSource::lfo1), 0.0f);
         }

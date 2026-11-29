@@ -48,6 +48,10 @@ namespace coolsynth::synth::v3
         bend,
         expression,
         chaos,
+        macro5, // 5 to 8 after the rest (CoolSynth's D375), so every number saved before keeps its meaning
+        macro6,
+        macro7,
+        macro8,
         count
     };
 

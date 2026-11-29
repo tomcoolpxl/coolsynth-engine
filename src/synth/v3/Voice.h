@@ -138,9 +138,11 @@ namespace coolsynth::synth::v3
         Global sources that move inside a block. The part computes one frame of them for every
         voice sub-block of a render call, so a global LFO is as smooth as a local one.
     */
-    inline constexpr std::array<ModSource, 9> trackedGlobalSources { ModSource::glfo1, ModSource::glfo2, ModSource::genv,
-                                                                     ModSource::step, ModSource::chaos, ModSource::macro1,
-                                                                     ModSource::macro2, ModSource::macro3, ModSource::macro4 };
+    inline constexpr std::array<ModSource, 13> trackedGlobalSources { ModSource::glfo1, ModSource::glfo2, ModSource::genv,
+                                                                      ModSource::step, ModSource::chaos, ModSource::macro1,
+                                                                      ModSource::macro2, ModSource::macro3, ModSource::macro4,
+                                                                      ModSource::macro5, ModSource::macro6, ModSource::macro7,
+                                                                      ModSource::macro8 };
 
     struct GlobalFrame
     {

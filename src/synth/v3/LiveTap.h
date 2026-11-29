@@ -32,7 +32,7 @@ namespace coolsynth::synth::v3
 
     struct LiveLayer
     {
-        std::array<float, 26> sources {};          // ModSources of the newest sounding voice; the layer-wide ones when none sounds
+        std::array<float, 30> sources {};          // ModSources of the newest sounding voice; the layer-wide ones when none sounds
         std::array<LiveSlot, 6> slots {};          // G1 G2 G3 P1 P2 P3: what each module was given in the block's last sub-block
         float pitchSemitones = 0.0f, loudness = 0.0f, pan = 0.0f; // the voice's own offsets
         std::array<float, 2> lfoRateOctaves {};

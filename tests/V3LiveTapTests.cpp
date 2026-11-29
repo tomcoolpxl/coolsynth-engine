@@ -362,3 +362,119 @@ public:
 };
 
 static V3LiveTapTests v3LiveTapTests;
+
+/*
+    The sound's 8 macros (CoolSynth's D375, D380): both parts are given the same 8, and each part's voices, inserts and
+    effect routes read every one of them as they read the first four: the tracked sources, the frame slots, the live
+    record and the part-wide sources of the effect routes. A class of its own: many engines on one runTest's stack
+    overflow it in MSVC Debug.
+*/
+class V3EightMacrosTests final : public juce::UnitTest
+{
+public:
+    V3EightMacrosTests() : juce::UnitTest("V3 eight macros", "V3") {}
+
+    void runTest() override
+    {
+        beginTest("the_eight_macros_are_their_mod_sources_and_all_are_part_wide");
+        {
+            const ModSource expected[] = { ModSource::macro1, ModSource::macro2, ModSource::macro3, ModSource::macro4,
+                                           ModSource::macro5, ModSource::macro6, ModSource::macro7, ModSource::macro8 };
+            expectEquals(macroCount, 8);
+            for (int k = 0; k < macroCount; ++k)
+            {
+                expect(macroSource(k) == expected[k], "macro " + juce::String(k + 1));
+                expect(isPartWideSource(macroSource(k)), "an effect may follow macro " + juce::String(k + 1));
+            }
+            expectEquals(static_cast<int>(LiveLayer {}.sources.size()), ModSources::count);
+        }
+
+        beginTest("each_macro_moves_both_parts_voices_and_inserts");
+        {
+            constexpr float macro = 0.4f, routeAmount = 0.5f, insertAmount = 0.25f;
+            const auto& cutoff = LadderProcessor::descriptor().params[LadderProcessor::cutoff];
+            const auto& drive = insertDescriptor(insertType::drive).params[0];
+            for (int k = 0; k < macroCount; ++k)
+            {
+                auto engine = std::make_unique<EngineV3>();
+                engine->prepare(kRate, kBlock, 2);
+                auto tap = std::make_unique<LiveTap>();
+                engine->setLiveTap(tap.get());
+                tap->setWanted(true);
+
+                EngineSettings settings;
+                for (int p = 0; p < partCount; ++p)
+                {
+                    auto& part = settings.parts[static_cast<std::size_t>(p)];
+                    part = ladderPart(p == 0 ? Wave::saw : Wave::pulse);
+                    part.voice.matrix.add({ macroSource(k), modDestination::processorParameter(0, LadderProcessor::cutoff), routeAmount });
+                    part.effectRoutes[0] = { macroSource(k), effectDestination::insert(0, 0), insertAmount };
+                    part.macros[static_cast<std::size_t>(k)] = macro; // the sound's value, the same for both
+                    settings.inserts[static_cast<std::size_t>(p)][0] = InsertSettings::of(insertType::drive);
+                }
+
+                auto frame = std::make_unique<LiveFrame>();
+                juce::AudioBuffer<float> buffer(2, kBlock);
+                for (int b = 0; b < 40; ++b)
+                {
+                    buffer.clear();
+                    engine->render(buffer, b == 0 ? std::vector<EngineMidiEvent> { note(Type::noteOn, 60) } : std::vector<EngineMidiEvent> {},
+                                   settings);
+                    (void) tap->read(*frame);
+                }
+
+                const juce::String which = "macro " + juce::String(k + 1);
+                for (int p = 0; p < partCount; ++p)
+                {
+                    const auto& layer = frame->layers[static_cast<std::size_t>(p)];
+                    const juce::String where = which + ", layer " + juce::String(p == 0 ? "A" : "B");
+                    for (int other = 0; other < macroCount; ++other)
+                        expectWithinAbsoluteError(layer.sources[static_cast<std::size_t>(macroSource(other))], other == k ? macro : 0.0f,
+                                                  1.0e-3f, where + ": macro " + juce::String(other + 1) + "'s value");
+                    const float given = layer.slots[3].value[LadderProcessor::cutoff];
+                    const float wanted = descriptorToUnits(cutoff, 0.3f + routeAmount * macro);
+                    expectWithinAbsoluteError(given, wanted, wanted * 2.0e-3f, where + ": P1's cutoff");
+                    const float base = settings.inserts[static_cast<std::size_t>(p)][0].p[0];
+                    expectWithinAbsoluteError(layer.inserts[0][0], drive.modulatable ? std::clamp(base + insertAmount * macro, 0.0f, 1.0f) : base,
+                                              1.0e-3f, where + ": I1's first setting");
+                }
+            }
+        }
+
+        beginTest("a_route_on_macro_8_at_0_changes_no_sample");
+        {
+            const auto render = [](bool routed)
+            {
+                auto engine = std::make_unique<EngineV3>();
+                engine->prepare(kRate, kBlock, 2);
+                EngineSettings settings;
+                settings.parts[0] = ladderPart(Wave::saw);
+                settings.inserts[0][0] = InsertSettings::of(insertType::drive);
+                if (routed)
+                {
+                    settings.parts[0].voice.matrix.add({ ModSource::macro8, modDestination::processorParameter(0, LadderProcessor::cutoff), 0.7f });
+                    settings.parts[0].effectRoutes[0] = { ModSource::macro8, effectDestination::insert(0, 0), 0.5f };
+                }
+                std::vector<float> out;
+                juce::AudioBuffer<float> buffer(2, kBlock);
+                for (int b = 0; b < 60; ++b)
+                {
+                    buffer.clear();
+                    engine->render(buffer, b == 0 ? std::vector<EngineMidiEvent> { note(Type::noteOn, 57) } : std::vector<EngineMidiEvent> {},
+                                   settings);
+                    out.insert(out.end(), buffer.getReadPointer(0), buffer.getReadPointer(0) + kBlock);
+                }
+                return out;
+            };
+            const auto without = render(false);
+            const auto idle = render(true);
+            float peak = 0.0f;
+            for (const float s : without)
+                peak = std::max(peak, std::abs(s));
+            expect(peak > 0.05f, "it plays");
+            expect(without == idle, "the same samples");
+        }
+    }
+};
+
+static V3EightMacrosTests v3EightMacrosTests;
