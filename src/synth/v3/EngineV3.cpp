@@ -547,12 +547,30 @@ namespace coolsynth::synth::v3
         }
 
         // The soft clip is the main's alone: a drum on its own output (D343) leaves as the unit wrote it.
+        const int clippedBefore = clippedSamples;
         for (int i = 0; i < n; ++i)
         {
             clippedSamples += (std::abs(sl[i]) > 0.8f ? 1 : 0) + (std::abs(sr[i]) > 0.8f ? 1 : 0);
             sl[i] = softClip(sl[i]);
             sr[i] = softClip(sr[i]);
         }
+
+        // The live record, filled by the sound being played, finished here with what really leaves: the sum of every
+        // sounding unit after the clip (CoolSynth's D382). Published from this thread alone, once a block.
+        if (liveTap != nullptr)
+            if (auto* live = units[static_cast<std::size_t>(current)]->filledLiveFrame(); live != nullptr)
+            {
+                float peakLeft = 0.0f, peakRight = 0.0f;
+                for (int i = 0; i < n; ++i)
+                {
+                    peakLeft = std::max(peakLeft, std::abs(sl[i]));
+                    peakRight = std::max(peakRight, std::abs(sr[i]));
+                }
+                live->outputPeakLeft = peakLeft;
+                live->outputPeakRight = peakRight;
+                live->outputClipped = clippedSamples != clippedBefore ? 1 : 0;
+                liveTap->publish(*live);
+            }
 
         const int channels = buffer.getNumChannels();
         if (channels == 1)

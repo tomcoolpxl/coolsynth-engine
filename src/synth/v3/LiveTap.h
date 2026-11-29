@@ -9,8 +9,9 @@
 
 /*
     The live tap (CoolSynth's D375, interface package WP02): the one way values cross from the sound to the screen. A
-    small record of what the engine just did, published once per block by the one thread that rendered the playing
-    sound, and copied by a window without ever making that thread wait.
+    small record of what the engine just did, filled by the unit playing the sound being played and published once per
+    block by the engine after its sum and soft clip (CoolSynth's D382), on the thread that called the engine's render;
+    copied by a window without ever making that thread wait.
 
     The record is plain numbers only (floats and 32-bit integers), so it is stored word by word. The lock is a sequence
     lock for one writer, after crill's seqlock_object (https://github.com/crill-dev/crill): the writer raises a counter
@@ -42,7 +43,7 @@ namespace coolsynth::synth::v3
         std::array<float, 2> lfoPhase {}, globalLfoPhase {};
         float globalEnvelope = 0.0f;
         std::int32_t stepPosition = 0;
-        std::array<std::array<float, 12>, 6> inserts {}; // each insert's values after the effect routes, last step of the block
+        std::array<std::array<float, 12>, 6> inserts {}; // each insert's values as processed: after the effect routes and Space, last step of the block
         std::int32_t voices = 0;
         float peakLeft = 0.0f, peakRight = 0.0f;
     };
@@ -50,8 +51,13 @@ namespace coolsynth::synth::v3
     struct LiveFrame
     {
         std::array<LiveLayer, 2> layers {};
-        std::array<std::array<float, 12>, 6> master {}; // each master effect's values after the effect routes
-        float peakLeft = 0.0f, peakRight = 0.0f;
+        std::array<std::array<float, 12>, 6> master {}; // each master effect's values as processed: after the effect routes and Space
+        float peakLeft = 0.0f, peakRight = 0.0f; // the playing sound alone, as it goes into the engine's sum
+        // The main output (CoolSynth's D382): every sounding unit summed, earlier sounds' tails included, after the soft
+        // clip; and 1 when the clip worked in the block (a sample above its threshold), else 0. A drum on its own output
+        // (D343) is not in it.
+        float outputPeakLeft = 0.0f, outputPeakRight = 0.0f;
+        std::int32_t outputClipped = 0;
     };
 
     static_assert(std::is_trivially_copyable_v<LiveFrame>, "the record is copied word by word");
@@ -65,8 +71,8 @@ namespace coolsynth::synth::v3
         /** The engine, once per block: is anyone looking? One relaxed load. */
         [[nodiscard]] bool wanted() const noexcept { return wantedFlag.load(std::memory_order_relaxed); }
 
-        /** The engine, at the end of a block, from the one thread that rendered the playing sound. Never waits, never
-            allocates. */
+        /** The engine, at the end of a block, after its sum and soft clip, from the thread that called its render. Never
+            waits, never allocates. */
         void publish(const LiveFrame& frame) noexcept
         {
             const auto before = sequence.load(std::memory_order_relaxed);

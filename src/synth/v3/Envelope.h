@@ -36,6 +36,7 @@ namespace coolsynth::synth::v3
             float releaseCurve = -0.6f;
             float velocitySensitivity = 0.0f; // 0: peak 1 always; 1: peak equals velocity
             float keyTimeTracking = 0.0f;     // 1: every time halves per octave above C4
+            float times = 1.0f;               // Times (CoolSynth's D382): a factor on every time at once, from a note's start
             bool loop = false;
             bool oneShot = false;
 
@@ -67,6 +68,7 @@ namespace coolsynth::synth::v3
             parameters.releaseCurve = std::clamp(p.releaseCurve, -1.0f, 1.0f);
             parameters.velocitySensitivity = std::clamp(p.velocitySensitivity, 0.0f, 1.0f);
             parameters.keyTimeTracking = std::clamp(p.keyTimeTracking, 0.0f, 1.0f);
+            parameters.times = std::clamp(p.times, 1.0f / 256.0f, 256.0f);
         }
 
         [[nodiscard]] const Parameters& getParameters() const noexcept { return parameters; }
@@ -85,13 +87,15 @@ namespace coolsynth::synth::v3
 
         /**
             keyOctaves: the note's distance from C4 in octaves, for key time tracking. timeFactor
-            stretches every time of this note (the matrix's envelope-time destinations).
+            stretches every time of this note (the matrix's envelope-time destinations), on top of Times.
         */
         void noteOn(float velocity = 1.0f, float keyOctaves = 0.0f, float timeFactor = 1.0f) noexcept
         {
             const float sensitivity = parameters.velocitySensitivity;
             peak = 1.0f - sensitivity + sensitivity * std::clamp(velocity, 0.0f, 1.0f);
-            timeScale = std::exp2(-parameters.keyTimeTracking * keyOctaves) * std::clamp(timeFactor, 1.0f / 256.0f, 256.0f);
+            // Times 1 leaves the factor as it was, bit for bit.
+            timeScale = std::exp2(-parameters.keyTimeTracking * keyOctaves)
+                      * std::clamp(timeFactor * parameters.times, 1.0f / 256.0f, 256.0f);
             gate = true;
 
             if (value <= kSilent && parameters.delay > 0.0f)

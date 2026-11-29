@@ -103,8 +103,11 @@ namespace coolsynth::synth::v3
                     p->setCircuitWatch(w);
         }
         /** The live tap (LiveTap.h): the engine gives it to the unit playing the sound being played, and null to the
-            others. A unit that has it and finds it wanted fills its record over the block and publishes it at the end. */
+            others. A unit that has it and finds it wanted fills its record over the block; the engine adds the main
+            output's peak and publishes it (CoolSynth's D382). */
         void setLiveTap(LiveTap* t) noexcept { liveTap = t; }
+        /** The record the last block filled, for the engine to finish and publish; null when the tap was not wanted. */
+        [[nodiscard]] LiveFrame* filledLiveFrame() noexcept { return liveFilled ? &liveFrame : nullptr; }
         /** Silent and idle at once: voices, held keys, effect tails, the mix's and the master gain's ramps. */
         void panic() noexcept;
         /** Every random number of the sound back to where prepare left it, the beat count at 0: a defined start (D222). */
@@ -215,7 +218,8 @@ namespace coolsynth::synth::v3
         std::array<int, partCount> limitsNow {}; // each layer's voices after the cap, 0 when not playing
 
         LiveTap* liveTap = nullptr; // the app's, while this unit plays the sound being played (LiveTap.h)
-        LiveFrame liveFrame {};     // filled over a block while the tap is wanted, then published
+        LiveFrame liveFrame {};     // filled over a block while the tap is wanted, then published by the engine
+        bool liveFilled = false;    // the last block filled it
         static_assert(std::tuple_size_v<decltype(LiveFrame::layers)> == partCount
                       && std::tuple_size_v<decltype(LiveLayer::slots)> == generatorSlotCount + processorSlotCount
                       && std::tuple_size_v<decltype(LiveLayer::inserts)> == insertSlotCount

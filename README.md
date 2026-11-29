@@ -47,7 +47,9 @@ ctest --test-dir coolsynth-engine/build -C Debug --output-on-failure
 - `src/synth/v3/Tb303Lid.h`: the TB-303 voice's lid tap, every drawn part's current and node's voltage under the
   names of CoolSynth 303's Under the Lid drawing.
 - `src/synth/v3/LiveTap.h`: the live tap, a record of what the playing sound just did (sources, what each slot was
-  given, envelopes, effect values, peaks), published once per block for a window to read (CoolSynth's D375, WP02).
+  given, envelopes, effect values, peaks), published once per block for a window to read (CoolSynth's D375, WP02);
+  since D382 the engine publishes it after its sum and soft clip, with the main output's peak and a clip flag, and the
+  effects' values after Space.
 - `src/sync`: the beat sync (CoolSynth's D361), our own code that keeps one tempo, beat grid and play state with
   other programs on the local network, wire-compatible with the protocol DAWs speak. Its own target,
   `coolsynth_sync`, which the engine links; an app uses `BeatSync` on the message thread and `BeatSyncAudio` on the

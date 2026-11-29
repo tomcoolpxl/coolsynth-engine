@@ -543,3 +543,115 @@ public:
 
 static V3PartTests v3PartTests;
 static V3EngineTests v3EngineTests;
+
+/*
+    Times (CoolSynth's D382): each envelope's own factor on all its times at once, on top of what the matrix's
+    envelope-time routes give a note. Times 1 changes nothing.
+*/
+class V3EnvelopeTimesTests final : public juce::UnitTest
+{
+public:
+    V3EnvelopeTimesTests() : juce::UnitTest("V3 envelope times", "V3") {}
+
+    void runTest() override
+    {
+        // The sample after a note-on at which the attack, hold, decay and sustain start, then the release's length.
+        const auto stageEnds = [](float times, float timeFactor)
+        {
+            Envelope envelope;
+            envelope.setSampleRate(kRate);
+            Envelope::Parameters p;
+            p.delay = 0.004f;
+            p.attack = 0.010f;
+            p.hold = 0.005f;
+            p.decay = 0.020f;
+            p.sustain = 0.5f;
+            p.release = 0.030f;
+            p.times = times;
+            envelope.setParameters(p);
+            envelope.noteOn(1.0f, 0.0f, timeFactor);
+            std::vector<int> ends;
+            auto stage = envelope.getStage();
+            for (int i = 1; i < 60 * static_cast<int>(kRate) && ends.size() < 4; ++i)
+            {
+                (void) envelope.getNextSample();
+                if (envelope.getStage() != stage)
+                {
+                    stage = envelope.getStage();
+                    ends.push_back(i);
+                }
+            }
+            envelope.noteOff();
+            int released = 0;
+            while (envelope.isActive() && released < 60 * static_cast<int>(kRate))
+            {
+                (void) envelope.getNextSample();
+                ++released;
+            }
+            ends.push_back(released);
+            return ends;
+        };
+        const auto times = [](const std::vector<int>& ends, int k)
+        {
+            std::vector<int> out;
+            for (const int e : ends)
+                out.push_back(e * k);
+            return out;
+        };
+        const auto text = [](const std::vector<int>& ends)
+        {
+            juce::StringArray s;
+            for (const int e : ends)
+                s.add(juce::String(e));
+            return s.joinIntoString(" ");
+        };
+
+        beginTest("times_2_takes_twice_as_long_at_every_stage_end");
+        {
+            const auto one = stageEnds(1.0f, 1.0f);
+            const auto two = stageEnds(2.0f, 1.0f);
+            logMessage("stage ends at Times 1: " + text(one) + "; at Times 2: " + text(two));
+            expect(one == std::vector<int> { 192, 672, 912, 1872, 1440 }, text(one));
+            expect(two == times(one, 2), text(two));
+            expect(stageEnds(0.5f, 1.0f) == std::vector<int> { 96, 336, 456, 936, 720 }, "Times 0.5: half");
+            expect(stageEnds(1.0f, 2.0f) == two, "Times 1 leaves a route's factor as it is");
+        }
+
+        beginTest("a_route_on_the_time_and_times_both_apply");
+        {
+            expect(stageEnds(2.0f, 2.0f) == times(stageEnds(1.0f, 1.0f), 4), "Times 2 and a route's 2: four times");
+            expect(stageEnds(16.0f, 16.0f) == stageEnds(1.0f, 256.0f), "together up to the clamp");
+            expect(stageEnds(16.0f, 32.0f) == stageEnds(1.0f, 256.0f), "and no further");
+
+            // Through a part: a velocity route of one octave on ENV1's time (velocity 1), as the matrix gives it.
+            const auto attackSamples = [](float envTimes, float routeAmount)
+            {
+                auto part = makePart();
+                auto settings = basicPart();
+                settings.voice.envelopes[0].attack = 0.010f;
+                settings.voice.envelopes[0].attackCurve = 0.0f;
+                settings.voice.envelopes[0].times = envTimes;
+                if (routeAmount != 0.0f)
+                    settings.voice.matrix.add({ ModSource::velocity, modDestination::envelopeTimeBase, routeAmount });
+                std::vector<float> l(1), r(1);
+                const std::vector<EngineMidiEvent> first { on(60) };
+                for (int i = 1; i < 48000; ++i)
+                {
+                    part->render(l.data(), r.data(), 1, i == 1 ? std::span<const EngineMidiEvent>(first) : std::span<const EngineMidiEvent>(),
+                                 settings, {});
+                    for (int v = 0; v < Part::maxVoices; ++v)
+                        if (part->voiceForTesting(v).isActive() && part->voiceForTesting(v).ampLevel() >= 1.0f)
+                            return i;
+                }
+                return -1;
+            };
+            const int one = attackSamples(1.0f, 0.0f), two = attackSamples(2.0f, 0.0f), both = attackSamples(2.0f, 0.25f);
+            logMessage("a 10 ms attack ends after " + juce::String(one) + " samples, at Times 2 after " + juce::String(two)
+                       + ", at Times 2 with the route after " + juce::String(both));
+            expectEquals(two - one, 480, "Times 2: 10 ms longer");
+            expectEquals(both - two, 960, "and the route doubles that again");
+        }
+    }
+};
+
+static V3EnvelopeTimesTests v3EnvelopeTimesTests;

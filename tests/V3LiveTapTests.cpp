@@ -478,3 +478,165 @@ public:
 };
 
 static V3EightMacrosTests v3EightMacrosTests;
+
+/*
+    The record's main output and effects (CoolSynth's D382): the output's peak is that of what the engine wrote, after
+    the sum of every sounding unit and the soft clip, earlier sounds' tails included; the clip's flag is up only in a
+    block where the clip worked; an effect's values are those it is processed with, after Space. A class of its own:
+    many engines on one runTest's stack overflow it in MSVC Debug.
+*/
+class V3LiveOutputTests final : public juce::UnitTest
+{
+public:
+    V3LiveOutputTests() : juce::UnitTest("V3 live output", "V3") {}
+
+    void runTest() override
+    {
+        const auto peakOf = [](const juce::AudioBuffer<float>& buffer, int channel)
+        {
+            float peak = 0.0f;
+            for (int i = 0; i < buffer.getNumSamples(); ++i)
+                peak = std::max(peak, std::abs(buffer.getSample(channel, i)));
+            return peak;
+        };
+
+        beginTest("the_output_peak_is_what_the_engine_wrote_earlier_sounds_tails_included");
+        {
+            auto engine = std::make_unique<EngineV3>();
+            engine->prepare(kRate, kBlock, 2);
+            auto tap = std::make_unique<LiveTap>();
+            engine->setLiveTap(tap.get());
+            tap->setWanted(true);
+            EngineSettings first;
+            first.parts[0] = ladderPart(Wave::saw);
+            first.parts[0].voice.envelopes[0].release = 2.0f; // a long tail
+            first.masterGainLinear = 0.5f;
+            auto second = first;
+            second.parts[0].voice.generators[0].level = 0.5f; // another sound: the same settings again would play on in one unit
+            for (auto& part : second.parts)
+                part.soundGeneration = first.parts[0].soundGeneration + 1;
+
+            auto frame = std::make_unique<LiveFrame>();
+            juce::AudioBuffer<float> buffer(2, kBlock);
+            int checked = 0, tailBlocks = 0;
+            bool allEqual = true;
+            for (int b = 0; b < 120; ++b)
+            {
+                std::vector<EngineMidiEvent> events;
+                if (b == 0)
+                    events = { note(Type::noteOn, 60) };
+                else if (b == 20)
+                    events = { note(Type::noteOff, 60) };
+                else if (b == 60)
+                    events = { note(Type::noteOn, 67) };
+                buffer.clear();
+                // The sound changes while the first one rings on its release: an earlier sound, beside the new one.
+                engine->render(buffer, events, b < 10 ? first : second);
+                expect(tap->read(*frame), "a record each block");
+                allEqual = allEqual && frame->outputPeakLeft == peakOf(buffer, 0) && frame->outputPeakRight == peakOf(buffer, 1);
+                ++checked;
+                // Before the new sound's first key: it is silent itself, and the output is the earlier sound's tail.
+                if (b == 30)
+                {
+                    expectEquals(engine->earlierSoundsRinging(), 1, "the first sound rings on as an earlier sound");
+                    logMessage("block 30: the playing sound's peak " + juce::String(frame->peakLeft, 6) + ", the output's "
+                               + juce::String(frame->outputPeakLeft, 6));
+                }
+                if (b > 20 && b < 60)
+                {
+                    tailBlocks += frame->peakLeft == 0.0f && frame->outputPeakLeft > 1.0e-4f ? 1 : 0;
+                    expectEquals(static_cast<int>(frame->outputClipped), 0, "a quiet sound: the clip did not work");
+                }
+            }
+            expectEquals(checked, 120);
+            expect(allEqual, "each block's output peak equals the peak of what the engine wrote, left and right");
+            logMessage(juce::String(tailBlocks) + " of 39 blocks: the playing sound silent, the output the earlier sound's tail");
+            expect(tailBlocks >= 30, "the tail of the earlier sound is in the output's peak, not in the sound's own");
+        }
+
+        beginTest("the_clip_flag_is_up_only_while_the_clip_works");
+        {
+            for (const float gain : { 0.3f, 30.0f })
+            {
+                auto engine = std::make_unique<EngineV3>();
+                engine->prepare(kRate, kBlock, 2);
+                auto tap = std::make_unique<LiveTap>();
+                engine->setLiveTap(tap.get());
+                tap->setWanted(true);
+                EngineSettings settings;
+                settings.parts[0] = ladderPart(Wave::saw);
+                settings.masterGainLinear = gain;
+                auto frame = std::make_unique<LiveFrame>();
+                juce::AudioBuffer<float> buffer(2, kBlock);
+                int up = 0, wrong = 0;
+                float loudest = 0.0f, loudestBefore = 0.0f;
+                for (int b = 0; b < 60; ++b)
+                {
+                    buffer.clear();
+                    engine->render(buffer, b == 0 ? std::vector<EngineMidiEvent> { note(Type::noteOn, 48) } : std::vector<EngineMidiEvent> {},
+                                   settings);
+                    expect(tap->read(*frame));
+                    const float peak = std::max(peakOf(buffer, 0), peakOf(buffer, 1));
+                    expectEquals(std::max(frame->outputPeakLeft, frame->outputPeakRight), peak);
+                    const bool flag = frame->outputClipped != 0;
+                    up += flag ? 1 : 0;
+                    // The clip leaves a sample of 0.8 or less as it is and bends one above: above 0.8 out means the clip
+                    // worked, and where it worked the output reaches 0.8.
+                    wrong += (peak > 0.8f && ! flag) || (flag && peak < 0.8f) ? 1 : 0;
+                    loudest = std::max(loudest, peak);
+                    loudestBefore = std::max(loudestBefore, std::max(frame->peakLeft, frame->peakRight));
+                }
+                logMessage("master gain " + juce::String(gain, 1) + ": output peak " + juce::String(loudest, 3) + ", the sound before the clip "
+                           + juce::String(loudestBefore, 3) + ", the clip's flag up in " + juce::String(up) + " of 60 blocks");
+                expectEquals(wrong, 0, "the flag follows the clip");
+                if (gain < 1.0f)
+                    expectEquals(up, 0, "a quiet sound: never up");
+                else
+                {
+                    expect(up > 40, "driven into the clip: up");
+                    expect(loudest <= 1.0f && loudestBefore > 1.0f, "the output after the clip, the sound's own before it");
+                }
+            }
+        }
+
+        beginTest("an_effects_values_in_the_record_follow_space");
+        {
+            for (const float space : { 0.0f, 0.5f, -1.0f })
+            {
+                auto engine = std::make_unique<EngineV3>();
+                engine->prepare(kRate, kBlock, 2);
+                auto tap = std::make_unique<LiveTap>();
+                engine->setLiveTap(tap.get());
+                tap->setWanted(true);
+                EngineSettings settings;
+                settings.parts[0] = ladderPart(Wave::saw);
+                settings.inserts[0][0] = InsertSettings::of(insertType::delay);
+                settings.inserts[0][1] = InsertSettings::of(insertType::drive);
+                settings.master[0] = InsertSettings::of(insertType::reverb);
+                settings.master[1] = InsertSettings::of(insertType::room);
+                settings.inserts[0][0].p[2] = 0.3f;
+                settings.master[0].p[2] = 0.4f;
+                settings.master[1].p[3] = 0.6f;
+                settings.space = space;
+                auto frame = std::make_unique<LiveFrame>();
+                juce::AudioBuffer<float> buffer(2, kBlock);
+                for (int b = 0; b < 4; ++b)
+                {
+                    buffer.clear();
+                    engine->render(buffer, b == 0 ? std::vector<EngineMidiEvent> { note(Type::noteOn, 60) } : std::vector<EngineMidiEvent> {},
+                                   settings);
+                }
+                expect(tap->read(*frame));
+                const float factor = std::exp2(space);
+                const juce::String at = "Space " + juce::String(space, 1) + ": ";
+                expectWithinAbsoluteError(frame->layers[0].inserts[0][2], std::min(1.0f, 0.3f * factor), 1.0e-6f, at + "the delay's Mix");
+                expectWithinAbsoluteError(frame->master[0][2], std::min(1.0f, 0.4f * factor), 1.0e-6f, at + "the reverb's Mix");
+                expectWithinAbsoluteError(frame->master[1][3], std::min(1.0f, 0.6f * factor), 1.0e-6f, at + "the room's Mix");
+                expect(frame->layers[0].inserts[1] == settings.inserts[0][1].p, at + "a drive is as set");
+                expect(frame->master[0][0] == settings.master[0].p[0], at + "the reverb's other values as set");
+            }
+        }
+    }
+};
+
+static V3LiveOutputTests v3LiveOutputTests;

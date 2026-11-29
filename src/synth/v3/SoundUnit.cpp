@@ -341,8 +341,9 @@ namespace coolsynth::synth::v3
                            const EngineSettings& settings, const EngineTransportInfo& transport,
                            float fadeFrom, float fadeTo, StageTiming& slowest, float* const* tapOut) noexcept
     {
-        // The live tap (LiveTap.h): filled over this block and published at its end, only while a window wants it.
+        // The live tap (LiveTap.h): filled over this block, only while a window wants it; the engine publishes it.
         LiveFrame* const live = liveTap != nullptr && liveTap->wanted() ? &liveFrame : nullptr;
+        liveFilled = live != nullptr;
         if (live != nullptr)
             liveFrame = {};
 
@@ -460,20 +461,23 @@ namespace coolsynth::synth::v3
             const bool routesMove = effectRoutesMove(routes, sourcesBefore[p], after);
             for (std::size_t slot = 0; unitShape.effects && slot < inserts[p].size(); ++slot)
             {
+                // The record keeps the values the effect is processed with: after the routes and Space (D382).
                 if (! routesMove)
                 {
-                    inserts[p][slot].process(partAudio, withSpace(settings.inserts[p][slot], settings.space), beat);
+                    const auto spaced = withSpace(settings.inserts[p][slot], settings.space);
+                    inserts[p][slot].process(partAudio, spaced, beat);
                     if (live != nullptr)
-                        live->layers[p].inserts[slot] = settings.inserts[p][slot].p;
+                        live->layers[p].inserts[slot] = spaced.p;
                 }
                 else
                     runInSteps(partAudio, n, beat, [&](juce::AudioBuffer<float>& piece, float t, const InsertContext& at)
                     {
                         auto moved = settings.inserts[p][slot];
                         applyEffectRoutes(moved, false, static_cast<int>(slot), routes, between(sourcesBefore[p], after, t));
+                        const auto spaced = withSpace(moved, settings.space);
                         if (live != nullptr)
-                            live->layers[p].inserts[slot] = moved.p; // the block's last step is the one kept
-                        inserts[p][slot].process(piece, withSpace(moved, settings.space), at);
+                            live->layers[p].inserts[slot] = spaced.p; // the block's last step is the one kept
+                        inserts[p][slot].process(piece, spaced, at);
                     });
                 if (const int broken = scrubBroken(partAudio.getWritePointer(0), partAudio.getWritePointer(1), n); broken > 0)
                 {
@@ -557,9 +561,10 @@ namespace coolsynth::synth::v3
             const StageClock masterClock { slowest, 10 + static_cast<int>(slot) };
             if (! masterRoutesMove)
             {
-                (*masterSlots)[slot].process(stereo, withSpace(settings.master[slot], settings.space), beat);
+                const auto spaced = withSpace(settings.master[slot], settings.space);
+                (*masterSlots)[slot].process(stereo, spaced, beat);
                 if (live != nullptr)
-                    live->master[slot] = settings.master[slot].p;
+                    live->master[slot] = spaced.p;
             }
             else
                 runInSteps(stereo, n, beat, [&](juce::AudioBuffer<float>& piece, float t, const InsertContext& at)
@@ -568,9 +573,10 @@ namespace coolsynth::synth::v3
                     for (std::size_t p = 0; p < held; ++p)
                         applyEffectRoutes(moved, true, static_cast<int>(slot), settings.parts[p].effectRoutes,
                                           between(sourcesBefore[p], parts[p]->effectSources(), t));
+                    const auto spaced = withSpace(moved, settings.space);
                     if (live != nullptr)
-                        live->master[slot] = moved.p; // the block's last step is the one kept
-                    (*masterSlots)[slot].process(piece, withSpace(moved, settings.space), at);
+                        live->master[slot] = spaced.p; // the block's last step is the one kept
+                    (*masterSlots)[slot].process(piece, spaced, at);
                 });
             if (const int broken = scrubBroken(l, r, n); broken > 0)
             {
@@ -642,7 +648,5 @@ namespace coolsynth::synth::v3
             sumRight[i] += b * fade;
         }
         peak = blockPeak;
-        if (live != nullptr)
-            liveTap->publish(*live);
     }
 }
