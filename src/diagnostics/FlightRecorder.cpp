@@ -65,6 +65,11 @@ namespace coolsynth::diag
         // JUCE's user application data is ~/Library on macOS; the Mac's place for logs is ~/Library/Logs.
         const auto folder = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
                                 .getChildFile("Logs").getChildFile("CoolSynth");
+       #elif JUCE_LINUX
+        // The XDG state folder, ~/.local/state/CoolSynth/logs (D408); the spec ignores a relative $XDG_STATE_HOME.
+        const auto stateHome = juce::SystemStats::getEnvironmentVariable("XDG_STATE_HOME", {});
+        const auto folder = (juce::File::isAbsolutePath(stateHome) ? juce::File(stateHome) : juce::File("~/.local/state"))
+                                .getChildFile("CoolSynth").getChildFile("logs");
        #else
         const auto folder = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
                                 .getParentDirectory().getChildFile("Local").getChildFile("CoolSynth").getChildFile("logs");

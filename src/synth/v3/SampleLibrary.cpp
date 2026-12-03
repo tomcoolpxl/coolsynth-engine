@@ -254,6 +254,13 @@ namespace coolsynth::synth::v3
 
        #if JUCE_MAC
         return juce::File::getSpecialLocation(juce::File::userMusicDirectory).getChildFile("CoolSynth").getChildFile("Library");
+       #elif JUCE_LINUX
+        // JUCE's common application data is /opt on Linux, which a user cannot write: the XDG data folder instead,
+        // ~/.local/share/CoolSynth/Library (D408). The spec ignores a relative $XDG_DATA_HOME.
+        const auto dataHome = juce::SystemStats::getEnvironmentVariable("XDG_DATA_HOME", {});
+        return (juce::File::isAbsolutePath(dataHome) ? juce::File(dataHome)
+                                                     : juce::File("~/.local/share"))
+            .getChildFile("CoolSynth").getChildFile("Library");
        #else
         return juce::File::getSpecialLocation(juce::File::commonApplicationDataDirectory).getChildFile("CoolSynth").getChildFile("Library");
        #endif
