@@ -138,6 +138,7 @@ if(BUILD_TESTING AND COOLSYNTH_ENGINE_TESTS)
         PRIVATE
             coolsynth_engine
             coolsynth_config_flags
+            coolsynth_counted_new
             juce::juce_recommended_warning_flags)
     add_test(NAME CoolSynthEngineTests COMMAND CoolSynthEngineTests)
 endif()

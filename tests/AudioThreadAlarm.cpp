@@ -37,7 +37,7 @@ void operator delete[](void* p, const std::nothrow_t&) noexcept { std::free(p); 
 // The wider watch (D222): the C heap through the debug runtime's allocation hook; locks, waits, sleeps and files by
 // pointing the import tables of the program and of Microsoft's C and C++ runtimes at counting stand-ins, each of which
 // calls the real function. Clang's RealtimeSanitizer and Tracktion's rtcheck do this by interposition from a library
-// they bring. Calls through GetProcAddress, or from Windows' own libraries, are not seen. The Mac's is below.
+// they bring. Calls through GetProcAddress, or from Windows' own libraries, are not seen. The Mac's and Linux's are below.
 #if defined(_WIN32)
  #ifndef NOMINMAX
   #define NOMINMAX
@@ -556,6 +556,314 @@ bool coolsynth::diag::watchBlockingCalls()
 
         // fishhook leaves a slot it could not make writable as it was, and says nothing: the program's own address of
         // pthread_mutex_lock comes from the same slot its calls go through, so it must now be the counting one.
+        void* volatile seen = reinterpret_cast<void*>(&::pthread_mutex_lock);
+        return seen == reinterpret_cast<void*>(&countedMutexLock);
+    }();
+    return watching;
+}
+#elif defined(__linux__) && defined(__x86_64__)
+ #include <algorithm>
+ #include <atomic>
+ #include <cstdarg>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstring>
+ #include <cxxabi.h>
+ #include <condition_variable>
+ #include <dirent.h>
+ #include <dlfcn.h>
+ #include <elf.h>
+ #include <execinfo.h>
+ #include <fcntl.h>
+ #include <iterator>
+ #include <link.h>
+ #include <mutex>
+ #include <pthread.h>
+ #include <sched.h>
+ #include <string>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <sys/statfs.h>
+ #include <time.h>
+ #include <unistd.h>
+
+// Linux's watch (D408): the same calls, rebound in this program's own relocation slots, as the Mac's fishhook does
+// (plthook does the same for ELF; the slots are walked here in a few lines). JUCE is compiled into the program, and
+// libstdc++'s mutexes and sleeps are inline, so their pthread_mutex_lock and nanosleep are this program's own calls.
+// Inside glibc and libstdc++ nothing is seen: libstdc++'s condition_variable::wait is rebound by its own name.
+namespace
+{
+    namespace diag = coolsynth::diag;
+
+    constexpr int keptStacks = 4, keptFrames = 12;
+    void* stacks[keptStacks][keptFrames] {};
+
+    void note(diag::BlockingCall kind) noexcept
+    {
+        const int index = diag::noteBlockingCall(kind);
+        if (index >= 0 && index < keptStacks)
+            backtrace(stacks[index], keptFrames);
+    }
+
+    template <typename Function>
+    struct Original
+    {
+        Function call = nullptr;
+    };
+
+    Original<void* (*)(size_t)> heapMalloc;
+    Original<void* (*)(size_t, size_t)> heapCalloc;
+    Original<void* (*)(void*, size_t)> heapRealloc;
+    Original<void (*)(void*)> heapFree;
+    Original<int (*)(pthread_mutex_t*)> mutexLock;
+    Original<int (*)(pthread_rwlock_t*)> readLock;
+    Original<int (*)(pthread_rwlock_t*)> writeLock;
+    Original<int (*)(pthread_cond_t*, pthread_mutex_t*)> conditionWait;
+    Original<int (*)(pthread_cond_t*, pthread_mutex_t*, const timespec*)> conditionTimedWait;
+    Original<int (*)(pthread_cond_t*, pthread_mutex_t*, clockid_t, const timespec*)> conditionClockWait;
+    Original<void (*)(std::condition_variable*, std::unique_lock<std::mutex>*)> stdConditionWait;
+    Original<int (*)(useconds_t)> sleepMicroseconds;
+    Original<int (*)(const timespec*, timespec*)> sleepNanoseconds;
+    Original<int (*)(clockid_t, int, const timespec*, timespec*)> sleepOnClock;
+    Original<int (*)()> yield;
+    Original<int (*)(const char*, int, ...)> fileOpen;
+    Original<int (*)(const char*, int, ...)> fileOpen64;
+    Original<ssize_t (*)(int, void*, size_t)> fileRead;
+    Original<ssize_t (*)(int, const void*, size_t)> fileWrite;
+    Original<FILE* (*)(const char*, const char*)> fileOpenStream;
+    Original<FILE* (*)(const char*, const char*)> fileOpenStream64;
+    Original<int (*)(const char*, struct stat*)> fileStat;
+    Original<int (*)(const char*, struct stat64*)> fileStat64;
+    Original<int (*)(int, struct stat*)> fileStatOpen;
+    Original<int (*)(int, struct stat64*)> fileStatOpen64;
+    Original<int (*)(const char*, int)> fileAccess;
+    Original<DIR* (*)(const char*)> folderOpen;
+    Original<int (*)(const char*, struct statfs*)> volumeStat;
+    Original<int (*)(const char*, struct statfs64*)> volumeStat64;
+
+    // free(nullptr) does nothing, as on Windows (D222).
+    void countedFree(void* block)
+    {
+        if (block == nullptr)
+            return;
+        note(diag::BlockingCall::heap);
+        heapFree.call(block);
+    }
+    void* countedMalloc(size_t size) { note(diag::BlockingCall::heap); return heapMalloc.call(size); }
+    void* countedCalloc(size_t count, size_t size) { note(diag::BlockingCall::heap); return heapCalloc.call(count, size); }
+    void* countedRealloc(void* block, size_t size) { note(diag::BlockingCall::heap); return heapRealloc.call(block, size); }
+
+    int countedMutexLock(pthread_mutex_t* m) { note(diag::BlockingCall::lock); return mutexLock.call(m); }
+    int countedReadLock(pthread_rwlock_t* l) { note(diag::BlockingCall::lock); return readLock.call(l); }
+    int countedWriteLock(pthread_rwlock_t* l) { note(diag::BlockingCall::lock); return writeLock.call(l); }
+    int countedConditionWait(pthread_cond_t* c, pthread_mutex_t* m) { note(diag::BlockingCall::wait); return conditionWait.call(c, m); }
+    int countedConditionTimedWait(pthread_cond_t* c, pthread_mutex_t* m, const timespec* until)
+    {
+        note(diag::BlockingCall::wait);
+        return conditionTimedWait.call(c, m, until);
+    }
+    int countedConditionClockWait(pthread_cond_t* c, pthread_mutex_t* m, clockid_t clock, const timespec* until)
+    {
+        note(diag::BlockingCall::wait);
+        return conditionClockWait.call(c, m, clock, until);
+    }
+    void countedStdConditionWait(std::condition_variable* c, std::unique_lock<std::mutex>* l)
+    {
+        note(diag::BlockingCall::wait);
+        stdConditionWait.call(c, l);
+    }
+
+    // JUCE's Thread::sleep is std::this_thread::sleep_for, which libstdc++ writes as nanosleep; its yield is sched_yield.
+    int countedSleepMicroseconds(useconds_t us) { note(diag::BlockingCall::sleep); return sleepMicroseconds.call(us); }
+    int countedSleepNanoseconds(const timespec* t, timespec* left) { note(diag::BlockingCall::sleep); return sleepNanoseconds.call(t, left); }
+    int countedSleepOnClock(clockid_t clock, int flags, const timespec* t, timespec* left)
+    {
+        note(diag::BlockingCall::sleep);
+        return sleepOnClock.call(clock, flags, t, left);
+    }
+    int countedYield() { note(diag::BlockingCall::sleep); return yield.call(); }
+
+    // open is variadic: its mode comes only with O_CREAT (or O_TMPFILE), and is passed on as it came.
+    int modeOf(int flags, va_list rest) { return (flags & (O_CREAT | O_TMPFILE)) != 0 ? va_arg(rest, int) : 0; }
+    int countedOpen(const char* path, int flags, ...)
+    {
+        note(diag::BlockingCall::file);
+        va_list rest;
+        va_start(rest, flags);
+        const int mode = modeOf(flags, rest);
+        va_end(rest);
+        return fileOpen.call(path, flags, mode);
+    }
+    int countedOpen64(const char* path, int flags, ...)
+    {
+        note(diag::BlockingCall::file);
+        va_list rest;
+        va_start(rest, flags);
+        const int mode = modeOf(flags, rest);
+        va_end(rest);
+        return fileOpen64.call(path, flags, mode);
+    }
+    ssize_t countedRead(int f, void* data, size_t size) { note(diag::BlockingCall::file); return fileRead.call(f, data, size); }
+    ssize_t countedWrite(int f, const void* data, size_t size) { note(diag::BlockingCall::file); return fileWrite.call(f, data, size); }
+    FILE* countedOpenStream(const char* path, const char* mode) { note(diag::BlockingCall::file); return fileOpenStream.call(path, mode); }
+    FILE* countedOpenStream64(const char* path, const char* mode) { note(diag::BlockingCall::file); return fileOpenStream64.call(path, mode); }
+    int countedStat(const char* path, struct stat* s) { note(diag::BlockingCall::file); return fileStat.call(path, s); }
+    int countedStat64(const char* path, struct stat64* s) { note(diag::BlockingCall::file); return fileStat64.call(path, s); }
+    int countedStatOpen(int f, struct stat* s) { note(diag::BlockingCall::file); return fileStatOpen.call(f, s); }
+    int countedStatOpen64(int f, struct stat64* s) { note(diag::BlockingCall::file); return fileStatOpen64.call(f, s); }
+    int countedAccess(const char* path, int mode) { note(diag::BlockingCall::file); return fileAccess.call(path, mode); }
+    DIR* countedOpenFolder(const char* path) { note(diag::BlockingCall::file); return folderOpen.call(path); }
+    int countedVolumeStat(const char* path, struct statfs* s) { note(diag::BlockingCall::file); return volumeStat.call(path, s); }
+    int countedVolumeStat64(const char* path, struct statfs64* s) { note(diag::BlockingCall::file); return volumeStat64.call(path, s); }
+
+    struct Hook
+    {
+        const char* name;
+        void** original;
+        void* counted;
+    };
+
+    template <typename Function>
+    Hook hook(const char* name, Original<Function>& original, Function counted)
+    {
+        return { name, reinterpret_cast<void**>(&original.call), reinterpret_cast<void*>(counted) };
+    }
+
+    /** Points this program's relocation slots (its PLT's and its GOT's) whose symbol is a hooked name at the stand-in.
+        False when the program's own dynamic section cannot be read. */
+    bool rebindOwnImage(const Hook* hooks, std::size_t count)
+    {
+        void* self = dlopen(nullptr, RTLD_NOW | RTLD_NOLOAD);
+        link_map* map = nullptr;
+        if (self == nullptr || dlinfo(self, RTLD_DI_LINKMAP, &map) != 0 || map == nullptr || map->l_ld == nullptr)
+            return false;
+        const auto base = static_cast<ElfW(Addr)>(map->l_addr);
+        const auto at = [base](ElfW(Addr) p) { return p < base ? p + base : p; }; // glibc stores most of them relocated
+
+        const ElfW(Sym)* symbols = nullptr;
+        const char* names = nullptr;
+        const ElfW(Rela)* plt = nullptr;
+        const ElfW(Rela)* data = nullptr;
+        std::size_t pltBytes = 0, dataBytes = 0;
+        for (const ElfW(Dyn)* d = map->l_ld; d->d_tag != DT_NULL; ++d)
+            switch (d->d_tag)
+            {
+                case DT_SYMTAB:   symbols = reinterpret_cast<const ElfW(Sym)*>(at(d->d_un.d_ptr)); break;
+                case DT_STRTAB:   names = reinterpret_cast<const char*>(at(d->d_un.d_ptr)); break;
+                case DT_JMPREL:   plt = reinterpret_cast<const ElfW(Rela)*>(at(d->d_un.d_ptr)); break;
+                case DT_PLTRELSZ: pltBytes = d->d_un.d_val; break;
+                case DT_RELA:     data = reinterpret_cast<const ElfW(Rela)*>(at(d->d_un.d_ptr)); break;
+                case DT_RELASZ:   dataBytes = d->d_un.d_val; break;
+                default: break;
+            }
+        if (symbols == nullptr || names == nullptr)
+            return false;
+
+        const auto page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+        const auto rebind = [&](const ElfW(Rela)* table, std::size_t bytes)
+        {
+            for (std::size_t i = 0; table != nullptr && i < bytes / sizeof(ElfW(Rela)); ++i)
+            {
+                const auto type = ELF64_R_TYPE(table[i].r_info);
+                if (type != R_X86_64_JUMP_SLOT && type != R_X86_64_GLOB_DAT)
+                    continue;
+                const char* name = names + symbols[ELF64_R_SYM(table[i].r_info)].st_name;
+                for (std::size_t h = 0; h < count; ++h)
+                    if (*hooks[h].original != nullptr && std::strcmp(name, hooks[h].name) == 0)
+                    {
+                        // Full RELRO leaves the slots read-only after loading; the test program keeps them writable.
+                        auto** slot = reinterpret_cast<void**>(base + table[i].r_offset);
+                        const auto start = reinterpret_cast<std::uintptr_t>(slot) & ~(page - 1);
+                        if (mprotect(reinterpret_cast<void*>(start), page, PROT_READ | PROT_WRITE) == 0)
+                            __atomic_store_n(slot, hooks[h].counted, __ATOMIC_SEQ_CST);
+                        break;
+                    }
+            }
+        };
+        rebind(plt, pltBytes);
+        rebind(data, dataBytes);
+        return true;
+    }
+}
+
+const char* coolsynth::diag::firstBlockingCallers()
+{
+    static std::string text;
+    text.clear();
+    const int count = std::min(keptStacks, audioBlockingCalls.count.load());
+    for (int i = 0; i < count; ++i)
+    {
+        text += std::string("\n  [") + blockingCallName(audioBlockingCalls.firstKinds[static_cast<std::size_t>(i)].load()) + "] ";
+        for (int f = 1; f < keptFrames && stacks[i][f] != nullptr; ++f) // frame 0 is note itself
+        {
+            Dl_info info {};
+            if (dladdr(stacks[i][f], &info) != 0 && info.dli_sname != nullptr)
+            {
+                int status = 0;
+                char* plain = abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &status);
+                text += status == 0 && plain != nullptr ? plain : info.dli_sname;
+                std::free(plain);
+            }
+            else
+                text += "?";
+            text += " < ";
+        }
+    }
+    return text.c_str();
+}
+
+bool coolsynth::diag::watchBlockingCalls()
+{
+    static const bool watching = []
+    {
+        // glibc's backtrace loads libgcc on its first call, which allocates: done once here, before the heap is watched,
+        // so a stand-in's backtrace never calls back into itself.
+        void* warm[2] {};
+        backtrace(warm, 2);
+
+        Hook hooks[] {
+            hook("malloc", heapMalloc, &countedMalloc),
+            hook("calloc", heapCalloc, &countedCalloc),
+            hook("realloc", heapRealloc, &countedRealloc),
+            hook("free", heapFree, &countedFree),
+            hook("pthread_mutex_lock", mutexLock, &countedMutexLock),
+            hook("pthread_rwlock_rdlock", readLock, &countedReadLock),
+            hook("pthread_rwlock_wrlock", writeLock, &countedWriteLock),
+            hook("pthread_cond_wait", conditionWait, &countedConditionWait),
+            hook("pthread_cond_timedwait", conditionTimedWait, &countedConditionTimedWait),
+            hook("pthread_cond_clockwait", conditionClockWait, &countedConditionClockWait),
+            hook("_ZNSt18condition_variable4waitERSt11unique_lockISt5mutexE", stdConditionWait, &countedStdConditionWait),
+            hook("usleep", sleepMicroseconds, &countedSleepMicroseconds),
+            hook("nanosleep", sleepNanoseconds, &countedSleepNanoseconds),
+            hook("clock_nanosleep", sleepOnClock, &countedSleepOnClock),
+            hook("sched_yield", yield, &countedYield),
+            hook("open", fileOpen, &countedOpen),
+            hook("open64", fileOpen64, &countedOpen64),
+            hook("read", fileRead, &countedRead),
+            hook("write", fileWrite, &countedWrite),
+            hook("fopen", fileOpenStream, &countedOpenStream),
+            hook("fopen64", fileOpenStream64, &countedOpenStream64),
+            hook("stat", fileStat, &countedStat),
+            hook("stat64", fileStat64, &countedStat64),
+            hook("fstat", fileStatOpen, &countedStatOpen),
+            hook("fstat64", fileStatOpen64, &countedStatOpen64),
+            hook("access", fileAccess, &countedAccess),
+            hook("opendir", folderOpen, &countedOpenFolder),
+            hook("statfs", volumeStat, &countedVolumeStat),
+            hook("statfs64", volumeStat64, &countedVolumeStat64),
+        };
+
+        // Each real function first, from the libraries, so a stand-in other threads reach while the slots change never
+        // calls a null pointer. One the libraries do not have is left alone.
+        for (const auto& h : hooks)
+            *h.original = dlsym(RTLD_DEFAULT, h.name);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+
+        if (! rebindOwnImage(hooks, std::size(hooks)))
+            return false;
+
+        // The program's own address of pthread_mutex_lock comes from the same slot its calls go through, so it must now
+        // be the counting one.
         void* volatile seen = reinterpret_cast<void*>(&::pthread_mutex_lock);
         return seen == reinterpret_cast<void*>(&countedMutexLock);
     }();

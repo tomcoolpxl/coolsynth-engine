@@ -38,3 +38,11 @@ else()
     target_compile_options(coolsynth_config_flags INTERFACE
         $<IF:$<CONFIG:Debug>,-O2 -g,-O3>)
 endif()
+
+# The test programs replace operator new with one that counts audio-thread allocations (tests/AudioThreadAlarm.cpp).
+# Since GCC 15 a replaced operator new is assumed to touch no global state unless told otherwise, so a count read
+# after a new is folded to the value before it (D408). Every file of such a program needs this, not only the one
+# defining the operator.
+add_library(coolsynth_counted_new INTERFACE)
+target_compile_options(coolsynth_counted_new INTERFACE
+    $<$<AND:$<CXX_COMPILER_ID:GNU>,$<VERSION_GREATER_EQUAL:$<CXX_COMPILER_VERSION>,15>>:-fno-assume-sane-operators-new-delete>)
