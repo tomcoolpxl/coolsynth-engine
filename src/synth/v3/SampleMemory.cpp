@@ -14,6 +14,8 @@
   #define NOMINMAX
  #endif
  #include <windows.h>
+#elif JUCE_LINUX
+ #include <sys/mman.h>
 #endif
 
 #include "diagnostics/FlightRecorder.h"
@@ -36,6 +38,12 @@ namespace coolsynth::synth::v3
         status.dwLength = sizeof(status);
         if (GlobalMemoryStatusEx(&status) != 0)
             return static_cast<std::size_t>(status.ullAvailPhys);
+#elif JUCE_LINUX
+        // MemAvailable: what can be had without swapping, page cache included, as Windows' available memory (D408).
+        const auto lines = juce::StringArray::fromLines(juce::File("/proc/meminfo").loadFileAsString());
+        for (const auto& line : lines)
+            if (line.startsWith("MemAvailable:"))
+                return static_cast<std::size_t>(line.fromFirstOccurrenceOf(":", false, false).trim().getLargeIntValue()) << 10; // kB
 #endif
         return 0;
     }
@@ -78,6 +86,31 @@ namespace coolsynth::synth::v3
                 juce::Thread::sleep(1);
             }
         }
+#elif JUCE_LINUX
+        // Pages of the system's own, locked a slice at a time (D408). Beyond the user's lock limit (8 MB by default,
+        // unlimited in the audio or realtime group) mlock fails: the rest is only touched, usable but swappable.
+        void* mapped = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        base = mapped == MAP_FAILED ? nullptr : static_cast<std::byte*>(mapped);
+        fromSystemPages = base != nullptr;
+        locked = base != nullptr;
+        if (base != nullptr)
+            for (std::size_t at = 0; at < size; at += sliceBytes)
+            {
+                const std::size_t n = std::min(sliceBytes, size - at);
+                if (locked && mlock(base + at, n) != 0)
+                    locked = false;
+                if (! locked)
+                    for (std::size_t page = 0; page < n; page += 4096)
+                        base[at + page] = std::byte { 0 };
+                if (shouldStop && shouldStop()) // the program is closing: give it back and go
+                {
+                    munmap(base, size); // unlocks what was locked
+                    base = nullptr;
+                    locked = false;
+                    return false;
+                }
+                juce::Thread::sleep(1);
+            }
 #else
         base = new (std::nothrow) std::byte[size];
         if (base != nullptr)
@@ -109,6 +142,9 @@ namespace coolsynth::synth::v3
                 VirtualUnlock(base, pageCount * pageBytes);
             VirtualFree(base, 0, MEM_RELEASE);
         }
+#elif JUCE_LINUX
+        if (fromSystemPages)
+            munmap(base, pageCount * pageBytes); // unlocks what was locked
 #else
         delete[] base;
 #endif

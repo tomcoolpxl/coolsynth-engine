@@ -21,6 +21,9 @@
     by spinning only for a task a worker has already begun: a worker that wakes late costs no more
     than one core would. Nothing here allocates or locks while the audio runs.
 
+    On Linux (D408) each worker is a SCHED_RR thread at priority 20 where the user may have one (else an ordinary
+    thread) and sleeps on a futex. Elsewhere there are no workers yet: every task runs on the audio thread.
+
     The CPU it found is logged at start (cores, threads, cache groups, efficiency classes).
 */
 namespace coolsynth::synth::v3

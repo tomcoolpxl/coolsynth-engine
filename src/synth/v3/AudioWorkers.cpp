@@ -20,10 +20,38 @@
  #include <intrin.h>
  #pragma comment(lib, "avrt.lib")
  #pragma comment(lib, "Synchronization.lib")
+#elif JUCE_LINUX
+ #include <climits>
+ #include <ctime>
+ #if JUCE_INTEL
+  #include <immintrin.h>
+ #endif
+ #include <linux/futex.h>
+ #include <sys/syscall.h>
+ #include <unistd.h>
 #endif
 
 namespace coolsynth::synth::v3
 {
+#if JUCE_LINUX
+    namespace
+    {
+        // Linux's WaitOnAddress and WakeByAddressAll (D408): a futex on the generation word, private to the program.
+        static_assert(sizeof(std::atomic<std::uint32_t>) == sizeof(std::uint32_t) && std::atomic<std::uint32_t>::is_always_lock_free);
+
+        void waitWhileUnchanged(std::atomic<std::uint32_t>& word, std::uint32_t seen, long milliseconds) noexcept
+        {
+            const timespec timeout { 0, milliseconds * 1000000L };
+            syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&word), FUTEX_WAIT_PRIVATE, seen, &timeout, nullptr, 0);
+        }
+
+        void wakeAll(std::atomic<std::uint32_t>& word) noexcept
+        {
+            syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&word), FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+        }
+    }
+#endif
+
     juce::String CpuLayout::describe() const
     {
         return juce::String(physical) + " cores, " + juce::String(logical) + " threads, " + juce::String(cacheGroups)
@@ -91,6 +119,8 @@ namespace coolsynth::synth::v3
                 {
 #if JUCE_WINDOWS
                     WaitOnAddress(&owner.generation, &seen, sizeof(seen), 200);
+#elif JUCE_LINUX
+                    waitWhileUnchanged(owner.generation, seen, 200);
 #else
                     juce::Thread::sleep(1);
 #endif
@@ -134,6 +164,8 @@ namespace coolsynth::synth::v3
         generation.fetch_add(1, std::memory_order_acq_rel);
 #if JUCE_WINDOWS
         WakeByAddressAll(&generation);
+#elif JUCE_LINUX
+        wakeAll(generation);
 #endif
         for (auto& worker : workers)
             worker->stopThread(2000);
@@ -145,14 +177,25 @@ namespace coolsynth::synth::v3
         if (prepared)
             return;
         prepared = true;
-#if JUCE_WINDOWS
+#if JUCE_WINDOWS || JUCE_LINUX
         // Three helpers render the earlier sounds and the one fading next to the sound played (D158); never more
         // than the physical cores less two, so the system and the sample loaders keep theirs.
         const int count = std::clamp(layout.physical - 2, 0, 3);
         for (int i = 0; i < count; ++i)
         {
             workers.push_back(std::make_unique<Worker>(*this, i + 1));
+           #if JUCE_LINUX
+            // Real-time where the user may (the audio or realtime group, or rtkit): JUCE's 2 of 10 is SCHED_RR 20,
+            // PipeWire's own level and rtkit's ceiling, never above a host's audio thread (D408). Otherwise an
+            // ordinary thread, which still renders, only waking later under load.
+            if (! workers.back()->startRealtimeThread(juce::Thread::RealtimeOptions {}.withPriority(2)))
+            {
+                diag::record(diag::Event::message, i + 1, 0, 0.0f, 0.0f, "audio worker not real-time (no rtprio allowed)");
+                workers.back()->startThread(juce::Thread::Priority::highest);
+            }
+           #else
             workers.back()->startThread(juce::Thread::Priority::highest);
+           #endif
         }
 #endif
         diag::record(diag::Event::message, layout.physical, layout.logical, static_cast<float>(workerCount()), 0.0f,
@@ -206,12 +249,14 @@ namespace coolsynth::synth::v3
         generation.store(block, std::memory_order_release);
 #if JUCE_WINDOWS
         WakeByAddressAll(&generation);
+#elif JUCE_LINUX
+        wakeAll(generation);
 #endif
         work(0); // the audio thread takes tasks too
         const auto waitStarted = juce::Time::getHighResolutionTicks();
         while (pending.load(std::memory_order_acquire) != 0)
         {
-#if JUCE_WINDOWS
+#if JUCE_WINDOWS || (JUCE_LINUX && JUCE_INTEL)
             _mm_pause(); // only for a task a worker has begun
 #endif
         }

@@ -56,6 +56,6 @@ namespace coolsynth::synth::v3
         std::size_t pageCount = 0, usedPages = 0;
         std::vector<bool> used;
         bool locked = false;
-        bool fromSystemPages = false; // VirtualAlloc, not the heap
+        bool fromSystemPages = false; // VirtualAlloc or mmap, not the heap
     };
 }
