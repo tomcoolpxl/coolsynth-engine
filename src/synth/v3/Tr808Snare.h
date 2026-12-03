@@ -616,11 +616,11 @@ namespace coolsynth::synth::v3
 
         struct RestState
         {
-            decltype(front)::Snapshot front {};
-            decltype(tail)::Snapshot tail {};
-            decltype(lower)::Snapshot lower {}, upper {};
-            decltype(snappy)::Snapshot snappy {};
-            decltype(mixer)::Snapshot mixer {};
+            decltype(Tr808Snare::front)::Snapshot front {};
+            decltype(Tr808Snare::tail)::Snapshot tail {};
+            decltype(Tr808Snare::lower)::Snapshot lower {}, upper {};
+            decltype(Tr808Snare::snappy)::Snapshot snappy {};
+            decltype(Tr808Snare::mixer)::Snapshot mixer {};
             double c51Volts = 0.0, c52Volts = 0.0, followerVolts = 0.0, envelopeVolts = 0.0;
             double triggerVolts = 0.0, lowerVolts = 0.0, upperVolts = 0.0;
         };

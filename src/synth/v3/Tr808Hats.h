@@ -796,12 +796,12 @@ namespace coolsynth::synth::v3
 
         struct RestState
         {
-            decltype(openFull)::Snapshot openFull {};
-            decltype(openTail)::Snapshot openTail {};
-            decltype(closedFull)::Snapshot closedFull {};
-            decltype(closedTail)::Snapshot closedTail {};
-            decltype(openVca)::Snapshot openVca {}, closedVca {};
-            decltype(openOutput)::Snapshot openOutput {}, closedOutput {};
+            decltype(Tr808Hats::openFull)::Snapshot openFull {};
+            decltype(Tr808Hats::openTail)::Snapshot openTail {};
+            decltype(Tr808Hats::closedFull)::Snapshot closedFull {};
+            decltype(Tr808Hats::closedTail)::Snapshot closedTail {};
+            decltype(Tr808Hats::openVca)::Snapshot openVca {}, closedVca {};
+            decltype(Tr808Hats::openOutput)::Snapshot openOutput {}, closedOutput {};
         };
 
         static const RestState& restState() noexcept

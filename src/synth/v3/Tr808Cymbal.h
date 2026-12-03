@@ -677,12 +677,12 @@ namespace coolsynth::synth::v3
 
         struct RestState
         {
-            decltype(full)::Snapshot full {};
-            decltype(tail)::Snapshot tail {};
-            decltype(top)::Snapshot top {};
-            decltype(middle)::Snapshot middle {};
-            decltype(low)::Snapshot low {};
-            decltype(mix)::Snapshot mix {};
+            decltype(Tr808Cymbal::full)::Snapshot full {};
+            decltype(Tr808Cymbal::tail)::Snapshot tail {};
+            decltype(Tr808Cymbal::top)::Snapshot top {};
+            decltype(Tr808Cymbal::middle)::Snapshot middle {};
+            decltype(Tr808Cymbal::low)::Snapshot low {};
+            decltype(Tr808Cymbal::mix)::Snapshot mix {};
         };
 
         static const RestState& restState() noexcept

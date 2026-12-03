@@ -537,11 +537,11 @@ namespace coolsynth::synth::v3
 
         struct RestState
         {
-            decltype(front)::Snapshot front {};
-            decltype(low)::Snapshot low {};
-            decltype(high)::Snapshot high {};
-            decltype(vca)::Snapshot vca {};
-            decltype(mixer)::Snapshot mixer {};
+            decltype(Tr808RimShot::front)::Snapshot front {};
+            decltype(Tr808RimShot::low)::Snapshot low {};
+            decltype(Tr808RimShot::high)::Snapshot high {};
+            decltype(Tr808RimShot::vca)::Snapshot vca {};
+            decltype(Tr808RimShot::mixer)::Snapshot mixer {};
             double envelopeVolts = 0.0, feedVolts = 0.0, followerVolts = 0.0;
         };
 

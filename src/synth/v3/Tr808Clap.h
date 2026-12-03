@@ -1075,15 +1075,15 @@ namespace coolsynth::synth::v3
 
         struct RestState
         {
-            decltype(front)::Snapshot front {};
-            decltype(tail)::Snapshot tail {};
-            decltype(bandPass)::Snapshot bandPass {};
-            decltype(reverb)::Snapshot reverb {};
-            decltype(bursts)::Snapshot bursts {};
-            decltype(pair)::Snapshot pair {};
-            decltype(maEnvelope)::Snapshot maEnvelope {};
-            decltype(maNoise)::Snapshot maNoise {};
-            decltype(mixer)::Snapshot mixer {};
+            decltype(Tr808Clap::front)::Snapshot front {};
+            decltype(Tr808Clap::tail)::Snapshot tail {};
+            decltype(Tr808Clap::bandPass)::Snapshot bandPass {};
+            decltype(Tr808Clap::reverb)::Snapshot reverb {};
+            decltype(Tr808Clap::bursts)::Snapshot bursts {};
+            decltype(Tr808Clap::pair)::Snapshot pair {};
+            decltype(Tr808Clap::maEnvelope)::Snapshot maEnvelope {};
+            decltype(Tr808Clap::maNoise)::Snapshot maNoise {};
+            decltype(Tr808Clap::mixer)::Snapshot mixer {};
             double c139Volts = 0.0, c143Volts = 0.0, c135Volts = 0.0, c138Volts = 0.0, nhVolts = 0.0, vb72Volts = 0.0, vb67Volts = 0.0;
             double triggerVolts = 0.0, pin8Volts = 0.0, iabc = 0.0, reverbCollectorVolts = 0.0;
             double maracasEnvelopeVolts = 0.0, maracasFollowerVolts = 0.0, q66BaseAmps = 0.0;

@@ -556,10 +556,10 @@ namespace coolsynth::synth::v3
 
         struct RestState
         {
-            decltype(front)::Snapshot front {};
-            decltype(gate)::Snapshot gate {};
-            decltype(resonator)::Snapshot resonator {};
-            decltype(mixer)::Snapshot mixer {};
+            decltype(Tr808Tom::front)::Snapshot front {};
+            decltype(Tr808Tom::gate)::Snapshot gate {};
+            decltype(Tr808Tom::resonator)::Snapshot resonator {};
+            decltype(Tr808Tom::mixer)::Snapshot mixer {};
             double envelopeVolts = 0.0, gateBaseVolts = 0.0;
         };
 
@@ -604,10 +604,10 @@ namespace coolsynth::synth::v3
         /** The four stages' pairs, for two toms at a time (processPair): their matrices side by side. */
         struct Lanes
         {
-            wdf::CircuitPair<decltype(front)> front;
-            wdf::CircuitPair<decltype(gate)> gate;
-            wdf::CircuitPair<decltype(resonator)> resonator;
-            wdf::CircuitPair<decltype(mixer)> mixer;
+            wdf::CircuitPair<decltype(Tr808Tom::front)> front;
+            wdf::CircuitPair<decltype(Tr808Tom::gate)> gate;
+            wdf::CircuitPair<decltype(Tr808Tom::resonator)> resonator;
+            wdf::CircuitPair<decltype(Tr808Tom::mixer)> mixer;
         };
     };
 

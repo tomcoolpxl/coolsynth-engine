@@ -674,12 +674,12 @@ namespace coolsynth::synth::v3
 
         struct RestState
         {
-            decltype(front)::Snapshot front {};
-            decltype(pitch)::Snapshot pitch {};
-            decltype(hold)::Snapshot hold {};
-            decltype(click)::Snapshot click {};
-            decltype(attack)::Snapshot attack {};
-            decltype(body)::Snapshot body {};
+            decltype(Tr909BassDrum::front)::Snapshot front {};
+            decltype(Tr909BassDrum::pitch)::Snapshot pitch {};
+            decltype(Tr909BassDrum::hold)::Snapshot hold {};
+            decltype(Tr909BassDrum::click)::Snapshot click {};
+            decltype(Tr909BassDrum::attack)::Snapshot attack {};
+            decltype(Tr909BassDrum::body)::Snapshot body {};
             Values values {};
         };
 

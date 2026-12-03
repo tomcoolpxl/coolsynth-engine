@@ -661,11 +661,11 @@ namespace coolsynth::synth::v3
 
         struct RestState
         {
-            decltype(front)::Snapshot front {};
-            decltype(envelope)::Snapshot envelope {};
-            decltype(resonator)::Snapshot resonator {};
-            decltype(bentResonator)::Snapshot bentResonator {};
-            decltype(output)::Snapshot output {};
+            decltype(Tr808BassDrum::front)::Snapshot front {};
+            decltype(Tr808BassDrum::envelope)::Snapshot envelope {};
+            decltype(Tr808BassDrum::resonator)::Snapshot resonator {};
+            decltype(Tr808BassDrum::bentResonator)::Snapshot bentResonator {};
+            decltype(Tr808BassDrum::output)::Snapshot output {};
             double envelopeVolts = 0.0;
         };
 

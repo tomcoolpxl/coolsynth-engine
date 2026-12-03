@@ -404,9 +404,9 @@ namespace coolsynth::synth::v3
 
         struct RestState
         {
-            decltype(front)::Snapshot front {};
-            decltype(vca)::Snapshot vca {};
-            decltype(output)::Snapshot output {};
+            decltype(Tr808Cowbell::front)::Snapshot front {};
+            decltype(Tr808Cowbell::vca)::Snapshot vca {};
+            decltype(Tr808Cowbell::output)::Snapshot output {};
         };
 
         static const RestState& restState() noexcept
