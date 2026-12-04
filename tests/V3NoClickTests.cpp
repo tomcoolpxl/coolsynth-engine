@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <tuple>
 #include <vector>
 
 #include "synth/v3/EngineV3.h"
@@ -367,6 +368,7 @@ public:
         controllersOnAnEffect();
         macroSmoothingAtAnyBlock();
         bendSteps();
+        noteStartDc();
     }
 
 private:
@@ -945,6 +947,73 @@ private:
         const double coarse = sweep(64), fine = sweep(8192);
         logMessage("a bend up an octave in 300 ms: above 3 kHz in 7-bit steps " + juce::String(coarse, 1) + " dBFS, in 14-bit steps " + juce::String(fine, 1));
         expectLessThan(coarse - fine, 6.0);
+    }
+    /** C4, M11: a Folder with Symmetry, or a Drive on the Tube curve, put its DC into the first 20 ms of every fresh
+        note, a low thump, which the output's 5 Hz blocker passes. A 220 Hz sine from silence through Folder drive 6,
+        Symmetry 0.5, and through Drive Tube 24: the mean of the first 20 ms (four whole cycles) within 2 % of the
+        note's peak of the same through Folder drive 6, Symmetry 0, a fold with no DC through the same 10 Hz blocker
+        (whose own start on the sine's first half-cycle is -1.7 %; the paper's sweep set 2 % against no blocker at all).
+        A 55 Hz sine the same over its four cycles, its first 20 ms not thinned. */
+    void noteStartDc()
+    {
+        beginTest("a fresh note through a Folder with Symmetry or a Tube drive starts without a thump");
+        struct Case { const char* name; int type; std::vector<std::pair<int, float>> units; };
+        struct Measured { double mean, kept; };
+        const Case noDc { "Folder drive 6, Symmetry 0", processorType::folder, { { FolderProcessor::drive, 6.0f }, { FolderProcessor::symmetry, 0.0f } } };
+        const auto measure = [&](const Case& c, int block, int key, double hz)
+        {
+            auto settings = sineSound(PlayMode::poly);
+            auto& p1 = settings.voice.processors[0];
+            p1.type = c.type;
+            if (c.type != processorType::off)
+            {
+                const auto& d = ProcessorSlot::typeTable().descriptor(c.type);
+                for (int i = 0; i < d.usedParams; ++i)
+                    p1.p[static_cast<std::size_t>(i)] = unitsToNormalised(d.params[static_cast<std::size_t>(i)], d.params[static_cast<std::size_t>(i)].def);
+                for (const auto& [index, value] : c.units)
+                    p1.p[static_cast<std::size_t>(index)] = unitsToNormalised(d.params[static_cast<std::size_t>(index)], value);
+            }
+            auto part = makePart();
+            const auto x = play(*part, settings, { { at(0.1), {} }, { at(0.4), { on(key) } } }, block);
+            // The first 20 ms as whole cycles of the note (four, 18.2 ms at 220 Hz) from its first sample: over a part
+            // cycle a plain sine's own mean is 3 %.
+            std::size_t first = ix(0.1);
+            while (first < x.size() && x[first] == 0.0f)
+                ++first;
+            const auto span = static_cast<std::size_t>(std::lround(4.0 * kRate / hz));
+            const auto ms = static_cast<std::size_t>(kRate / 1000.0);
+            double sum = 0.0, peak = 0.0, early = 0.0, later = 0.0;
+            for (std::size_t i = first; i < first + span; ++i)
+                sum += x[i];
+            for (std::size_t i = first; i < x.size(); ++i)
+                peak = std::max(peak, std::abs(static_cast<double>(x[i])));
+            for (std::size_t i = first; i < first + 20 * ms; ++i)
+                early += static_cast<double>(x[i]) * x[i];
+            for (std::size_t i = first + 200 * ms; i < first + 220 * ms; ++i)
+                later += static_cast<double>(x[i]) * x[i];
+            const Measured m { sum / static_cast<double>(span) / peak, std::sqrt(early / later) };
+            logMessage(juce::String(c.name) + ", " + juce::String(hz, 0) + " Hz, block " + juce::String(block) + ": the first four cycles' mean "
+                       + juce::String(100.0 * m.mean, 2) + " % of the peak; the first 20 ms at " + juce::String(m.kept, 3) + " of the level at 200 ms");
+            return m;
+        };
+        for (const auto& [key, hz, blocks] : { std::tuple { 57, 220.0, std::vector<int> { 1, 32, 512 } }, std::tuple { 33, 55.0, std::vector<int> { 32 } } })
+            for (const int block : blocks)
+            {
+                const auto floor = measure(noDc, block, key, hz);
+                const auto plain = measure(Case { "nothing after the sine", processorType::off, {} }, block, key, hz);
+                expectLessThan(std::abs(plain.mean), 0.02, "the plain sine");
+                for (const Case& c : { Case { "Folder drive 6, Symmetry 0.5", processorType::folder, { { FolderProcessor::drive, 6.0f }, { FolderProcessor::symmetry, 0.5f } } },
+                                       Case { "Drive Tube 24", processorType::drive, { { DriveProcessor::drive, 24.0f }, { DriveProcessor::curve, 2.0f } } } })
+                {
+                    const auto m = measure(c, block, key, hz);
+                    const auto label = juce::String(c.name) + ", " + juce::String(hz, 0) + " Hz, block " + juce::String(block);
+                    expectLessThan(std::abs(m.mean - floor.mean), 0.02, label);
+                    // The fast blocker must not thin a low note's start: 0.97 through the 10 Hz blocker alone, 0.95
+                    // through the paper's 50 Hz glide on the output.
+                    if (hz < 100.0)
+                        expectGreaterThan(m.kept, 0.96, label);
+                }
+            }
     }
 };
 

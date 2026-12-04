@@ -27,6 +27,62 @@
 */
 namespace coolsynth::synth::v3
 {
+    /**
+        The corner of a curve's DC blocker over a fresh note (audit C4, M11, the click fixes' chunk "Note-start DC").
+        A curve with an even part (the Tube, a Folder with Symmetry) puts DC into the note from its first sample, and
+        a 10 Hz blocker takes 16 ms to take it out: a low thump. So at a fresh note the blocker's corner starts at
+        100 Hz, holds for 10 ms and glides down to 10 Hz over 40 ms (a glide, not a switch, as Knowles' AN19 warns a
+        switch can glitch). While it is above 10 Hz the fast corner follows only the curve's even part (estimate()):
+        the even part of a wave that is the same upside down half a cycle on (a sine, a square, a triangle) has no
+        fundamental, so the fast blocker does not take the note's own first half-cycle for DC, nor cut a low note's
+        fundamental. 100 Hz is the lowest corner of 50, 80 and 100 that passes the test.
+    */
+    struct NoteStartSettle
+    {
+        void prepare(double rate) noexcept
+        {
+            sampleRate = rate;
+            ratio = std::pow(endHz / startHz, 1.0 / (glideSeconds * rate));
+            endCoefficient = static_cast<float>(1.0 - 2.0 * juce::MathConstants<double>::pi * endHz / rate);
+        }
+        void start() noexcept
+        {
+            hz = startHz;
+            holdLeft = static_cast<int>(holdSeconds * sampleRate);
+        }
+        void stop() noexcept { hz = endHz; holdLeft = 0; }
+        bool settling() const noexcept { return hz > endHz; }
+        /** This sample's blocker coefficient; steps the schedule. */
+        float next() noexcept
+        {
+            if (hz <= endHz)
+                return endCoefficient;
+            const auto c = static_cast<float>(1.0 - 2.0 * juce::MathConstants<double>::pi * hz / sampleRate);
+            if (holdLeft > 0)
+                --holdLeft;
+            else
+                hz = std::max(endHz, hz * ratio);
+            return c;
+        }
+
+        /** The blocker's DC estimate for one sample while settling, out = x - estimate. The plain blocker's estimate
+            is s(n) = c s(n-1) + (1 - c) x(n-1), with s(n-1) = dcIn - dcOut. Here it is split: the even part's share
+            follows e at this sample's corner, the odd part's share (x - e, its DC nonzero only for a wave that is not
+            the same upside down, a pulse or a saw) at 10 Hz as before, so neither share is taken for the other's.
+            Their sum carries on as the plain blocker's estimate when the glide ends at 10 Hz. */
+        float estimate(float dcIn, float dcOut, float evenPrevious, float& oddEstimate, float c) const noexcept
+        {
+            const float evenEstimate = c * (dcIn - dcOut - oddEstimate) + (1.0f - c) * evenPrevious;
+            oddEstimate = endCoefficient * oddEstimate + (1.0f - endCoefficient) * (dcIn - evenPrevious);
+            return evenEstimate + oddEstimate;
+        }
+
+        static constexpr double startHz = 100.0, holdSeconds = 0.01, glideSeconds = 0.04, endHz = 10.0;
+        double sampleRate = 96000.0, hz = endHz, ratio = 1.0;
+        float endCoefficient = 0.9993f;
+        int holdLeft = 0;
+    };
+
     class CrusherProcessor final
     {
     public:
@@ -119,7 +175,7 @@ namespace coolsynth::synth::v3
         void prepare(double newSampleRate, int, SlotMemory&) noexcept
         {
             sampleRate = std::max(1000.0, newSampleRate);
-            dcCoefficient = static_cast<float>(1.0 - 2.0 * juce::MathConstants<double>::pi * 10.0 / sampleRate);
+            settle.prepare(sampleRate); // the blocker: 10 Hz, 15.9 ms, faster at a fresh note with Symmetry
             reset();
         }
 
@@ -128,6 +184,7 @@ namespace coolsynth::synth::v3
             left = {};
             right = {};
             primed = false;
+            settle.stop();
         }
 
         void noteOn(const NoteContext&) noexcept {}
@@ -141,6 +198,18 @@ namespace coolsynth::synth::v3
             {
                 gain = targetGain;
                 bias = targetBias;
+                // The blocker starts settled on the bias's own fold, and with Symmetry it settles fast on the folded
+                // wave's DC (NoteStartSettle), so a fresh note does not begin with a thump. At Symmetry 0 the fold is
+                // odd and leaves no DC: the plain blocker, as before.
+                for (auto* c : { &left, &right })
+                {
+                    c->previousU = bias;
+                    c->dcIn = static_cast<float>(fold(bias));
+                    c->dcOut = 0.0f;
+                    c->evenPrevious = c->dcIn;
+                }
+                if (bias != 0.0f)
+                    settle.start();
                 primed = true;
             }
             const float inverse = 1.0f / static_cast<float>(std::max(1, numSamples));
@@ -151,8 +220,10 @@ namespace coolsynth::synth::v3
             {
                 gain += gainStep;
                 bias += biasStep;
-                leftSamples[i] = foldChannel(left, leftSamples[i], wet);
-                rightSamples[i] = foldChannel(right, rightSamples[i], wet);
+                const bool settling = settle.settling();
+                const float blocker = settle.next();
+                leftSamples[i] = foldChannel(left, leftSamples[i], wet, settling, blocker);
+                rightSamples[i] = foldChannel(right, rightSamples[i], wet, settling, blocker);
             }
         }
 
@@ -167,15 +238,15 @@ namespace coolsynth::synth::v3
         {
             double previousU = 0.0;
             float previousDry = 0.0f;
-            float dcIn = 0.0f, dcOut = 0.0f;
+            float dcIn = 0.0f, dcOut = 0.0f, evenPrevious = 0.0f, oddEstimate = 0.0f;
         };
 
-        float foldChannel(Channel& c, float x, float wet) noexcept
+        float foldChannel(Channel& c, float x, float wet, bool settling, float blocker) noexcept
         {
             const double u = static_cast<double>(gain) * x + bias;
             const double du = u - c.previousU;
-            const double y = std::abs(du) > 1.0e-5 ? (foldIntegral(u) - foldIntegral(c.previousU)) / du
-                                                   : fold(0.5 * (u + c.previousU));
+            const double middle = 0.5 * (u + c.previousU);
+            const double y = std::abs(du) > 1.0e-5 ? (foldIntegral(u) - foldIntegral(c.previousU)) / du : fold(middle);
             c.previousU = u;
 
             // The averaged fold sits half a sample late; so does the dry signal it is mixed with.
@@ -183,14 +254,23 @@ namespace coolsynth::synth::v3
             c.previousDry = x;
 
             const float folded = static_cast<float>(y);
-            const float blocked = folded - c.dcIn + dcCoefficient * c.dcOut;
+            float blocked;
+            if (settling)
+            {
+                // The input mirrored is 2 bias - u: the even part of the fold, about the input's zero.
+                blocked = folded - settle.estimate(c.dcIn, c.dcOut, c.evenPrevious, c.oddEstimate, blocker);
+                c.evenPrevious = static_cast<float>(0.5 * (fold(middle) + fold(2.0 * bias - middle)));
+            }
+            else
+                blocked = folded - c.dcIn + blocker * c.dcOut;
             c.dcIn = folded;
             c.dcOut = blocked;
             return dry + (blocked - dry) * wet;
         }
 
+        NoteStartSettle settle;
+
         double sampleRate = 96000.0;
-        float dcCoefficient = 0.9993f;
         float gain = 1.0f, bias = 0.0f;
         bool primed = false;
         Channel left, right;
@@ -230,7 +310,7 @@ namespace coolsynth::synth::v3
         void prepare(double newSampleRate, int, SlotMemory&) noexcept
         {
             sampleRate = std::max(1000.0, newSampleRate);
-            dcCoefficient = static_cast<float>(1.0 - 2.0 * juce::MathConstants<double>::pi * 10.0 / sampleRate);
+            settle.prepare(sampleRate); // the Tube's blocker: 10 Hz, 15.9 ms, faster at a fresh note
             reset();
         }
 
@@ -239,6 +319,7 @@ namespace coolsynth::synth::v3
             left = {};
             right = {};
             primed = false;
+            settle.start(); // a fresh note: the Tube's blocker settles fast, then leaves the low end alone
         }
 
         void noteOn(const NoteContext&) noexcept {}
@@ -293,8 +374,12 @@ namespace coolsynth::synth::v3
             {
                 gain += gainStep;
                 const double normalise = gainStep == 0.0 ? steadyNormalise : normaliseFor(gain);
-                leftSamples[i] = driveChannel(left, leftSamples[i], c, normalise, wet, toneOn, toneCoefficient);
-                rightSamples[i] = driveChannel(right, rightSamples[i], c, normalise, wet, toneOn, toneCoefficient);
+                // The Tube's DC follows its level, so no start value can settle its blocker: at a fresh note it
+                // settles fast on the curve's even part (NoteStartSettle).
+                const bool settling = settle.settling();
+                const float blocker = settle.next();
+                leftSamples[i] = driveChannel(left, leftSamples[i], c, normalise, wet, toneOn, toneCoefficient, blocker, settling);
+                rightSamples[i] = driveChannel(right, rightSamples[i], c, normalise, wet, toneOn, toneCoefficient, blocker, settling);
             }
         }
 
@@ -305,7 +390,7 @@ namespace coolsynth::synth::v3
             double previousIntegral = 0.0; // the curve's antiderivative at previousU, kept from the last sample
             int integralCurve = -1;        // the curve it was taken on; -1: none yet
             float previousDry = 0.0f;
-            float dcIn = 0.0f, dcOut = 0.0f, tone = 0.0f;
+            float dcIn = 0.0f, dcOut = 0.0f, tone = 0.0f, evenPrevious = 0.0f, oddEstimate = 0.0f;
         };
 
         static double logCosh(double u) noexcept
@@ -314,9 +399,10 @@ namespace coolsynth::synth::v3
             return a + std::log1p(std::exp(-2.0 * a)) - 0.69314718055994530942;
         }
 
-        float driveChannel(Channel& ch, float x, Curve c, double normalise, float wet, bool toneOn, float toneCoefficient) noexcept
+        float driveChannel(Channel& ch, float x, Curve c, double normalise, float wet, bool toneOn, float toneCoefficient, float blocker, bool settling) noexcept
         {
             const double u = gain * static_cast<double>(x);
+            const double middle = 0.5 * (u + ch.previousU);
             const double du = u - ch.previousU;
             double y;
             if (std::abs(du) > 1.0e-5)
@@ -330,7 +416,7 @@ namespace coolsynth::synth::v3
             }
             else
             {
-                y = shape(c, 0.5 * (u + ch.previousU));
+                y = shape(c, middle);
                 ch.integralCurve = -1; // the antiderivative at u was not taken
             }
             ch.previousU = u;
@@ -340,7 +426,14 @@ namespace coolsynth::synth::v3
             float out = static_cast<float>(y * normalise);
             if (c == Curve::tube)
             {
-                const float blocked = out - ch.dcIn + dcCoefficient * ch.dcOut;
+                float blocked;
+                if (settling)
+                {
+                    blocked = out - settle.estimate(ch.dcIn, ch.dcOut, ch.evenPrevious, ch.oddEstimate, blocker);
+                    ch.evenPrevious = static_cast<float>(0.5 * (shape(c, middle) + shape(c, -middle)) * normalise);
+                }
+                else
+                    blocked = out - ch.dcIn + blocker * ch.dcOut;
                 ch.dcIn = out;
                 ch.dcOut = blocked;
                 out = blocked;
@@ -355,7 +448,7 @@ namespace coolsynth::synth::v3
         }
 
         double sampleRate = 96000.0;
-        float dcCoefficient = 0.9993f;
+        NoteStartSettle settle;
         double gain = 1.0;
         bool primed = false;
         Channel left, right;
