@@ -401,6 +401,7 @@ namespace coolsynth::synth::v3
         float polyPressure = 0.0f;     // the key's own pressure, as last sent
         float pressureValue = 0.0f;    // the aftertouch source: the larger of the two pressures, smoothed
         float expressionValue = 0.0f;  // the expression source, smoothed
+        float wheelValue = 0.0f;       // the mod wheel, smoothed the same way (audit L10)
         bool pressurePrimed = false;   // a fresh note takes both values as they are, without a ramp
         float driftStage = 0.0f;
         float driftValue = 0.0f;

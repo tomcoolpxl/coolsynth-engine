@@ -605,9 +605,10 @@ namespace coolsynth::synth::v3
         {
             macroValues = settings.macros;
             brightnessValue = settings.voice.brightness;
+            playedValues = { wheel, channelPressure, expressionPedal };
             macrosPrimed = true;
         }
-        const float macroCoefficient = 1.0f - std::exp(-static_cast<float>(Voice::maxSubBlock) / (0.01f * static_cast<float>(hostRate * oversampleFactor)));
+        const float smoothingSamples = 0.01f * static_cast<float>(hostRate * oversampleFactor); // 10 ms at the voices' rate
 
         LfoClock clock = chunkClock;
         clock.ppq += static_cast<double>(start) * ppqPerHostSample;
@@ -619,6 +620,8 @@ namespace coolsynth::synth::v3
             LfoClock frameClock = clock;
             frameClock.ppq += static_cast<double>(f * Voice::maxSubBlock) * ppqPerVoiceSample;
             auto& frame = frames[static_cast<std::size_t>(f)];
+            // Each frame's own length: a short one (a small host block) moves the smoothing less (audit C19).
+            const float macroCoefficient = 1.0f - std::exp(-static_cast<float>(samples) / smoothingSamples);
             // Order as in trackedGlobalSources: GLFO1, GLFO2, GENV, STEP, CHAOS, MACRO1..8.
             frame.values[0] = globalLfos[0].advance(samples, settings.globalLfos[0], frameClock);
             frame.values[1] = globalLfos[1].advance(samples, settings.globalLfos[1], frameClock);
@@ -636,6 +639,11 @@ namespace coolsynth::synth::v3
             // clicked behind a driven filter (Neuro Growl, D261). At the middle it stays exactly 0.
             brightnessValue += (settings.voice.brightness - brightnessValue) * macroCoefficient;
             frame.brightness = brightnessValue;
+            // The wheel, pressure and the pedal as the effects follow them, smoothed alike (audit L10; each voice
+            // smooths its own).
+            const std::array<float, 3> played { wheel, channelPressure, expressionPedal };
+            for (std::size_t k = 0; k < played.size(); ++k)
+                playedValues[k] += (played[k] - playedValues[k]) * macroCoefficient;
         }
         // Where the part-wide sources stand at the end of this chunk: the effect routes read them (D179).
         if (frameCount > 0)
@@ -644,10 +652,10 @@ namespace coolsynth::synth::v3
             for (std::size_t k = 0; k < trackedGlobalSources.size(); ++k)
                 effectSourceValues.set(trackedGlobalSources[k], last.values[k]);
         }
-        effectSourceValues.set(ModSource::wheel, wheel);
+        effectSourceValues.set(ModSource::wheel, playedValues[0]);
         effectSourceValues.set(ModSource::bend, bendNormalised);
-        effectSourceValues.set(ModSource::aftertouch, channelPressure);
-        effectSourceValues.set(ModSource::expression, expressionPedal);
+        effectSourceValues.set(ModSource::aftertouch, playedValues[1]);
+        effectSourceValues.set(ModSource::expression, playedValues[2]);
 
         globals.clock = clock;
         globals.ppqPerSample = ppqPerVoiceSample;

@@ -562,10 +562,32 @@ namespace coolsynth::synth::v3
             brightness = frame.brightness; // smoothed by the part, so a jump of the knob cannot click (D261)
         }
 
+        // Key pressure (the larger of the whole keyboard's and this key's own), the expression pedal and the mod wheel,
+        // smoothed over about 10 ms: they arrive in 128 steps at uneven times, and a step on the loudness would click
+        // (the wheel since the click fixes, audit L10).
+        const float pressureTarget = std::max(std::clamp(globals.channelPressure, 0.0f, 1.0f), polyPressure);
+        const float expressionTarget = std::clamp(globals.expression, 0.0f, 1.0f);
+        const float wheelTarget = std::clamp(globals.sources.get(ModSource::wheel), 0.0f, 1.0f);
+        if (! pressurePrimed)
+        {
+            pressureValue = pressureTarget;
+            expressionValue = expressionTarget;
+            wheelValue = wheelTarget;
+            pressurePrimed = true;
+        }
+        else
+        {
+            const float follow = 1.0f - std::exp(-static_cast<float>(n) / (pressureSmoothingSeconds * sampleRate));
+            pressureValue += (pressureTarget - pressureValue) * follow;
+            expressionValue += (expressionTarget - expressionValue) * follow;
+            wheelValue += (wheelTarget - wheelValue) * follow;
+        }
+        sources.set(ModSource::wheel, wheelValue);
+
         LfoClock clock = globals.clock;
         clock.ppq += static_cast<double>(offset) * globals.ppqPerSample;
         const float wheelAmount = std::clamp(settings.wheelToLfo1, 0.0f, 1.0f);
-        const float lfo1Depth = 1.0f - wheelAmount + wheelAmount * globals.sources.get(ModSource::wheel);
+        const float lfo1Depth = 1.0f - wheelAmount + wheelAmount * wheelValue;
         sources.set(ModSource::lfo1, lfo1Depth * lfos[0].advance(n, settings.lfos[0], clock, lfoRateScale[0]));
         sources.set(ModSource::lfo2, lfos[1].advance(n, settings.lfos[1], clock, lfoRateScale[1]));
 
@@ -575,22 +597,6 @@ namespace coolsynth::synth::v3
         sources.set(ModSource::noteRandom, noteRandom);
         sources.set(ModSource::drift, driftValue);
 
-        // Key pressure (the larger of the whole keyboard's and this key's own) and the expression pedal, smoothed
-        // over about 10 ms: both arrive in 128 steps at uneven times, and a step on the loudness would click.
-        const float pressureTarget = std::max(std::clamp(globals.channelPressure, 0.0f, 1.0f), polyPressure);
-        const float expressionTarget = std::clamp(globals.expression, 0.0f, 1.0f);
-        if (! pressurePrimed)
-        {
-            pressureValue = pressureTarget;
-            expressionValue = expressionTarget;
-            pressurePrimed = true;
-        }
-        else
-        {
-            const float follow = 1.0f - std::exp(-static_cast<float>(n) / (pressureSmoothingSeconds * sampleRate));
-            pressureValue += (pressureTarget - pressureValue) * follow;
-            expressionValue += (expressionTarget - expressionValue) * follow;
-        }
         sources.set(ModSource::aftertouch, pressureValue);
         sources.set(ModSource::expression, expressionValue);
         sources.set(ModSource::env1, amp[n - 1]);

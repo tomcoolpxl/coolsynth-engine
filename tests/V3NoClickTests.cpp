@@ -291,6 +291,59 @@ namespace
         }
         return out;
     }
+
+    // ---- Controller smoothing --------------------------------------------------------------------------------------
+
+    EngineMidiEvent controller(Type type, float value, int note = 0) { return event(type, note, value); }
+
+    /** The sine sound with one route from `source` to `destination` at `amount`. */
+    PartSettings routedSine(ModSource source, int destination, float amount)
+    {
+        auto s = sineSound(PlayMode::poly);
+        MatrixSlot slot;
+        slot.source = source;
+        slot.destination = destination;
+        slot.amount = amount;
+        s.voice.matrix.add(slot);
+        return s;
+    }
+
+    /** A whole engine, mono out, rendered as `play` renders a part. */
+    std::vector<float> playEngine(EngineV3& engine, const EngineSettings& settings, const std::vector<Step>& steps, int block)
+    {
+        std::vector<float> out;
+        juce::AudioBuffer<float> buffer(1, block);
+        for (const auto& step : steps)
+            for (int done = 0; done < step.samples; done += block)
+            {
+                const int n = std::min(block, step.samples - done);
+                juce::AudioBuffer<float> piece(buffer.getArrayOfWritePointers(), 1, n);
+                piece.clear();
+                engine.render(piece, done == 0 ? std::span<const EngineMidiEvent>(step.events) : std::span<const EngineMidiEvent>(), settings);
+                out.insert(out.end(), piece.getReadPointer(0), piece.getReadPointer(0) + n);
+            }
+        return out;
+    }
+
+    /** The time a rise or fall takes from 10 to 90 % of its travel, in samples, in [from, to). */
+    double travelTime(const std::vector<double>& v, std::size_t from, std::size_t to)
+    {
+        const double start = v[from], end = v[std::min(to, v.size()) - 1];
+        std::size_t at10 = from, at90 = from;
+        bool seen10 = false;
+        for (std::size_t i = from; i < std::min(to, v.size()); ++i)
+        {
+            const double done = (v[i] - start) / (end - start);
+            if (! seen10 && done >= 0.1)
+            {
+                at10 = i;
+                seen10 = true;
+            }
+            if (done < 0.9)
+                at90 = i + 1;
+        }
+        return static_cast<double>(at90) - static_cast<double>(at10);
+    }
 }
 
 class V3NoClickTests final : public juce::UnitTest
@@ -310,6 +363,10 @@ public:
         lfoRestartOnASoundingVoice();
         songLockedLfoJumps();
         globalLfoRestartUnderEchoes();
+        controllersOnAVoice();
+        controllersOnAnEffect();
+        macroSmoothingAtAnyBlock();
+        bendSteps();
     }
 
 private:
@@ -733,6 +790,161 @@ private:
                        + " dBFS, at the square's own edges in the echoes " + juce::String(edges, 1));
             expectLessThan(restart - edges, 3.0, "block " + juce::String(block));
         }
+    }
+    /** L10: the mod wheel reached the voices as its raw value, where the expression pedal and pressure are smoothed
+        over 10 ms. The wheel, channel pressure and a key's own pressure jumped 0 to 1 on a route to the level and to
+        the pan of a held 220 Hz sine: above 3 kHz at the jump no louder than the expression pedal on the same route. */
+    void controllersOnAVoice()
+    {
+        beginTest("the wheel and pressure jumped on a voice's level or pan move it no faster than the pedal");
+        struct Route { const char* name; int destination; float amount; };
+        for (const Route route : { Route { "level", modDestination::vca, -0.5f }, Route { "pan", modDestination::pan, 1.0f } })
+            for (const int block : { 1, 32, 512 })
+            {
+                const auto jump = [&](ModSource source, EngineMidiEvent move)
+                {
+                    auto part = makePart();
+                    const auto x = play(*part, routedSine(source, route.destination, route.amount), { { at(0.1), {} }, { at(0.3), { on(57) } }, { at(0.2), { move } } }, block);
+                    return loudestMs(highBand(x), ix(0.398), ix(0.42));
+                };
+                const double pedal = jump(ModSource::expression, controller(Type::expression, 1.0f));
+                struct Moved { const char* name; ModSource source; EngineMidiEvent move; };
+                for (const Moved m : { Moved { "the wheel", ModSource::wheel, controller(Type::modWheel, 1.0f) },
+                                       Moved { "channel pressure", ModSource::aftertouch, controller(Type::channelPressure, 1.0f) },
+                                       Moved { "a key's pressure", ModSource::aftertouch, controller(Type::polyPressure, 1.0f, 57) } })
+                {
+                    const double moved = jump(m.source, m.move);
+                    const juce::String name = juce::String(m.name) + " on the " + route.name + ", block " + juce::String(block);
+                    logMessage(name + ": above 3 kHz at the jump " + juce::String(moved, 1) + " dBFS, the pedal's " + juce::String(pedal, 1));
+                    expectLessThan(moved - pedal, 1.0, name);
+                }
+            }
+    }
+
+    /** L10 for the effects: the wheel, pressure and the pedal reached the effect routes raw, with only the routes'
+        one-block ramp. Each jumped 0 to 1 on a delay's mix over a held 220 Hz sine: above 3 kHz at the jump no
+        louder than a macro (smoothed over 10 ms) jumped on the same route. */
+    void controllersOnAnEffect()
+    {
+        beginTest("the wheel, pressure and the pedal jumped on an effect move it no faster than a macro");
+        for (const int block : { 1, 32 })
+        {
+            const auto jump = [&](ModSource source, std::vector<EngineMidiEvent> move, bool macro)
+            {
+                auto engine = std::make_unique<EngineV3>();
+                engine->prepare(kRate, block, 1);
+                EngineSettings s;
+                s.parts[0] = sineSound(PlayMode::poly);
+                s.inserts[0][0] = InsertSettings::of(insertType::delay, { { 0, 120.0f }, { 1, 0.0f }, { 2, 0.0f } });
+                s.parts[0].effectRoutes[0].source = source;
+                s.parts[0].effectRoutes[0].destination = effectDestination::insert(0, 2);
+                s.parts[0].effectRoutes[0].amount = 1.0f;
+                auto x = playEngine(*engine, s, { { at(0.1), {} }, { at(0.3), { on(57) } } }, block);
+                if (macro)
+                    s.parts[0].macros[0] = 1.0f;
+                const auto y = playEngine(*engine, s, { { at(0.2), move } }, block);
+                x.insert(x.end(), y.begin(), y.end());
+                return loudestMs(highBand(x), ix(0.398), ix(0.42));
+            };
+            const double macro = jump(ModSource::macro1, {}, true);
+            struct Moved { const char* name; ModSource source; EngineMidiEvent move; };
+            for (const Moved m : { Moved { "the wheel", ModSource::wheel, controller(Type::modWheel, 1.0f) },
+                                   Moved { "channel pressure", ModSource::aftertouch, controller(Type::channelPressure, 1.0f) },
+                                   Moved { "the pedal", ModSource::expression, controller(Type::expression, 1.0f) } })
+            {
+                const double moved = jump(m.source, { m.move }, false);
+                const juce::String name = juce::String(m.name) + " on a delay's mix, block " + juce::String(block);
+                logMessage(name + ": above 3 kHz at the jump " + juce::String(moved, 1) + " dBFS, a macro's " + juce::String(macro, 1));
+                expectLessThan(moved - macro, 1.0, name);
+            }
+        }
+    }
+
+    /** C19: the macros' and Brightness's 10 ms smoothing was reckoned for a whole 32-sample frame and applied to every
+        frame, though a frame can be shorter: at a block of 1 it ran 16 times as fast. A macro on the VCA and
+        Brightness on a ladder, each jumped end to end: their 10 to 90 % time at a block of 1 within 20 % of at 512. */
+    void macroSmoothingAtAnyBlock()
+    {
+        beginTest("a macro and Brightness move over the same time at any block size");
+        const auto macroTime = [&](int block)
+        {
+            const auto render = [&](float amount)
+            {
+                auto part = makePart();
+                auto settings = routedSine(ModSource::macro1, modDestination::vca, amount);
+                auto x = play(*part, settings, { { at(0.1), {} }, { at(0.3), { on(57) } } }, block);
+                settings.macros[0] = 1.0f;
+                const auto y = play(*part, settings, { { at(0.2), {} } }, block);
+                x.insert(x.end(), y.begin(), y.end());
+                return x;
+            };
+            const auto with = render(-0.5f), without = render(0.0f);
+            std::vector<double> gain(with.size(), 1.0);
+            double last = 1.0;
+            for (std::size_t i = 0; i < with.size(); ++i)
+            {
+                if (std::abs(without[i]) > 0.05f)
+                    last = static_cast<double>(with[i]) / without[i];
+                gain[i] = last;
+            }
+            return travelTime(gain, ix(0.39), ix(0.6));
+        };
+        const auto brightnessTime = [&](int block)
+        {
+            auto part = makePart();
+            auto settings = restartSound(Route::env2OnCutoff, PlayMode::poly);
+            settings.voice.env2ToP1 = 0.0f;
+            auto x = play(*part, settings, { { at(0.1), {} }, { at(0.3), { on(69) } } }, block);
+            settings.voice.brightness = 0.3f;
+            const auto y = play(*part, settings, { { at(0.2), {} } }, block);
+            x.insert(x.end(), y.begin(), y.end());
+            const auto band = highBand(x);
+            // the band's level over two of the note's cycles, every 12 samples
+            constexpr std::size_t span = 218;
+            std::vector<double> level(band.size(), 0.0);
+            for (std::size_t s = ix(0.3); s + span < band.size(); s += 12)
+            {
+                double sum = 0.0;
+                for (std::size_t i = s; i < s + span; ++i)
+                    sum += band[i] * band[i];
+                for (std::size_t i = s; i < s + 12; ++i)
+                    level[i] = std::sqrt(sum / static_cast<double>(span));
+            }
+            return travelTime(level, ix(0.39) - span, ix(0.48));
+        };
+        const double macro1 = macroTime(1), macro512 = macroTime(512);
+        const double bright1 = brightnessTime(1), bright512 = brightnessTime(512);
+        logMessage("10 to 90 %: a macro on the VCA " + juce::String(macro1 / kRate * 1000.0, 2) + " ms at a block of 1, "
+                   + juce::String(macro512 / kRate * 1000.0, 2) + " at 512; Brightness above 3 kHz " + juce::String(bright1 / kRate * 1000.0, 2)
+                   + " and " + juce::String(bright512 / kRate * 1000.0, 2));
+        expectWithinAbsoluteError(macro1 / macro512, 1.0, 0.2, "the macro");
+        expectWithinAbsoluteError(bright1 / bright512, 1.0, 0.2, "Brightness");
+    }
+
+    /** L10, M3's second half: the pitch bend reaches the voices raw; a 7-bit bend at 12 semitones steps 0.19 semitone
+        a message. A bend swept up an octave in 300 ms in 7-bit and in 14-bit steps on a held sine: the 7-bit sweep's
+        band above 3 kHz within 6 dB of the 14-bit one's. */
+    void bendSteps()
+    {
+        beginTest("a 7-bit bend sweep is no rougher than a 14-bit one");
+        const auto sweep = [&](int steps)
+        {
+            auto part = makePart();
+            auto settings = sineSound(PlayMode::poly);
+            settings.bendRangeSemitones = 12.0f;
+            std::vector<Step> line { { at(0.1), {} }, { at(0.3), { on(57) } } };
+            const int each = std::max(32, at(0.3) / steps);
+            for (int done = 0, k = 0; done < at(0.3); done += each, ++k)
+            {
+                const double t = static_cast<double>(done + each) / at(0.3);
+                line.push_back({ each, { controller(Type::pitchBend, static_cast<float>(std::round(std::min(1.0, t) * steps) / steps)) } });
+            }
+            line.push_back({ at(0.2), {} });
+            return loudestMs(highBand(play(*part, settings, line, 32)), ix(0.4), ix(0.72));
+        };
+        const double coarse = sweep(64), fine = sweep(8192);
+        logMessage("a bend up an octave in 300 ms: above 3 kHz in 7-bit steps " + juce::String(coarse, 1) + " dBFS, in 14-bit steps " + juce::String(fine, 1));
+        expectLessThan(coarse - fine, 6.0);
     }
 };
 
