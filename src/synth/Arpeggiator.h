@@ -41,7 +41,10 @@ namespace coolsynth::synth
         void setParameters(const ArpParametersV2& parameters) noexcept;
         void setTransportInfo(const EngineTransportInfo& transport) noexcept;
 
-        void onNoteOn(int noteNumber, float velocity) noexcept;
+        /** A key, at `sampleOffset` in the block generateEventsForBlock makes next (CoolSynth's D416): no step plays it
+            before that sample, and the first key on the arp's own clock (no host playing, nothing held, nothing latched
+            playing) starts the clock there, so its first note sounds at once. */
+        void onNoteOn(int noteNumber, float velocity, int sampleOffset = 0) noexcept;
         void onNoteOff(int noteNumber) noexcept;
         void onAllNotesOff() noexcept;
 
@@ -65,6 +68,7 @@ namespace coolsynth::synth
             int noteNumber = -1;
             float velocity = 0.0f;
             uint64_t order = 0;
+            int blockOffset = 0; // where in this block the key went down; 0 for a key from an earlier block (D416)
         };
 
         struct RingingEntry
@@ -73,9 +77,11 @@ namespace coolsynth::synth
             int samplesUntilGateOff = 0;
         };
 
-        void addNoteToHeld(int noteNumber, float velocity) noexcept;
+        void addNoteToHeld(int noteNumber, float velocity, int blockOffset = 0) noexcept;
         void removeNoteFromHeld(int noteNumber) noexcept;
-        void addNoteToLatched(int noteNumber, float velocity) noexcept;
+        void addNoteToLatched(int noteNumber, float velocity, int blockOffset = 0) noexcept;
+        /** After a block: every key's offset is from an earlier block now. */
+        void clearBlockOffsets() noexcept;
         void clearHeld() noexcept;
         void clearLatched() noexcept;
         void copyHeldIntoLatched() noexcept;
@@ -112,7 +118,7 @@ namespace coolsynth::synth
 
         // Returns next pattern note number with octave shift applied, or -1 if working set empty.
         // Advances patternStepCounter on success.
-        int pickNextPatternNote(float& outVelocity) noexcept;
+        int pickNextPatternNote(float& outVelocity, int& outKeyOffset) noexcept;
 
         ArpParametersV2 currentParameters {};
         EngineTransportInfo currentTransport {};
