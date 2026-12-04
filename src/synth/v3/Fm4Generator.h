@@ -52,8 +52,9 @@
     A wave other than the sine brings its own harmonics, so one operator does what took two. As a
     modulator it is used as it is, its average included (a constant only turns the phase). As a
     carrier its average would be a step under every note, so the average of the plain wave is taken
-    off and what the modulation adds to it goes through a 5 Hz high-pass; carriers on W1, W2, W5 and
-    W6 are untouched, so a patch of sines sounds exactly as before. The index limit treats a
+    off. What the carriers sum to goes through a 5 Hz high-pass, sines too (CoolSynth's D426): two
+    operators near 1:1 put a sideband a fraction of a hertz above DC, 23 % of DX7 E.PIANO 1's energy
+    under 10 Hz before. The index limit treats a
     modulator that is not a sine as three times higher, for its harmonics. A carrier's own
     harmonics are not band-limited (they fall at 12 dB an octave or faster): at the top of the
     keyboard a little of them folds back, far less than on the instruments, which ran at 55.9 kHz
@@ -185,12 +186,10 @@ namespace coolsynth::synth::v3
 
             std::array<int, 4> waves {};
             std::array<double, 4> average {};
-            bool blockDc = false;
             for (std::size_t i = 0; i < 4; ++i)
             {
                 waves[i] = juce::jlimit(0, waveCount - 1, static_cast<int>(std::lround(params.p[wave1 + static_cast<int>(i)])));
                 average[i] = waveAverage(waves[i]);
-                blockDc = blockDc || (route.carrier[i] && average[i] != 0.0);
             }
             const double dcPole = 1.0 - kTwoPi * dcBlockHz / sampleRate;
 
@@ -306,12 +305,9 @@ namespace coolsynth::synth::v3
                         weight += level[i];
                     }
                 double mixed = sum / std::max(1.0, weight);
-                if (blockDc)
-                {
-                    dcOut = mixed - dcIn + dcPole * dcOut;
-                    dcIn = mixed;
-                    mixed = dcOut;
-                }
+                dcOut = mixed - dcIn + dcPole * dcOut; // every carrier, sines too (D426)
+                dcIn = mixed;
+                mixed = dcOut;
                 const float sample = static_cast<float>(mixed);
 
                 float wrapTau = -1.0f;

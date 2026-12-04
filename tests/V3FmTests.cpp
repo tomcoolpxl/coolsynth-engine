@@ -350,9 +350,16 @@ public:
             const auto a = renderFm4(four->generator, p4, 9600);
             auto two = makeFm();
             const auto b = render(two->generator, fmParams(330.0f, 2.0f, 2.0f), 9600).mono;
+            // FM4's carriers pass its 5 Hz high-pass, sines too (CoolSynth's D426): the two-operator one through the same
+            const double pole = 1.0 - 2.0 * juce::MathConstants<double>::pi * Fm4Generator::dcBlockHz / kVoiceRate;
+            double in = 0.0, out = 0.0;
             float worst = 0.0f;
             for (std::size_t i = 0; i < a.size(); ++i)
-                worst = std::max(worst, std::abs(a[i] - b[i]));
+            {
+                out = static_cast<double>(b[i]) - in + pole * out;
+                in = b[i];
+                worst = std::max(worst, std::abs(a[i] - static_cast<float>(out)));
+            }
             expectLessThan(worst, 1.0e-5f);
         }
 
@@ -397,7 +404,8 @@ public:
                     largest = std::max(largest, std::abs(v));
                 }
                 expect(finite);
-                expectLessOrEqual(largest, 1.0f + 1.0e-5f, "algorithm " + juce::String(algorithm + 1));
+                // the 5 Hz high-pass every carrier passes (D426) lets a mix whose mean wanders overshoot by a few percent
+                expectLessOrEqual(largest, 1.05f, "algorithm " + juce::String(algorithm + 1));
             }
         }
 
@@ -453,6 +461,35 @@ public:
             const auto rich = spectrum(renderFm4(shaped->generator, q, kFftSize + 4096), 4096);
             expectLessThan(peakNear(plain, 7.0 * f) / peakNear(plain, f), 1.0e-3);
             expectGreaterThan(peakNear(rich, 7.0 * f) / peakNear(rich, f), 0.015);
+        }
+
+        beginTest("two_sine_pairs_near_one_to_one_leave_no_offset");
+        {
+            // DX7 E.PIANO 1's body (CoolSynth's D426): operator 4 at 1.000867 drives operator 3 at 0.999134, a sideband
+            // at their difference, under half a hertz at C4. 23 % of the sound's energy sat under 10 Hz; the 5 Hz
+            // high-pass now runs for sine carriers too. The part under 10 Hz: a tenth of a second's running mean.
+            auto fm = makeFm4();
+            auto p = fm4Params(3, 261.63f);
+            p.p[Fm4Generator::ratio3] = 0.999134f;
+            p.p[Fm4Generator::ratio4] = 1.000867f;
+            p.p[Fm4Generator::level3] = 1.0f;
+            p.p[Fm4Generator::level4] = 0.7f;
+            p.p[Fm4Generator::feedback] = 0.6f;
+            const auto out = renderFm4(fm->generator, p, static_cast<int>(4.0 * kVoiceRate));
+            const auto window = static_cast<std::size_t>(kVoiceRate / 10.0);
+            const std::size_t from = static_cast<std::size_t>(kVoiceRate); // past the high-pass's own start
+            double running = 0.0, low = 0.0, all = 0.0;
+            for (std::size_t i = from - window; i < out.size(); ++i)
+            {
+                running += out[i] - (i >= from ? out[i - window] : 0.0f);
+                if (i < from)
+                    continue;
+                const double mean = running / static_cast<double>(window);
+                low += mean * mean;
+                all += static_cast<double>(out[i]) * out[i];
+            }
+            logMessage("energy under 10 Hz: " + juce::String(100.0 * low / all, 3) + " %");
+            expectLessThan(low / all, 0.005, "no offset left under the note");
         }
 
         beginTest("a_carrier_on_a_half_wave_adds_no_step_under_the_note");
