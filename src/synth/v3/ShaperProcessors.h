@@ -311,6 +311,7 @@ namespace coolsynth::synth::v3
         {
             sampleRate = std::max(1000.0, newSampleRate);
             settle.prepare(sampleRate); // the Tube's blocker: 10 Hz, 15.9 ms, faster at a fresh note
+            toneFadeStep = static_cast<float>(1.0 / (0.002 * sampleRate));
             reset();
         }
 
@@ -362,9 +363,11 @@ namespace coolsynth::synth::v3
             if (! primed)
             {
                 gain = targetGain;
+                toneShare = toneOn ? 1.0f : 0.0f;
                 primed = true;
             }
             const double gainStep = (targetGain - gain) / static_cast<double>(std::max(1, numSamples));
+            const float toneTarget = toneOn ? 1.0f : 0.0f;
 
             // The larger of the two peaks: the tube's bias saturates its negative side harder. It changes only while
             // the gain moves, so a steady gain works it out once (the same value, decision D138).
@@ -378,8 +381,11 @@ namespace coolsynth::synth::v3
                 // settles fast on the curve's even part (NoteStartSettle).
                 const bool settling = settle.settling();
                 const float blocker = settle.next();
-                leftSamples[i] = driveChannel(left, leftSamples[i], c, normalise, wet, toneOn, toneCoefficient, blocker, settling);
-                rightSamples[i] = driveChannel(right, rightSamples[i], c, normalise, wet, toneOn, toneCoefficient, blocker, settling);
+                // Tone passes the signal by at its top: the low-pass fades out and in over 2 ms there (audit L5).
+                if (toneShare != toneTarget)
+                    toneShare = toneTarget > toneShare ? std::min(toneTarget, toneShare + toneFadeStep) : std::max(toneTarget, toneShare - toneFadeStep);
+                leftSamples[i] = driveChannel(left, leftSamples[i], c, normalise, wet, toneShare, toneCoefficient, blocker, settling);
+                rightSamples[i] = driveChannel(right, rightSamples[i], c, normalise, wet, toneShare, toneCoefficient, blocker, settling);
             }
         }
 
@@ -399,7 +405,7 @@ namespace coolsynth::synth::v3
             return a + std::log1p(std::exp(-2.0 * a)) - 0.69314718055994530942;
         }
 
-        float driveChannel(Channel& ch, float x, Curve c, double normalise, float wet, bool toneOn, float toneCoefficient, float blocker, bool settling) noexcept
+        float driveChannel(Channel& ch, float x, Curve c, double normalise, float wet, float toneShare, float toneCoefficient, float blocker, bool settling) noexcept
         {
             const double u = gain * static_cast<double>(x);
             const double middle = 0.5 * (u + ch.previousU);
@@ -438,17 +444,21 @@ namespace coolsynth::synth::v3
                 ch.dcOut = blocked;
                 out = blocked;
             }
-            if (toneOn)
+            if (toneShare > 0.0f)
             {
                 const float v = (out - ch.tone) * toneCoefficient;
-                out = v + ch.tone;
-                ch.tone = out + v;
+                const float low = v + ch.tone;
+                ch.tone = low + v;
+                out = toneShare >= 1.0f ? low : out + (low - out) * toneShare;
             }
+            else
+                ch.tone = out; // passed by, the low-pass follows as a settled one would, to come back without a step
             return dry + (out - dry) * wet;
         }
 
         double sampleRate = 96000.0;
         NoteStartSettle settle;
+        float toneShare = 1.0f, toneFadeStep = 0.005f; // how much of Tone's low-pass is heard; it fades at the top
         double gain = 1.0;
         bool primed = false;
         Channel left, right;

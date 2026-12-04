@@ -164,7 +164,10 @@ namespace coolsynth::synth::v3
             const double toneHz = std::min(0.45 * fs, 80.0 * std::pow(250.0, static_cast<double>(toneAmount)));
             const float toneG = static_cast<float>(std::tan(juce::MathConstants<double>::pi * toneHz / fs));
             const float toneCoefficient = toneG / (1.0f + toneG);
-            const bool toneOn = toneAmount < 0.999f;
+            const bool toneOn = toneAmount < 0.999f && kind != Model::tr808; // the 808's Tone is its circuit's VR5
+            // Tone passes the drum by at its top: the low-pass fades out and in over 2 ms there (audit L5).
+            const float toneTarget = toneOn ? 1.0f : 0.0f;
+            const float toneFadeStep = static_cast<float>(1.0 / (0.002 * fs));
             // Drive glides across the block, so a macro that throws it does not click.
             const float driveTarget = std::pow(10.0f, driveDb / 20.0f);
             const float driveMixTarget = juce::jlimit(0.0f, 1.0f, driveDb / 3.0f); // eased in over the first 3 dB
@@ -172,6 +175,7 @@ namespace coolsynth::synth::v3
             {
                 driveNow = driveTarget;
                 driveMixNow = driveMixTarget;
+                toneShare = toneTarget;
                 rampsPrimed = true;
             }
             const float rampScale = 1.0f / static_cast<float>(std::max(1, numSamples));
@@ -284,8 +288,15 @@ namespace coolsynth::synth::v3
                     hiss = 0.5f * noiseAmount * hitLevel * static_cast<float>(noiseEnvelope) * nextNoise();
 
                 float value = level * drum + attack + hiss;
-                if (toneOn && ! circuit808) // the 808's Tone is its circuit's VR5
-                    value = onePole(toneState, value, toneCoefficient);
+                if (toneShare != toneTarget)
+                    toneShare = toneTarget > toneShare ? std::min(toneTarget, toneShare + toneFadeStep) : std::max(toneTarget, toneShare - toneFadeStep);
+                if (toneShare > 0.0f)
+                {
+                    const float low = onePole(toneState, value, toneCoefficient);
+                    value = toneShare >= 1.0f ? low : value + (low - value) * toneShare;
+                }
+                else
+                    toneState = value; // passed by, the low-pass follows as a settled one would, to come back without a step
                 if (driven)
                 {
                     const float wet = drivenValue(value * driveNow) / std::sqrt(driveNow);
@@ -505,6 +516,7 @@ namespace coolsynth::synth::v3
         int riseRemaining = 0;
         bool hitPending = false, oneShot = true;
         float toneState = 0.0f, driveLast = 0.0f;
+        float toneShare = 1.0f; // how much of Tone's low-pass is heard; it fades at the top
         double driveLastF = 0.0;
         float driveNow = 1.0f, driveMixNow = 0.0f;
         bool rampsPrimed = false;

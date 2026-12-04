@@ -115,6 +115,7 @@ namespace coolsynth::synth
             wowDrift = wowDriftTarget = 0.0f;
             holdPhase = 1.0;
             depthsPrimed = false; // the next block starts at its own depths
+            bandPrimed = false;
         }
 
         void process(juce::AudioBuffer<float>& buffer, const LoFiParameters& p) noexcept
@@ -144,6 +145,14 @@ namespace coolsynth::synth
             const float k = 1.41421356f;
             const float a1 = 1.0f / (1.0f + g * (g + k));
             const float a2 = g * a1;
+            // Bandwidth passes the signal by at its top: the low-pass fades out and in over 2 ms there (audit L5).
+            const float bandTarget = filtering ? 1.0f : 0.0f;
+            const float bandFadeStep = static_cast<float>(1.0 / (0.002 * sampleRate));
+            if (! bandPrimed)
+            {
+                bandShare = bandTarget;
+                bandPrimed = true;
+            }
 
             const float bits = juce::jlimit(1.0f, 16.0f, p.bits);
             const bool crushing = bits < 15.99f;
@@ -191,6 +200,9 @@ namespace coolsynth::synth
                                      + wowDepth * (std::sin(2.0 * juce::MathConstants<double>::pi * wowPhase) + static_cast<double>(wowDrift))
                                      + flutterDepth * std::sin(2.0 * juce::MathConstants<double>::pi * flutterPhase);
 
+                if (bandShare != bandTarget)
+                    bandShare = bandTarget > bandShare ? std::min(bandTarget, bandShare + bandFadeStep) : std::max(bandTarget, bandShare - bandFadeStep);
+
                 bool newHold = false;
                 if (holding)
                 {
@@ -215,14 +227,20 @@ namespace coolsynth::synth
                         y += noiseGain * (hissLevel > 0.0f ? hissSample(c, hissLevel, asperityLevel, y) : 0.0f)
                              + noiseGain * (crackle > 0.0f ? crackleSample(c) : 0.0f);
 
-                    if (filtering)
+                    if (bandShare > 0.0f)
                     {
                         const float v3 = y - c.ic2;
                         const float v1 = a1 * c.ic1 + a2 * v3;
                         const float v2 = c.ic2 + g * v1;
                         c.ic1 = 2.0f * v1 - c.ic1;
                         c.ic2 = 2.0f * v2 - c.ic2;
-                        y = v2;
+                        y = bandShare >= 1.0f ? v2 : y + (v2 - y) * bandShare;
+                    }
+                    else
+                    {
+                        // Passed by, the low-pass follows as a settled one would, to come back without a step.
+                        c.ic1 = 0.0f;
+                        c.ic2 = y;
                     }
                     if (holding)
                     {
@@ -454,6 +472,8 @@ namespace coolsynth::synth
         float wowDrift = 0.0f, wowDriftTarget = 0.0f;
         double wowDepth = 0.0, flutterDepth = 0.0, depthGlide = 1.0; // in samples; the glide per sample
         bool depthsPrimed = false;
+        float bandShare = 1.0f; // how much of Bandwidth's low-pass is heard; it fades at the top
+        bool bandPrimed = false;
         float shelfLow = 0.1f, shelfHigh = 0.2f, hissTop = 0.8f;
         int quietHold = 48000, quietFor = 48000;
         float noiseGain = 0.0f, gainUp = 0.002f, gainDown = 2.0e-5f;

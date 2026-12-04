@@ -369,6 +369,7 @@ public:
         macroSmoothingAtAnyBlock();
         bendSteps();
         noteStartDc();
+        bypassPoints();
     }
 
 private:
@@ -1014,6 +1015,85 @@ private:
                         expectGreaterThan(m.kept, 0.96, label);
                 }
             }
+    }
+
+    /** L5: LoFi Bandwidth and the Drive's Tone switch their low-pass out at 0.999 and brought it back from the state it
+        had when it stopped; the low-pass at 20 kHz against none is a step too. Each value swept by a 2 Hz sine across
+        its top on a held sound: no millisecond above 3 kHz more than 10 dB over the same render held at 0.98 (they
+        were 59 to 69 dB over). The same kind tested first: Noise Tone, the Modern kick's Tone, LoFi Rate and the
+        plate's Low Cut at its bottom (6.7 dB over its held render, the same with its state following: the sweep's own). */
+    void bypassPoints()
+    {
+        beginTest("a filter switched out at the top of its range comes back settled");
+        // In a voice: LFO 1, 2 Hz, on one value of a slot, against the value held.
+        struct VoiceCase { const char* name; bool generator; int type; int parameter; float centre, depth; int note; double seconds; };
+        for (const VoiceCase c : { VoiceCase { "the Drive's Tone", false, processorType::drive, DriveProcessor::tone, 0.985f, 0.015f, 57, 1.5 },
+                                   VoiceCase { "Noise Tone", true, generatorType::noise, NoiseGenerator::tone, 0.95f, 0.05f, 57, 1.5 },
+                                   VoiceCase { "Kick Tone", true, generatorType::kick, KickGenerator::tone, 0.95f, 0.05f, 36, 1.0 } })
+        {
+            const auto render = [&](bool swept)
+            {
+                auto part = makePart();
+                auto settings = c.generator ? plainSound(c.type, PlayMode::poly) : sineSound(PlayMode::poly);
+                auto& slot = c.generator ? settings.voice.generators[0].p : settings.voice.processors[0].p;
+                if (! c.generator)
+                {
+                    settings.voice.processors[0].type = c.type;
+                    const auto& d = ProcessorSlot::typeTable().descriptor(c.type);
+                    for (int i = 0; i < d.usedParams; ++i)
+                        slot[static_cast<std::size_t>(i)] = unitsToNormalised(d.params[static_cast<std::size_t>(i)], d.params[static_cast<std::size_t>(i)].def);
+                }
+                if (c.type == generatorType::kick && c.generator) // the 808's Tone is its circuit's VR5: the Modern kick's one-pole
+                    slot[KickGenerator::model] = unitsToNormalised(KickGenerator::descriptor().params[KickGenerator::model], 2.0f);
+                slot[static_cast<std::size_t>(c.parameter)] = swept ? c.centre : 0.98f;
+                if (swept)
+                {
+                    settings.voice.lfos[0].rateHz = 2.0f;
+                    MatrixSlot sweep;
+                    sweep.source = ModSource::lfo1;
+                    sweep.destination = c.generator ? modDestination::generatorParameter(0, c.parameter) : modDestination::processorParameter(0, c.parameter);
+                    sweep.amount = c.depth;
+                    settings.voice.matrix.add(sweep);
+                }
+                return loudestMs(highBand(play(*part, settings, { { at(0.1), {} }, { at(c.seconds), { on(c.note) } } }, 32)), ix(0.12), ix(0.1 + c.seconds));
+            };
+            const double swept = render(true), held = render(false);
+            logMessage(juce::String(c.name) + " swept across its top: above 3 kHz the loudest ms " + juce::String(swept, 1) + " dBFS, held at 0.98 "
+                       + juce::String(held, 1));
+            expectLessThan(swept - held, 10.0, c.name);
+        }
+        // An insert: the part's global LFO 1, 2 Hz, on one value, against the value held.
+        struct InsertCase { const char* name; int type; int parameter; float centre, depth, held; std::vector<std::pair<int, float>> units; };
+        for (const InsertCase& c : { InsertCase { "LoFi Bandwidth", insertType::lofi, 4, 0.985f, 0.015f, 0.98f, { { 0, 0.0f }, { 1, 0.0f } } },
+                                     InsertCase { "LoFi Rate", insertType::lofi, 6, 0.99f, 0.01f, 0.98f, { { 0, 0.0f }, { 1, 0.0f }, { 4, 1.0f } } },
+                                     InsertCase { "the plate's Low Cut", insertType::reverb, 4, 0.0063f, 0.006f, 0.02f, { { 2, 0.5f } } } })
+        {
+            const auto render = [&](bool swept)
+            {
+                auto engine = std::make_unique<EngineV3>();
+                engine->prepare(kRate, 32, 1);
+                EngineSettings s;
+                s.parts[0] = sineSound(PlayMode::poly);
+                s.inserts[0][0] = InsertSettings::of(c.type, {});
+                for (const auto& [index, value] : c.units)
+                    s.inserts[0][0].p[static_cast<std::size_t>(index)] = value;
+                s.inserts[0][0].p[static_cast<std::size_t>(c.parameter)] = c.held;
+                if (swept)
+                {
+                    s.parts[0].globalLfos[0].rateHz = 2.0f;
+                    s.parts[0].effectRoutes[0].source = ModSource::glfo1;
+                    s.parts[0].effectRoutes[0].destination = effectDestination::insert(0, c.parameter);
+                    s.parts[0].effectRoutes[0].amount = c.depth; // the sine moves it centre - depth to centre + depth
+                    s.parts[0].effectRoutes[0].curve = ModCurve::linear;
+                    s.inserts[0][0].p[static_cast<std::size_t>(c.parameter)] = c.centre;
+                }
+                return loudestMs(highBand(playEngine(*engine, s, { { at(0.1), {} }, { at(1.5), { on(57) } } }, 32)), ix(0.2), ix(1.6));
+            };
+            const double swept = render(true), held = render(false);
+            logMessage(juce::String(c.name) + " swept across its end: above 3 kHz the loudest ms " + juce::String(swept, 1) + " dBFS, held at " + juce::String(c.held, 2) + " "
+                       + juce::String(held, 1));
+            expectLessThan(swept - held, 10.0, c.name);
+        }
     }
 };
 
