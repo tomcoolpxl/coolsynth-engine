@@ -185,8 +185,8 @@ namespace coolsynth::synth::v3
         /** The chord just learned, packed (see packLearnedChord), or 0. Audio thread; reading clears it. */
         [[nodiscard]] std::uint32_t consumeLearnedChord() noexcept { return chordMemory.consumeLearned(); }
 
-        /** Host samples between a note event and its sound: decimator plus generator delay. */
-        [[nodiscard]] int latencySamples() const noexcept { return decimatorLatency + generatorLatency; }
+        /** Host samples between a note event and its sound, to the nearest: generator delay plus the decimator's. */
+        [[nodiscard]] int latencySamples() const noexcept { return latency; }
 
         [[nodiscard]] int activeVoiceCountForTesting() const noexcept;
         [[nodiscard]] const Voice& voiceForTesting(int index) const noexcept { return voices[static_cast<std::size_t>(index)]; }
@@ -328,7 +328,6 @@ namespace coolsynth::synth::v3
         double hostRate = 48000.0;
         int maxBlock = 512;
         int oversampleFactor = 2; // oversampleFor(hostRate), set in prepare
-        int decimatorLatency = 0;
-        int generatorLatency = 1;
+        int latency = 2; // see prepare
     };
 }

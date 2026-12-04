@@ -49,24 +49,27 @@ namespace coolsynth::synth::v3
         chordEvents.assign(chordCapacity, {});
         chordInputsBefore.assign(chordCapacity, 0);
 
-        // The polyphase decimator has a short, fixed group delay: measure it once with an impulse. At the host's own
-        // rate there is none.
-        decimatorLatency = 0;
+        // The delay a host hears, to its nearest sample (CoolSynth's D423): the generators' delay at the voice rate,
+        // then the decimator's group delay at low frequencies, which is the centre of its impulse response (its first
+        // moment over its sum), counted to its output's instant, the later sample of each pair. The impulse
+        // response's peak, used before, came 0.8 of a host sample after the sound: 3 reported for 2.2 played.
+        double voiceDelay = VaGenerator::latencySamples;
         if (oversampleFactor == 2)
         {
-            HalfBandDecimator2x probe;
-            float peak = 0.0f;
-            for (int i = 0; i < 64; ++i)
+            double moment = 0.0, sum = 0.0;
+            for (int phase = 0; phase < 2; ++phase)
             {
-                const float out = std::abs(probe.process(i == 0 ? 1.0f : 0.0f, 0.0f));
-                if (out > peak)
+                HalfBandDecimator2x probe;
+                for (int k = 0; k < 1024; ++k)
                 {
-                    peak = out;
-                    decimatorLatency = i;
+                    const double h = probe.process(k == 0 && phase == 0 ? 1.0f : 0.0f, k == 0 && phase == 1 ? 1.0f : 0.0f);
+                    moment += static_cast<double>(2 * k + 1 - phase) * h; // the voice samples from the impulse to this output
+                    sum += h;
                 }
             }
+            voiceDelay += moment / sum - 1.0;
         }
-        generatorLatency = (VaGenerator::latencySamples + oversampleFactor - 1) / oversampleFactor;
+        latency = juce::roundToInt(voiceDelay / oversampleFactor);
 
         prepared = true;
         reset();

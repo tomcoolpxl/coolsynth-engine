@@ -625,7 +625,8 @@ public:
             p48->prepare(48000.0, 256, 11);
             p96->prepare(96000.0, 256, 11);
             logMessage("latency " + juce::String(p48->latencySamples()) + " samples at 48 kHz, " + juce::String(p96->latencySamples()) + " at 96");
-            expectLessThan(p96->latencySamples(), p48->latencySamples(), "no decimator at the host's own rate");
+            // In time, not samples: both are 2 samples to the nearest since D423, 0.021 ms against 0.042 ms.
+            expectLessThan(p96->latencySamples() / 96.0, p48->latencySamples() / 48.0, "no decimator at the host's own rate");
         }
 
         beginTest("the_overloads_emergency_sheds_the_kits_quietest_drum_not_the_kit");
