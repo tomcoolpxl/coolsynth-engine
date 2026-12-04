@@ -802,7 +802,7 @@ public:
             const float steady = worstStep(out, out.size() - 4 * kBlock, out.size());
             const auto offAt = out.size();
             s.parts[0].voice.generators[0].on = false;
-            play(10);
+            play(50); // long enough for the output's DC blocker (D426), whose tail falls by e in 32 ms, to go quiet too
             const float offStep = worstStep(out, offAt, offAt + 2 * kBlock);
             float silent = 0.0f;
             for (std::size_t i = out.size() - 4 * kBlock; i < out.size(); ++i)
@@ -856,7 +856,9 @@ public:
 
                 Rig a, b;
                 std::vector<float> outA, outB;
-                for (int k = 0; k < 60; ++k)
+                // 2 s: the output's DC blocker (D426) keeps the earlier difference in its memory, falling by e in 32 ms,
+                // until it is under the last bit of the double that holds it and the two rigs' blockers agree again.
+                for (int k = 0; k < 375; ++k)
                 {
                     if (k == 10)
                         setOn(switched, false);

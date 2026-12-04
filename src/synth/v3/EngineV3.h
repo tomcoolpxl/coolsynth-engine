@@ -29,6 +29,33 @@
 */
 namespace coolsynth::synth::v3
 {
+    /** The main output's DC blocker, before the soft clip (CoolSynth's D426): a 5 Hz one-pole high-pass per side, the
+        form FM4's and the folder's have, y = x - x1 + R y1 (Julius O. Smith, "DC Blocker Software Implementations"). An
+        offset or a step under a note, from any source, leaves as a hardware synth's output capacitor lets it. */
+    struct OutputDcBlocker
+    {
+        static constexpr double cornerHz = 5.0;
+        void prepare(double rate) noexcept
+        {
+            pole = 1.0 - 2.0 * juce::MathConstants<double>::pi * cornerHz / rate;
+            reset();
+        }
+        void reset() noexcept
+        {
+            in = {};
+            out = {};
+        }
+        float process(int side, float x) noexcept
+        {
+            const auto s = static_cast<std::size_t>(side);
+            out[s] = static_cast<double>(x) - in[s] + pole * out[s];
+            in[s] = x;
+            return static_cast<float>(out[s]);
+        }
+        double pole = 1.0;
+        std::array<double, 2> in {}, out {};
+    };
+
     class EngineV3 final
     {
     public:
@@ -239,5 +266,6 @@ namespace coolsynth::synth::v3
         StageTiming slowest;      // flight recorder: the last block's slowest stage
         int clippedSamples = 0;   // flight recorder: samples into the soft clipper's knee since last asked
         double hostRate = 48000.0;
+        OutputDcBlocker outputDc;
     };
 }

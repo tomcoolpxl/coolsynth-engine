@@ -75,6 +75,7 @@ namespace coolsynth::synth::v3
     {
         const int block = std::max(1, maxBlockSize);
         hostRate = std::max(1000.0, sampleRate);
+        outputDc.prepare(hostRate);
         // Every unit the seeds unit 0 always had (0x5EED and 0xB5EED), so rendered presets stay as they were: a sound's
         // random numbers are the sound's, whichever unit plays it (D222), as each unit reseeds when it takes a new one.
         for (int u = 0; u < unitsHeld; ++u)
@@ -112,6 +113,7 @@ namespace coolsynth::synth::v3
         keyOwner.fill(-1);
         controllers = {};
         sum.clear();
+        outputDc.reset(); // the output's DC blocker from rest, as every sound is (D426)
     }
 
     void EngineV3::restart() noexcept
@@ -546,10 +548,13 @@ namespace coolsynth::synth::v3
                 endUnit(u);
         }
 
-        // The soft clip is the main's alone: a drum on its own output (D343) leaves as the unit wrote it.
+        // The soft clip is the main's alone: a drum on its own output (D343) leaves as the unit wrote it. Before it the
+        // output's DC blocker (OutputDcBlocker, D426).
         const int clippedBefore = clippedSamples;
         for (int i = 0; i < n; ++i)
         {
+            sl[i] = outputDc.process(0, sl[i]);
+            sr[i] = outputDc.process(1, sr[i]);
             clippedSamples += (std::abs(sl[i]) > 0.8f ? 1 : 0) + (std::abs(sr[i]) > 0.8f ? 1 : 0);
             sl[i] = softClip(sl[i]);
             sr[i] = softClip(sr[i]);

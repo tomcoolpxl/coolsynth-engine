@@ -402,6 +402,37 @@ public:
 
     void runTest() override
     {
+        beginTest("the_outputs_dc_blocker_takes_an_offset_away_and_leaves_the_sound");
+        {
+            // CoolSynth's D426: a constant fed in decays to nothing; a 30 Hz bass loses about a tenth of a dB, 1 kHz none.
+            OutputDcBlocker blocker;
+            blocker.prepare(48000.0);
+            float last = 1.0f;
+            for (int i = 0; i < 48000; ++i)
+                last = blocker.process(0, 0.5f);
+            expectLessThan(std::abs(last), 1.0e-6f, "the offset gone after a second");
+            const auto gainAt = [](double hz)
+            {
+                OutputDcBlocker b;
+                b.prepare(48000.0);
+                double in = 0.0, out = 0.0;
+                for (int i = 0; i < 96000; ++i)
+                {
+                    const auto x = static_cast<float>(std::sin(2.0 * juce::MathConstants<double>::pi * hz * i / 48000.0));
+                    const float y = b.process(1, x);
+                    if (i >= 48000)
+                    {
+                        in += static_cast<double>(x) * x;
+                        out += static_cast<double>(y) * y;
+                    }
+                }
+                return 10.0 * std::log10(out / in);
+            };
+            logMessage("the output's DC blocker: " + juce::String(gainAt(30.0), 3) + " dB at 30 Hz, " + juce::String(gainAt(1000.0), 4) + " dB at 1 kHz");
+            expectWithinAbsoluteError(gainAt(30.0), -0.12, 0.03);
+            expectWithinAbsoluteError(gainAt(1000.0), 0.0, 0.005); // the one pole's own +0.003 dB above its corner
+        }
+
         beginTest("latency_master_gain_clipper_and_panic");
         {
             auto engine = std::make_unique<EngineV3>();

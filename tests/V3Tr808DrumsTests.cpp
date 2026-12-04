@@ -833,7 +833,8 @@ public:
                 expect(std::all_of(t.begin(), t.end(), [](float v) { return v == 7.0f; }), "light " + juce::String(light) + "'s tap not written");
             }
 
-            // The main and the separated drums against the whole mix, each side.
+            // The main and the separated drums against the whole mix, each side. The main's DC blocker (D426) is the
+            // main's alone, as its soft clip is: the separated drums go through the same one here before they are added.
             const auto& bd = apart.taps[CircuitWatch::bassDrum];
             const auto& sd = apart.taps[CircuitWatch::snare];
             const auto& ch = apart.taps[CircuitWatch::closedHat];
@@ -841,10 +842,13 @@ public:
             {
                 const auto& whole = side == 0 ? plain.left : plain.right;
                 const auto& main = side == 0 ? apart.left : apart.right;
+                OutputDcBlocker blocker;
+                blocker.prepare(48000.0);
                 double rest = 0.0, energy = 0.0;
                 for (std::size_t i = 0; i < whole.size(); ++i)
                 {
-                    const double d = static_cast<double>(main[i]) + bd[i] + sd[i] + ch[i] - whole[i];
+                    const float separated = blocker.process(0, bd[i] + sd[i] + ch[i]);
+                    const double d = static_cast<double>(main[i]) + separated - whole[i];
                     rest += d * d;
                     energy += static_cast<double>(whole[i]) * whole[i];
                 }
