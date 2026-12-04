@@ -170,6 +170,7 @@ namespace coolsynth::synth::v3
         released = false;
         releaseWaiting = false;
         lfoRestartPending = true;
+        lfoRestartOverSound = true; // a delay or fade-in starting again glides there (D433)
         polyPressure = 0.0f; // a key struck again starts without pressure of its own; the smoothed value follows
         for (auto& g : generators)
         {
@@ -326,6 +327,7 @@ namespace coolsynth::synth::v3
         pitchSliding = false; // a note from silence starts at its pitch
         noteRandom = nextRandom();
         lfoRestartPending = true;
+        lfoRestartOverSound = false;
         lfoRateScale = { 1.0f, 1.0f };
         vcaSnap = true;
 
@@ -533,7 +535,7 @@ namespace coolsynth::synth::v3
         if (lfoRestartPending)
         {
             for (std::size_t i = 0; i < lfos.size(); ++i)
-                lfos[i].restart(settings.lfos[i]);
+                lfos[i].restart(settings.lfos[i], lfoRestartOverSound);
             lfoRestartPending = false;
         }
 

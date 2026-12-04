@@ -19,10 +19,13 @@
     the fade always start again; with retrigger (or one-shot) on, the phase starts at its start
     phase and waits for the delay, so the first cycle begins when the LFO is heard. Off, the
     phase runs freely. One-shot runs a single cycle from the restart and holds its last value.
+    On a voice that still sounds, an LFO with a delay or a fade-in does not drop to its new value
+    at once: it gets there over 5 ms (CoolSynth's D433, audit C17).
 
     Rate is in Hz, or with sync a note division of the tempo. A synced LFO that does not restart
     follows the host's song position while the transport plays, so every voice and every pass
-    of the loop sees the same phase at the same beat.
+    of the loop sees the same phase at the same beat. Where the song position jumps (a loop, a
+    locate), its value moves to the new phase's over 5 ms (audit C18).
 */
 namespace coolsynth::synth::v3
 {
@@ -70,6 +73,7 @@ namespace coolsynth::synth::v3
     {
     public:
         static constexpr int stepCount = 16;
+        static constexpr double glideSeconds = 0.005; // a restart over a sounding voice, a jump of the song position
 
         void prepare(double newSampleRate, std::uint32_t seed) noexcept
         {
@@ -113,10 +117,23 @@ namespace coolsynth::synth::v3
             from = held;
             to = nextRandom();
             lastValue = 0.0f;
+            glideLeft = 0.0;
+            lockedNext = -1.0;
         }
 
-        void restart(const LfoSettings& s) noexcept
+        /** `overSound`: the voice still sounds, so a delay or a fade-in starting again glides there (D433). */
+        void restart(const LfoSettings& s, bool overSound = false) noexcept
         {
+            if (overSound)
+            {
+                if (s.delaySeconds > 0.0f || s.fadeSeconds > 0.0f)
+                    startGlide();
+            }
+            else
+            {
+                glideLeft = 0.0;
+                lockedNext = -1.0; // a note from silence: no song position to keep to
+            }
             sinceRestart = 0.0;
             if (s.retrigger || s.oneShot)
             {
@@ -153,11 +170,20 @@ namespace coolsynth::synth::v3
             {
                 const auto& d = lfoDivisions[static_cast<std::size_t>(std::clamp(s.division, 0, static_cast<int>(lfoDivisions.size()) - 1))];
                 const double next = wrap(clock.ppq / d.beats + static_cast<double>(s.startPhase));
+                // Not where the last span's advance would have put it: the song position jumped (or the transport
+                // started), so the value glides to the new phase's instead of stepping.
+                const double expected = lockedNext >= 0.0 ? lockedNext : phase;
+                const double apart = std::abs(next - expected);
+                if (std::min(apart, 1.0 - apart) > kJumpCycles && sinceRestart > 0.0)
+                    startGlide();
                 if (next < phase)
                     newCycle();
                 phase = next;
                 finished = false;
+                lockedNext = wrap(next + cyclesPerSecond(s, clock.bpm) * static_cast<double>(std::max(0, numSamples)) / sampleRate);
             }
+            else
+                lockedNext = -1.0;
 
             const bool inDelay = sinceRestart < static_cast<double>(s.delaySeconds);
             float depth = 0.0f;
@@ -169,6 +195,12 @@ namespace coolsynth::synth::v3
             lastValue = depth * shapeValue(s.shape, finished ? wrap(static_cast<double>(s.startPhase) + kJustBelowOne) : phase);
 
             const double seconds = static_cast<double>(std::max(0, numSamples)) / sampleRate;
+            if (glideLeft > 0.0)
+            {
+                const auto t = static_cast<float>(1.0 - glideLeft / glideSeconds);
+                lastValue = glideFrom + (lastValue - glideFrom) * t;
+                glideLeft = std::max(0.0, glideLeft - seconds);
+            }
             if (! locked && ! finished && ! (inDelay && waitForDelay))
             {
                 const double increment = cyclesPerSecond(s, clock.bpm) * std::max(0.0f, rateScale) * seconds;
@@ -239,8 +271,16 @@ namespace coolsynth::synth::v3
         static constexpr double kTwoPi = 2.0 * kPi;
         static constexpr double kLongAgo = 1.0e6;
         static constexpr double kJustBelowOne = 0.999999;
+        static constexpr double kJumpCycles = 1.0e-3; // a song position this far off its course is a jump
 
         static double wrap(double p) noexcept { return p - std::floor(p); }
+
+        /** The value from where it is now towards the new one over glideSeconds. */
+        void startGlide() noexcept
+        {
+            glideFrom = lastValue;
+            glideLeft = glideSeconds;
+        }
 
         void newCycle() noexcept
         {
@@ -265,6 +305,9 @@ namespace coolsynth::synth::v3
         bool finished = false;
         float held = 0.0f, from = 0.0f, to = 0.0f;
         float lastValue = 0.0f;
+        float glideFrom = 0.0f;
+        double glideLeft = 0.0;   // seconds of the glide still to go
+        double lockedNext = -1.0; // song-locked: the phase the next span should start at, -1 for none
         std::uint32_t rng = 1, rngStart = 1;
         float heldStart = 0.0f, fromStart = 0.0f, toStart = 0.0f;
     };

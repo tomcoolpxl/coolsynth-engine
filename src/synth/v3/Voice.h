@@ -358,6 +358,7 @@ namespace coolsynth::synth::v3
         std::array<Envelope, envelopeCount> envelopes;
         std::array<Lfo, localLfoCount> lfos;
         bool lfoRestartPending = false;
+        bool lfoRestartOverSound = false; // the restart is a key struck again on this sounding voice
         MatrixOffsets matrixOffsets {};
         std::array<MatrixSlot, matrixSlotCount> noteSlots {}; // the matrix slots read at note start
         int noteSlotCount = 0;

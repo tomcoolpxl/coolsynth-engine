@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -220,6 +221,76 @@ namespace
             sharpest = std::max(sharpest, std::abs(static_cast<double>(x[i]) - 2.0 * x[i - 1] + x[i - 2]));
         return sharpest;
     }
+
+    // ---- LFO restarts ----------------------------------------------------------------------------------------------
+
+    /** The sine sound with LFO 1, a sine, on the VCA at `amount` (none at 0). */
+    PartSettings vcaLfoSound(PlayMode mode, float amount)
+    {
+        auto s = sineSound(mode);
+        s.voice.lfos[0].shape = LfoShape::sine;
+        if (amount != 0.0f)
+        {
+            MatrixSlot vca;
+            vca.source = ModSource::lfo1;
+            vca.destination = modDestination::vca;
+            vca.amount = amount;
+            s.voice.matrix.add(vca);
+        }
+        return s;
+    }
+
+    /** The VCA's gain per host sample: a render with the route over the same without it, where the sine is above a
+        quarter of its peak. The largest change per sample in [from, to) (across a skipped stretch, its change over
+        that many samples), and the gain at the last sample before `before`. */
+    std::pair<double, double> vcaGainSteps(const std::vector<float>& with, const std::vector<float>& without, std::size_t from, std::size_t to,
+                                           std::size_t before)
+    {
+        double peak = 0.0;
+        for (std::size_t i = from; i < std::min(to, without.size()); ++i)
+            peak = std::max(peak, std::abs(static_cast<double>(without[i])));
+        double largest = 0.0, gainBefore = -1.0, previous = 0.0;
+        std::size_t previousAt = 0;
+        bool have = false;
+        for (std::size_t i = from; i < std::min(to, without.size()); ++i)
+        {
+            if (std::abs(static_cast<double>(without[i])) < 0.25 * peak)
+                continue;
+            const double gain = static_cast<double>(with[i]) / without[i];
+            if (have)
+                largest = std::max(largest, std::abs(gain - previous) / static_cast<double>(i - previousAt));
+            if (i < before)
+                gainBefore = gain;
+            previous = gain;
+            previousAt = i;
+            have = true;
+        }
+        return { largest, gainBefore };
+    }
+
+    /** A part rendered with the host's transport playing at 120 bpm, its song position at each block's start from
+        `ppqAt` (seconds to quarter notes). */
+    std::vector<float> playWithSong(Part& part, const PartSettings& settings, double seconds, int block, std::vector<EngineMidiEvent> first,
+                                    const std::function<double(double)>& ppqAt)
+    {
+        std::vector<float> out;
+        std::vector<float> left(static_cast<std::size_t>(block)), right(static_cast<std::size_t>(block));
+        const int total = at(seconds);
+        for (int done = 0; done < total; done += block)
+        {
+            const int n = std::min(block, total - done);
+            EngineTransportInfo transport;
+            transport.hostHasTempo = true;
+            transport.hostHasPpq = true;
+            transport.hostIsPlaying = true;
+            transport.hostBpm = 120.0;
+            transport.hostPpqAtBlockStart = ppqAt(static_cast<double>(done) / kRate);
+            const auto events = done == 0 ? std::span<const EngineMidiEvent>(first) : std::span<const EngineMidiEvent>();
+            part.render(left.data(), right.data(), n, events, settings, transport);
+            out.insert(out.end(), left.begin(), left.begin() + n);
+        }
+        return out;
+    }
 }
 
 class V3NoClickTests final : public juce::UnitTest
@@ -236,6 +307,9 @@ public:
         restartAtTheEndOfARelease();
         pitchJumpsOnASoundingVoice();
         stringPickTap();
+        lfoRestartOnASoundingVoice();
+        songLockedLfoJumps();
+        globalLfoRestartUnderEchoes();
     }
 
 private:
@@ -542,6 +616,122 @@ private:
             logMessage("String, Pick Position swept at 20 Hz: the largest step " + juce::String(swept.first, 6) + " and turn " + juce::String(swept.second, 6)
                        + ", held still " + juce::String(still.first, 6) + " and " + juce::String(still.second, 6));
             expectLessThan(swept.second, still.second * 1.5, "String Pick Position swept, turn");
+        }
+    }
+    /** Audit C17: an LFO's delay and fade-in start again whenever a sounding voice restarts. Mono, LFO 1 a sine on the
+        VCA at 0.5 with a delay of 0.3 s and a fade of 0.2 s, retrigger off and on, a key struck again in the release
+        where the LFO is near its trough: the VCA's gain moves less than 1/96 a sample (a full travel in 1 ms). */
+    void lfoRestartOnASoundingVoice()
+    {
+        beginTest("an LFO's delay and fade-in starting again on a sounding voice bring no step");
+        for (const bool retrigger : { false, true })
+            for (const int block : { 1, 32, 512 })
+            {
+                const auto render = [&](float amount)
+                {
+                    auto part = makePart();
+                    auto settings = vcaLfoSound(PlayMode::mono, amount);
+                    auto& lfo = settings.voice.lfos[0];
+                    lfo.retrigger = retrigger;
+                    lfo.delaySeconds = 0.3f;
+                    lfo.fadeSeconds = 0.2f;
+                    // At 0.75 s, the restart, the LFO stands at three quarters of a cycle: retriggered it has run 0.35 s
+                    // since its delay, free 0.65 s since the note.
+                    lfo.rateHz = retrigger ? 1.75f / 0.35f : 3.75f / 0.65f;
+                    return play(*part, settings, { { at(0.1), {} }, { at(0.6), { on(57) } }, { at(0.05), { off(57) } }, { at(0.2), { on(57) } } }, block);
+                };
+                const auto with = render(0.5f), without = render(0.0f);
+                const auto [step, before] = vcaGainSteps(with, without, ix(0.7), ix(0.8), ix(0.75));
+                const juce::String name = juce::String("retrigger ") + (retrigger ? "on" : "off") + ", block " + juce::String(block);
+                logMessage(name + ": the VCA at " + juce::String(before, 3) + " before the restart, its largest step " + juce::String(step, 5)
+                           + " a sample (the limit " + juce::String(1.0 / 96.0, 5) + ")");
+                expectLessThan(before, 0.75, name + ": the LFO is down when the key comes");
+                expectLessThan(step, 1.0 / 96.0, name);
+            }
+    }
+
+    /** Audit C18: a synced LFO with retrigger off follows the song position, so a loop or a locate jumped it. A held
+        note, LFO 1 a dotted-quarter sine on the VCA at 0.5; the host loops one bar (2 2/3 cycles: a third of a cycle
+        back at each pass) and later locates two beats on: the VCA's gain moves less than 1/96 a sample. (The paper's
+        loop of 15 beats is 10 whole cycles, which would not jump.) */
+    void songLockedLfoJumps()
+    {
+        beginTest("a song-locked LFO across a host loop and a locate brings no step");
+        for (const int block : { 1, 32, 512 })
+        {
+            // a bar looped at 2 s (beat 4 back to 0: the LFO from 0.567 to 1), then at 3 s a locate from beat 2 to beat 4
+            // (from 1 to 0.567)
+            const auto ppqAt = [](double t) { return t < 3.0 ? std::fmod(2.0 * t, 4.0) : 2.0 * t - 2.0; };
+            const auto render = [&](float amount)
+            {
+                auto part = makePart();
+                auto settings = vcaLfoSound(PlayMode::poly, amount);
+                auto& lfo = settings.voice.lfos[0];
+                lfo.sync = true;
+                lfo.division = 6; // 1/4.
+                lfo.retrigger = false;
+                return playWithSong(*part, settings, 3.5, block, { on(57) }, ppqAt);
+            };
+            const auto with = render(0.5f), without = render(0.0f);
+            const auto loop = vcaGainSteps(with, without, ix(1.9), ix(2.1), ix(2.0));
+            const auto locate = vcaGainSteps(with, without, ix(2.9), ix(3.1), ix(3.0));
+            const auto own = vcaGainSteps(with, without, ix(0.5), ix(1.9), ix(0.5));
+            logMessage("block " + juce::String(block) + ": the VCA's largest step a sample at the loop " + juce::String(loop.first, 5) + " (from "
+                       + juce::String(loop.second, 3) + "), at the locate " + juce::String(locate.first, 5) + " (from " + juce::String(locate.second, 3)
+                       + "), the LFO's own " + juce::String(own.first, 5));
+            expectLessThan(loop.second, 0.75, "the loop comes where the LFO is down");
+            expectLessThan(loop.first, 1.0 / 96.0, "the loop, block " + juce::String(block));
+            expectLessThan(locate.first, 1.0 / 96.0, "the locate, block " + juce::String(block));
+        }
+    }
+
+    /** L9: the first note after silence restarts the global LFOs while the last phrase's echoes still sound, and the
+        effect routes follow them. A global LFO square at 1 Hz on a flanger's depth after a delay, a phrase, its
+        echoes, the next phrase where the free square is low and the restart sends it high: above 3 kHz the next
+        phrase's start no louder than the square's own edges in the echoes (+3 dB). */
+    void globalLfoRestartUnderEchoes()
+    {
+        beginTest("a global LFO restarting under the last phrase's echoes brings no tick");
+        for (const int block : { 32, 512 })
+        {
+            auto engine = std::make_unique<EngineV3>();
+            engine->prepare(kRate, block, 1);
+            EngineSettings s;
+            auto& part = s.parts[0];
+            part = sineSound(PlayMode::poly);
+            part.voice.envelopes[0].attack = 0.02f;
+            part.voice.envelopes[0].release = 0.05f;
+            auto& glfo = part.globalLfos[0];
+            glfo.shape = LfoShape::square;
+            glfo.rateHz = 1.0f;
+            glfo.retrigger = true;
+            s.inserts[0][0] = InsertSettings::of(insertType::delay, { { 0, 300.0f }, { 1, 0.6f }, { 2, 0.5f } });
+            s.inserts[0][1] = InsertSettings::of(insertType::flanger, { { 1, 0.5f }, { 2, 0.5f }, { 3, 0.5f } });
+            part.effectRoutes[0].source = ModSource::glfo1;
+            part.effectRoutes[0].destination = effectDestination::insert(1, 1);
+            part.effectRoutes[0].amount = 0.5f;
+            std::vector<float> x;
+            juce::AudioBuffer<float> buffer(1, block);
+            const auto run = [&](double seconds, std::vector<EngineMidiEvent> events)
+            {
+                for (int done = 0; done < at(seconds); done += block)
+                {
+                    buffer.clear();
+                    engine->render(buffer, done == 0 ? std::span<const EngineMidiEvent>(events) : std::span<const EngineMidiEvent>(), s);
+                    x.insert(x.end(), buffer.getReadPointer(0), buffer.getReadPointer(0) + block);
+                }
+            };
+            // the square high from 0.1 s, low from 0.6, high 1.1, low 1.6; the next phrase at 1.85
+            run(0.1, {});
+            run(0.6, { on(57) });
+            run(1.15, { off(57) });
+            run(0.6, { on(57) });
+            const auto band = highBand(x);
+            const double restart = loudestMs(band, ix(1.84), ix(1.87));
+            const double edges = std::max(loudestMs(band, ix(1.09), ix(1.12)), loudestMs(band, ix(1.59), ix(1.62)));
+            logMessage("block " + juce::String(block) + ": above 3 kHz at the next phrase's start " + juce::String(restart, 1)
+                       + " dBFS, at the square's own edges in the echoes " + juce::String(edges, 1));
+            expectLessThan(restart - edges, 3.0, "block " + juce::String(block));
         }
     }
 };
