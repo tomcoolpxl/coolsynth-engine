@@ -1,0 +1,416 @@
+#include <juce_core/juce_core.h>
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <span>
+#include <vector>
+
+#include "synth/v3/EngineV3.h"
+
+/*
+    The engine never clicks on its own (CoolSynth's D430, docs/design/interface-packages/ENGINE-CLICK-FIXES.md): every
+    way a value that reaches the output can jump, where it is the engine's and not a sound's own extreme setting. Built
+    up chunk by chunk with the click fixes.
+*/
+namespace
+{
+    using namespace coolsynth::synth::v3;
+    using Wave = VaGenerator::Wave;
+    using Type = coolsynth::synth::EngineMidiEventType;
+
+    constexpr double kRate = 48000.0;
+
+    EngineMidiEvent event(Type type, int note = 0, float value = 1.0f)
+    {
+        EngineMidiEvent e;
+        e.type = type;
+        e.noteNumber = static_cast<std::uint8_t>(note);
+        e.value = value;
+        return e;
+    }
+
+    EngineMidiEvent on(int note, float velocity = 0.8f) { return event(Type::noteOn, note, velocity); }
+    EngineMidiEvent off(int note) { return event(Type::noteOff, note, 0.0f); }
+    EngineMidiEvent pedal(bool down) { return event(Type::sustainPedal, 0, down ? 1.0f : 0.0f); }
+
+    std::unique_ptr<Part> makePart()
+    {
+        auto part = std::make_unique<Part>();
+        part->prepare(kRate, 512, 1);
+        return part;
+    }
+
+    /** One step of a played line: `samples` rendered in host blocks of `block`, `events` at its first sample. */
+    struct Step
+    {
+        int samples;
+        std::vector<EngineMidiEvent> events;
+    };
+
+    std::vector<float> play(Part& part, const PartSettings& settings, const std::vector<Step>& steps, int block)
+    {
+        std::vector<float> out;
+        std::vector<float> left(static_cast<std::size_t>(block)), right(static_cast<std::size_t>(block));
+        for (const auto& step : steps)
+            for (int done = 0; done < step.samples; done += block)
+            {
+                const int n = std::min(block, step.samples - done);
+                std::fill(left.begin(), left.end(), 0.0f);
+                std::fill(right.begin(), right.end(), 0.0f);
+                const auto events = done == 0 ? std::span<const EngineMidiEvent>(step.events) : std::span<const EngineMidiEvent>();
+                part.render(left.data(), right.data(), n, events, settings, {});
+                out.insert(out.end(), left.begin(), left.begin() + n);
+            }
+        return out;
+    }
+
+    /** The band above 3 kHz: a fourth-order Butterworth high-pass (two RBJ biquads). */
+    std::vector<double> highBand(const std::vector<float>& x)
+    {
+        struct Biquad
+        {
+            double b0, b1, b2, a1, a2, x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+            double run(double v)
+            {
+                const double y = b0 * v + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+                x2 = x1; x1 = v; y2 = y1; y1 = y;
+                return y;
+            }
+        };
+        const auto highPass = [](double q)
+        {
+            const double w = 2.0 * juce::MathConstants<double>::pi * 3000.0 / kRate, alpha = std::sin(w) / (2.0 * q), a0 = 1.0 + alpha;
+            return Biquad { (1.0 + std::cos(w)) / 2.0 / a0, -(1.0 + std::cos(w)) / a0, (1.0 + std::cos(w)) / 2.0 / a0,
+                            -2.0 * std::cos(w) / a0, (1.0 - alpha) / a0 };
+        };
+        Biquad one = highPass(0.5412), two = highPass(1.3066);
+        std::vector<double> band(x.size());
+        for (std::size_t i = 0; i < x.size(); ++i)
+            band[i] = two.run(one.run(x[i]));
+        return band;
+    }
+
+    /** The loudest millisecond of a band in [from, to), dBFS. */
+    double loudestMs(const std::vector<double>& band, std::size_t from, std::size_t to)
+    {
+        constexpr std::size_t ms = 48;
+        double loudest = 1.0e-30;
+        for (std::size_t s = from; s + ms <= std::min(to, band.size()); s += ms / 4)
+        {
+            double sum = 0.0;
+            for (std::size_t i = s; i < s + ms; ++i)
+                sum += band[i] * band[i];
+            loudest = std::max(loudest, sum / static_cast<double>(ms));
+        }
+        return 10.0 * std::log10(loudest);
+    }
+
+    int at(double seconds) { return static_cast<int>(std::lround(seconds * kRate)); }
+    std::size_t ix(double seconds) { return static_cast<std::size_t>(std::lround(seconds * kRate)); }
+
+    // ---- Envelope restarts -----------------------------------------------------------------------------------------
+
+    enum class Route { env2OnCutoff, env3OnLevel };
+
+    /** A 55 Hz saw through a 600 Hz ladder; env2 (on the cutoff) or env3 (on the level) at attack 0, falling over
+        150 ms; the amplifier 2 ms up, 300 ms down. */
+    PartSettings restartSound(Route route, PlayMode mode)
+    {
+        PartSettings s;
+        s.playMode = mode;
+        auto& g = s.voice.generators[0];
+        g.type = generatorType::va;
+        const auto& va = VaGenerator::descriptor();
+        for (int i = 0; i < va.usedParams; ++i)
+            g.p[static_cast<std::size_t>(i)] = unitsToNormalised(va.params[static_cast<std::size_t>(i)], va.params[static_cast<std::size_t>(i)].def);
+        g.p[VaGenerator::shape] = unitsToNormalised(va.params[VaGenerator::shape], static_cast<float>(Wave::saw));
+        g.p[VaGenerator::unison] = 0.0f;
+        g.level = route == Route::env3OnLevel ? 0.0f : 0.8f;
+        auto& p1 = s.voice.processors[0];
+        p1.type = processorType::ladder;
+        const auto& ladder = LadderProcessor::descriptor();
+        for (int i = 0; i < ladder.usedParams; ++i)
+            p1.p[static_cast<std::size_t>(i)] = unitsToNormalised(ladder.params[static_cast<std::size_t>(i)], ladder.params[static_cast<std::size_t>(i)].def);
+        p1.p[LadderProcessor::cutoff] = unitsToNormalised(ladder.params[LadderProcessor::cutoff], 600.0f);
+        p1.p[LadderProcessor::resonance] = 0.0f;
+
+        Envelope::Parameters amp;
+        amp.attack = 0.002f;
+        amp.decay = 0.1f;
+        amp.sustain = 1.0f;
+        amp.release = 0.3f;
+        Envelope::Parameters snap;
+        snap.attack = 0.0f;
+        snap.decay = 0.15f;
+        snap.sustain = route == Route::env3OnLevel ? 0.3f : 0.0f;
+        snap.release = 0.05f;
+        s.voice.envelopes = { amp, snap, snap };
+        if (route == Route::env2OnCutoff)
+            s.voice.env2ToP1 = 0.4f;
+        else
+        {
+            MatrixSlot level;
+            level.source = ModSource::env3;
+            level.destination = modDestination::generator(0, modDestination::generatorField::level);
+            level.amount = 0.8f;
+            s.voice.matrix.add(level);
+        }
+        return s;
+    }
+
+    /** The 808 drums in Kit mode through the same ladder and routes. */
+    PartSettings kitSound(Route route)
+    {
+        auto s = restartSound(route, PlayMode::kit);
+        auto& g = s.voice.generators[0];
+        g.type = generatorType::drums808;
+        const auto& d = GeneratorSlot::typeTable().descriptor(g.type);
+        for (int i = 0; i < d.usedParams; ++i)
+            g.p[static_cast<std::size_t>(i)] = unitsToNormalised(d.params[static_cast<std::size_t>(i)], d.params[static_cast<std::size_t>(i)].def);
+        return s;
+    }
+}
+
+class V3NoClickTests final : public juce::UnitTest
+{
+public:
+    V3NoClickTests() : juce::UnitTest("V3 never clicks on its own", "V3") {}
+
+    void runTest() override
+    {
+        envelopeRestarts();
+        sustainMovedDuringTheDecay();
+        softerKeyStruckAgain();
+        kitStrikeOnARingingInstrument();
+        restartAtTheEndOfARelease();
+    }
+
+private:
+    /** Every way a key restarts a sounding voice, env2 on a cutoff and env3 on a level at attack 0: the band above 3 kHz
+        at the restart no more than 6 dB over a fresh note's start from silence (audit C1, the env2 and env3 half). */
+    void envelopeRestarts()
+    {
+        beginTest("env2 and env3 at attack 0 climb back to a restarted note with no tick");
+        for (const Route route : { Route::env2OnCutoff, Route::env3OnLevel })
+        {
+            const juce::String routeName = route == Route::env2OnCutoff ? "env2 on the cutoff" : "env3 on the level";
+            for (const int block : { 1, 32, 512 })
+            {
+                // A fresh note from silence: its start's own band.
+                double fresh = 0.0;
+                {
+                    auto part = makePart();
+                    const auto x = play(*part, restartSound(route, PlayMode::poly), { { at(0.1), {} }, { at(0.5), { on(33) } } }, block);
+                    fresh = loudestMs(highBand(x), ix(0.098), ix(0.112));
+                }
+                struct Case { const char* name; PlayMode mode; int key; bool pedal; };
+                for (const Case c : { Case { "mono, a new key in the release", PlayMode::mono, 36, false },
+                                      Case { "poly, the same key under the pedal", PlayMode::poly, 33, true } })
+                {
+                    auto part = makePart();
+                    const auto settings = restartSound(route, c.mode);
+                    std::vector<EngineMidiEvent> first { on(33) };
+                    if (c.pedal)
+                        first.insert(first.begin(), pedal(true));
+                    // held 0.5 s, let go; the key 0.15 s later, the amplifier still sounding
+                    const auto x = play(*part, settings, { { at(0.1), {} }, { at(0.5), first }, { at(0.15), { off(33) } }, { at(0.3), { on(c.key) } } }, block);
+                    const double restart = loudestMs(highBand(x), ix(0.748), ix(0.762));
+                    logMessage(routeName + ", " + c.name + ", block " + juce::String(block) + ": above 3 kHz the restart's loudest ms "
+                               + juce::String(restart, 1) + " dBFS, a fresh note's start " + juce::String(fresh, 1));
+                    expectLessThan(restart - fresh, 6.0, routeName + ", " + c.name + ", block " + juce::String(block));
+                }
+                if (block != 32)
+                    continue;
+                // A mono arp with every step struck twice: each hit after the first restarts the ringing voice. Struck
+                // with the amplifier open, the saw's own edges ring through the opened filter, so the measure is the same
+                // arp with the envelope's own attack at 2 ms, the straight ramp the rule allows.
+                {
+                    const auto arp = [&](float attack)
+                    {
+                        auto part = makePart();
+                        auto settings = restartSound(route, PlayMode::mono);
+                        settings.arp.enabled = true;
+                        settings.arp.ratchetCount = coolsynth::parameters::ArpRatchetChoice::x2;
+                        settings.arp.ratchetChance = 1.0f;
+                        settings.voice.envelopes[1].attack = attack;
+                        settings.voice.envelopes[2].attack = attack;
+                        return loudestMs(highBand(play(*part, settings, { { at(0.1), {} }, { at(1.0), { on(33) } } }, block)), ix(0.15), ix(1.1));
+                    };
+                    const double ratchets = arp(0.0f), ownRamp = arp(0.002f);
+                    logMessage(routeName + ", mono arp ratchets: the loudest ms " + juce::String(ratchets, 1) + " dBFS, with a 2 ms attack of its own "
+                               + juce::String(ownRamp, 1));
+                    expectLessThan(ratchets - ownRamp, 1.0, routeName + ", arp ratchets");
+                }
+                // A Kit strike on the drum still ringing, against the same strike from silence.
+                {
+                    auto part = makePart();
+                    const auto settings = kitSound(route);
+                    const auto x = play(*part, settings, { { at(0.1), {} }, { at(0.15), { on(48) } }, { at(0.3), { on(48) } } }, block);
+                    auto freshKit = makePart();
+                    const auto y = play(*freshKit, settings, { { at(0.25), {} }, { at(0.3), { on(48) } } }, block);
+                    const double struck = loudestMs(highBand(x), ix(0.248), ix(0.262));
+                    const double fromSilence = loudestMs(highBand(y), ix(0.248), ix(0.262));
+                    logMessage(routeName + ", a Kit strike on a ringing drum: " + juce::String(struck, 1) + " dBFS, from silence " + juce::String(fromSilence, 1));
+                    expectLessThan(struck - fromSilence, 6.0, routeName + ", Kit strike");
+                }
+            }
+        }
+    }
+
+    /** Audit C16: the sustain moved while the decay runs. The envelope's largest step per sample stays within its own
+        (the same envelope's with the sustain left alone, its attack's steepest). */
+    void sustainMovedDuringTheDecay()
+    {
+        beginTest("a sustain moved during the decay moves the envelope without a step");
+        const auto run = [](bool move)
+        {
+            Envelope e;
+            e.setSampleRate(kRate);
+            Envelope::Parameters p;
+            p.attack = 0.005f;
+            p.decay = 1.0f;
+            p.sustain = 0.2f;
+            p.release = 0.3f;
+            e.setParameters(p);
+            e.noteOn(1.0f);
+            float previous = 0.0f, largest = 0.0f;
+            for (std::size_t i = 0; i < ix(2.0); ++i)
+            {
+                if (move && i == ix(0.3))
+                {
+                    p.sustain = 0.8f;
+                    e.setParameters(p);
+                }
+                const float v = e.getNextSample();
+                largest = std::max(largest, std::abs(v - previous));
+                previous = v;
+            }
+            return std::make_pair(largest, previous);
+        };
+        const auto still = run(false), moved = run(true);
+        logMessage("sustain 0.2 to 0.8 at 0.3 s into a 1 s decay: largest step " + juce::String(moved.first, 5) + ", the envelope's own "
+                   + juce::String(still.first, 5) + "; it settles at " + juce::String(moved.second, 3));
+        expectLessThan(moved.first, still.first * 1.001f, "no step larger than the envelope's own");
+        expectWithinAbsoluteError(moved.second, 0.8f, 0.001f, "and it reaches the new sustain");
+    }
+
+    /** Found at engine 05465dc: a key struck again more softly, on an envelope already above its new peak, goes to the
+        decay, which at 0 drops in one sample. Its largest step stays within the attack's own steepest (2 ms). */
+    void softerKeyStruckAgain()
+    {
+        beginTest("a softer key struck again comes down without a step");
+        const auto run = [](float second, std::vector<float>* trace)
+        {
+            Envelope e;
+            e.setSampleRate(2.0 * kRate); // a voice's rate
+            e.setSmoothReattack(true);    // as env1
+            Envelope::Parameters p;
+            p.attack = 0.002f;
+            p.decay = 0.0f;
+            p.sustain = 1.0f;
+            p.release = 0.3f;
+            p.velocitySensitivity = 1.0f;
+            e.setParameters(p);
+            e.noteOn(1.0f);
+            float previous = 0.0f, largest = 0.0f, attackLargest = 0.0f;
+            for (std::size_t i = 0; i < 2 * ix(0.2); ++i)
+            {
+                if (i == 2 * ix(0.1))
+                {
+                    attackLargest = largest;
+                    largest = 0.0f;
+                    e.noteOn(second);
+                }
+                const float v = e.getNextSample();
+                largest = std::max(largest, std::abs(v - previous));
+                previous = v;
+                if (trace != nullptr)
+                    trace->push_back(v);
+            }
+            return std::make_tuple(largest, attackLargest, previous);
+        };
+        const auto [drop, attack, settled] = run(40.0f / 127.0f, nullptr);
+        logMessage("127 then 40 at decay 0: largest step " + juce::String(drop, 5) + ", the attack's own " + juce::String(attack, 5)
+                   + "; it settles at " + juce::String(settled, 3));
+        expectLessThan(drop, attack, "no step larger than the attack's own");
+        expectWithinAbsoluteError(settled, 40.0f / 127.0f, 0.001f, "and it reaches the softer key's level");
+    }
+
+    /** Audit M5: a Kit strike re-attacks env1 for every instrument still ringing in the voice. A loud drum, then a soft
+        kick 50 ms later, env1 velocity 1 and sustain 0.5: the ringing drum's level comes down no faster than its own
+        envelope moves (its attack excepted, the voice's 0.5 ms). */
+    void kitStrikeOnARingingInstrument()
+    {
+        beginTest("a soft Kit strike under a ringing drum moves its level without a step");
+        auto settings = kitSound(Route::env2OnCutoff);
+        settings.voice.env2ToP1 = 0.0f;
+        auto& amp = settings.voice.envelopes[0];
+        amp.attack = 0.002f;
+        amp.decay = 0.03f;
+        amp.sustain = 0.5f;
+        amp.release = 0.3f;
+        amp.velocitySensitivity = 1.0f;
+        auto part = makePart();
+        std::vector<float> level;
+        const auto follow = [&](int samples, std::vector<EngineMidiEvent> events)
+        {
+            for (int i = 0; i < samples; ++i)
+            {
+                play(*part, settings, { { 1, i == 0 ? events : std::vector<EngineMidiEvent> {} } }, 1);
+                level.push_back(part->voiceForTesting(0).ampLevel());
+            }
+        };
+        follow(at(0.05), { on(48, 1.0f) });
+        const auto strike = level.size();
+        follow(at(0.05), { on(36, 40.0f / 127.0f) });
+        float own = 0.0f, atStrike = 0.0f;
+        for (std::size_t i = ix(0.004); i < strike; ++i)
+            own = std::max(own, std::abs(level[i] - level[i - 1]));
+        for (std::size_t i = strike; i < level.size(); ++i)
+            atStrike = std::max(atStrike, std::abs(level[i] - level[i - 1]));
+        logMessage("Kit: a ringing drum at " + juce::String(level[strike - 1], 3) + " struck by a soft kick: its level's largest step "
+                   + juce::String(atStrike, 5) + ", its own decay's " + juce::String(own, 5) + "; then " + juce::String(level.back(), 3));
+        expectLessThan(atStrike, std::max(own, 1.0e-6f) * 1.001f, "the ringing drum's level moves no faster than its own decay");
+    }
+
+    /** Audit M7: a voice whose amplifier is under 1e-4 is restarted with no steal fade, though the processors can make
+        its output louder than its amplifier. A ladder singing at full resonance and drive 24, a new note on its voice at
+        the very end of its release: the output's step at the restart under -80 dBFS. */
+    void restartAtTheEndOfARelease()
+    {
+        beginTest("a voice restarted at the end of its release, its ladder still singing, starts without a step");
+        auto settings = restartSound(Route::env2OnCutoff, PlayMode::poly);
+        settings.polyphony = 1;
+        settings.voice.env2ToP1 = 0.0f;
+        auto& p1 = settings.voice.processors[0];
+        const auto& ladder = LadderProcessor::descriptor();
+        p1.p[LadderProcessor::resonance] = 1.0f;
+        p1.p[LadderProcessor::drive] = unitsToNormalised(ladder.params[LadderProcessor::drive], 24.0f);
+        auto& amp = settings.voice.envelopes[0];
+        amp.release = 0.3f;
+        amp.releaseCurve = 0.0f; // a straight line down, 3.5e-5 a voice sample
+        auto part = makePart();
+        // Held 0.3 s, then released, sample by sample until the amplifier is just under 1e-4.
+        auto x = play(*part, settings, { { at(0.1), {} }, { at(0.3), { on(45) } } }, 32);
+        for (int i = 0; i < at(0.5); ++i)
+        {
+            const auto b = play(*part, settings, { { 1, i == 0 ? std::vector<EngineMidiEvent> { off(45) } : std::vector<EngineMidiEvent> {} } }, 1);
+            x.push_back(b[0]);
+            if (part->voiceForTesting(0).ampLevel() < 1.0e-4f)
+                break;
+        }
+        const float ampThen = part->voiceForTesting(0).ampLevel();
+        const auto restart = x.size();
+        const auto c = play(*part, settings, { { at(0.02), { on(57) } } }, 1);
+        // Restarted without a fade, the old note is cut from its last sample to nothing: that sample is the step.
+        const float last = std::abs(x[restart - 1]);
+        logMessage("restarted at an amplifier of " + juce::String(ampThen, 6) + ", the voice's last sample "
+                   + juce::String(juce::Decibels::gainToDecibels(last, -200.0f), 1) + " dBFS; the new note's first ms peaks at "
+                   + juce::String(juce::Decibels::gainToDecibels(juce::FloatVectorOperations::findMaximum(c.data(), at(0.001)), -200.0f), 1) + " dBFS");
+        expect(ampThen > 0.0f, "the key comes while the release still runs");
+        expectLessThan(last, 1.0e-4f, "what is cut is under -80 dBFS");
+    }
+};
+
+static V3NoClickTests v3NoClickTests;

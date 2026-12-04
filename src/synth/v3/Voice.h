@@ -341,7 +341,7 @@ namespace coolsynth::synth::v3
         void startPendingNote(const VoiceGlobals& globals) noexcept;
         /** Each envelope's time factor for a note, from the matrix's envelope-time slots. */
         [[nodiscard]] std::array<float, envelopeCount> envelopeTimeFactors(const ModSources& base, const NoteStart& start, float random) const noexcept;
-        void startEnvelopes(const std::array<float, envelopeCount>& timeFactors) noexcept;
+        void startEnvelopes(const std::array<float, envelopeCount>& timeFactors, bool overSound = false) noexcept; // overSound: a sounding voice restarted
         void retarget(int noteNumber, float detuneCents, bool glide) noexcept;
         void renderSubBlock(float* left, float* right, int offset, int n, const VoiceSettings& settings, const VoiceGlobals& globals,
                             float* const* taps) noexcept;

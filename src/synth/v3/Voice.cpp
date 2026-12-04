@@ -43,6 +43,8 @@ namespace coolsynth::synth::v3
         for (auto& e : envelopes)
             e.setSampleRate(newSampleRate);
         envelopes[0].setSmoothReattack(true); // the amplifier's: a sounding note struck again climbs back without a tick
+        envelopes[1].setFloorReattack(true);  // the filter envelope's and the third's the same, never in under 2 ms (D432)
+        envelopes[2].setFloorReattack(true);
         for (std::size_t i = 0; i < lfos.size(); ++i)
             lfos[i].prepare(newSampleRate, seed * 31u + static_cast<std::uint32_t>(i) + 1u);
         for (auto& applied : appliedEnvelopes)
@@ -175,7 +177,7 @@ namespace coolsynth::synth::v3
             g.slot.strike(start.velocity);  // a string is plucked again, a kick struck; oscillators run on
         }
         retarget(start.note, start.detuneCents, start.glideFrom >= 0);
-        startEnvelopes(envelopeTimeFactors(sources, start, noteRandom)); // this voice's sources are current
+        startEnvelopes(envelopeTimeFactors(sources, start, noteRandom), true); // this voice's sources are current
     }
 
     void Voice::strikeKit(const NoteStart& start) noexcept
@@ -222,11 +224,11 @@ namespace coolsynth::synth::v3
         return factors;
     }
 
-    void Voice::startEnvelopes(const std::array<float, envelopeCount>& timeFactors) noexcept
+    void Voice::startEnvelopes(const std::array<float, envelopeCount>& timeFactors, bool overSound) noexcept
     {
         const float keyOctaves = (static_cast<float>(note.note) - 60.0f) / 12.0f;
         for (std::size_t i = 0; i < envelopes.size(); ++i)
-            envelopes[i].noteOn(note.velocity, keyOctaves, timeFactors[i]);
+            envelopes[i].noteOn(note.velocity, keyOctaves, timeFactors[i], overSound);
     }
 
     void Voice::legato(const NoteStart& start) noexcept

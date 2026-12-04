@@ -76,6 +76,11 @@ namespace coolsynth::synth::v3
             curve. A slower climb and every other start keep the curve. */
         void setSmoothReattack(bool smooth) noexcept { smoothReattack = smooth; }
 
+        /** The filter envelope and the third (env2, env3; CoolSynth's D432): a key that restarts it while it still sounds,
+            with a climb steeper than a straight 2 ms ramp over the same climb, climbs back over a raised cosine of its
+            own length or 2 ms, whichever is longer. A slower climb and every other start keep the curve. */
+        void setFloorReattack(bool floor) noexcept { floorReattack = floor; }
+
         [[nodiscard]] const Parameters& getParameters() const noexcept { return parameters; }
         [[nodiscard]] bool isActive() const noexcept { return stage != Stage::idle; }
         [[nodiscard]] Stage getStage() const noexcept { return stage; }
@@ -113,8 +118,9 @@ namespace coolsynth::synth::v3
             keyOctaves: the note's distance from C4 in octaves, for key time tracking. timeFactor
             stretches every time of this note (the matrix's envelope-time destinations), on top of Times.
         */
-        void noteOn(float velocity = 1.0f, float keyOctaves = 0.0f, float timeFactor = 1.0f) noexcept
+        void noteOn(float velocity = 1.0f, float keyOctaves = 0.0f, float timeFactor = 1.0f, bool overSound = false) noexcept
         {
+            restartOverSound = overSound; // a sounding voice restarted: a floorReattack envelope at 0 climbs as one above it
             const float sensitivity = parameters.velocitySensitivity;
             peak = 1.0f - sensitivity + sensitivity * std::clamp(velocity, 0.0f, 1.0f);
             // Times 1 leaves the factor as it was, bit for bit.
@@ -170,10 +176,12 @@ namespace coolsynth::synth::v3
                     break;
 
                 case Stage::decay:
-                    value = segmentStep(sustainLevel());
+                    // towards the sustain it started for: a sustain moved meanwhile is followed from the decay's end
+                    // (audit C16), as the sustain stage follows it, not stepped into the segment
+                    value = segmentStep(decayTarget);
                     if (segmentDone())
                     {
-                        value = sustainLevel();
+                        value = decayTarget;
                         endDecay();
                     }
                     break;
@@ -253,9 +261,15 @@ namespace coolsynth::synth::v3
         {
             if (value >= peak)
             {
-                // Already at or above the new peak: settle towards the sustain of this velocity.
+                // Already at or above the new peak: settle towards the sustain of this velocity. A softer key struck
+                // again comes down that way no steeper than a climb back would go up: a decay of 0 would drop the
+                // level in one sample (found at engine 05465dc).
                 if (value > peak + kSilent)
+                {
                     startDecay();
+                    if (restrike && climbsSteeperThanFloor(parameters.decayCurve))
+                        floorSegment();
+                }
                 else
                 {
                     value = peak;
@@ -278,20 +292,38 @@ namespace coolsynth::synth::v3
             // sample over a wave at full swing, which the processors before the amplifier cannot round off
             // (docs/research/crackle-investigation.md, Folded Reese). A slower climb keeps its curve, sample for
             // sample: a pad's swell is the sound's own (CoolSynth's docs/research/engine-click-trial.md).
-            segmentRaisedCosine = reattack && smoothReattack && climbsSteeperThanFloor();
+            // env2 and env3 the same way, but never shorter than the 2 ms they are measured against, and from 0 too when
+            // the voice still sounds: at an attack of 0 they would otherwise move a filter or a level in one sample under
+            // a sounding wave (audit C1, the trial's rule).
+            const bool overSound = reattack || (restrike && floorReattack && restartOverSound);
+            if (overSound && climbsSteeperThanFloor(parameters.attackCurve))
+            {
+                if (floorReattack)
+                    floorSegment();
+                else
+                    segmentRaisedCosine = smoothReattack;
+            }
         }
 
-        /** The attack segment just started: is its steepest point steeper than a straight ramp over the same climb in
+        /** The segment just started: is its steepest point steeper than a straight ramp over the same distance in
             reattackFloorSeconds? (The click trial's rule, CoolSynth's docs/research/engine-click-trial.md.) */
-        [[nodiscard]] bool climbsSteeperThanFloor() const noexcept
+        [[nodiscard]] bool climbsSteeperThanFloor(float curve) const noexcept
         {
-            // The curve's steepest slope over its mean: at its start when it rises fast first, at its end otherwise.
-            const double c = static_cast<double>(parameters.attackCurve) * curveRange;
+            // The curve's steepest slope over its mean: at its start when it moves fast first, at its end otherwise.
+            const double c = static_cast<double>(curve) * curveRange;
             double steepest = 1.0;
             if (! segmentLinear)
                 steepest = c < 0.0 ? c / (std::exp(c) - 1.0) : c * std::exp(c) / (std::exp(c) - 1.0);
-            const double floorSamples = std::max(1.0, static_cast<double>(reattackFloorSeconds) * sampleRate);
-            return static_cast<double>(segmentLength) < steepest * floorSamples;
+            return static_cast<double>(segmentLength) < steepest * floorSamples();
+        }
+
+        [[nodiscard]] double floorSamples() const noexcept { return std::max(1.0, static_cast<double>(reattackFloorSeconds) * sampleRate); }
+
+        /** The segment just started becomes a raised cosine of its own length or the floor's, whichever is longer. */
+        void floorSegment() noexcept
+        {
+            segmentRaisedCosine = true;
+            segmentLength = std::max(segmentLength, static_cast<int>(std::lround(floorSamples())));
         }
 
         void startHold() noexcept
@@ -307,7 +339,11 @@ namespace coolsynth::synth::v3
             stageLength = samples;
         }
 
-        void startDecay() noexcept { startSegment(Stage::decay, parameters.decay, parameters.decayCurve); }
+        void startDecay() noexcept
+        {
+            decayTarget = sustainLevel();
+            startSegment(Stage::decay, parameters.decay, parameters.decayCurve);
+        }
 
         void endDecay() noexcept
         {
@@ -348,8 +384,11 @@ namespace coolsynth::synth::v3
         int segmentLength = 1;
         int segmentIndex = 0;
         bool segmentLinear = true;
-        bool segmentRaisedCosine = false; // a re-attack of a sounding amplifier (smoothReattack)
+        bool segmentRaisedCosine = false; // a re-attack of a sounding envelope (smoothReattack, floorReattack)
         bool smoothReattack = false;
+        bool floorReattack = false;
+        bool restartOverSound = false; // the last noteOn restarted a voice that still sounds
+        float decayTarget = 0.0f; // the sustain level the running decay was started for
         double segmentRatio = 1.0;
         double segmentPower = 1.0;
         double segmentDenominator = 1.0;
