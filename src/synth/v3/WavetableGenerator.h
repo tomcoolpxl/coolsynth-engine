@@ -60,6 +60,7 @@ namespace coolsynth::synth::v3
         void prepare(double newSampleRate, int maxSubBlock, SlotMemory& memory) noexcept
         {
             sampleRate = std::max(1000.0, newSampleRate);
+            presenceStep = static_cast<float>(1.0 / (0.005 * sampleRate));
             bank = &WavetableBank::instance();
             const auto n = static_cast<std::size_t>(std::max(1, maxSubBlock));
             signalTrack = memory.take(n);
@@ -87,6 +88,8 @@ namespace coolsynth::synth::v3
             cursor = 0;
             positionPrimed = false;
             phasesPending = false;
+            presencePrimed = false;
+            lastUser = nullptr;
             std::fill(signalTrack.begin(), signalTrack.end(), 0.0f);
             std::fill(wrapTrack.begin(), wrapTrack.end(), -1.0f);
             input = {};
@@ -99,10 +102,22 @@ namespace coolsynth::synth::v3
         void process(float* left, float* right, int numSamples, const SlotParams& params) noexcept
         {
             const int tableIndex = juce::jlimit(0, WavetableBank::tableCount - 1, static_cast<int>(std::lround(params.p[table])));
-            // The user's own table when the slot names one; nothing while it loads.
-            const UserWavetable* user = params.userSound >= 0 ? UserLibrary::instance().wavetable(params.userSound) : nullptr;
-            const bool silent = params.userSound >= 0 && user == nullptr;
+            // The user's own table when the slot names one; nothing while it loads. One arriving under a note fades in
+            // over 5 ms, and one leaving fades out over 5 ms, read meanwhile from the table that was there (a table no
+            // slot names stays in memory for seconds after: UserLibrary).
+            const UserWavetable* named = params.userSound >= 0 ? UserLibrary::instance().wavetable(params.userSound) : nullptr;
+            const float presenceTarget = params.userSound >= 0 && named == nullptr ? 0.0f : 1.0f;
+            if (! presencePrimed)
+            {
+                presence = presenceTarget;
+                presencePrimed = true;
+            }
+            if (named != nullptr || params.userSound < 0)
+                lastUser = named;
+            const UserWavetable* user = params.userSound >= 0 ? lastUser : nullptr;
+            const bool silent = params.userSound >= 0 && (user == nullptr || (presence <= 0.0f && presenceTarget <= 0.0f));
             const int frameCount = user != nullptr ? user->frameCount : WavetableBank::frames;
+            const bool presenceFading = presence != presenceTarget;
             auto frameAt = [&](int frameIndex, int level) noexcept
             {
                 return user != nullptr ? user->frame(frameIndex, level) : bank->frame(tableIndex, frameIndex, level);
@@ -179,6 +194,13 @@ namespace coolsynth::synth::v3
                     phases[ui] += steps[ui];
                     phases[ui] -= std::floor(phases[ui]);
                 }
+                if (presenceFading)
+                {
+                    presence = presenceTarget > presence ? std::min(presenceTarget, presence + presenceStep) : std::max(presenceTarget, presence - presenceStep);
+                    sumLeft *= presence;
+                    sumRight *= presence;
+                    sumMono *= presence;
+                }
 
                 float wrapTau = -1.0f;
                 const double next = referencePhase + referenceStep;
@@ -209,6 +231,8 @@ namespace coolsynth::synth::v3
                 signalTrack[static_cast<std::size_t>(s)] = outMono;
                 wrapTrack[static_cast<std::size_t>(s)] = outWrap;
             }
+            if (presence <= 0.0f && presenceTarget <= 0.0f)
+                lastUser = nullptr; // faded out: the table that left is no longer read
         }
 
     private:
@@ -240,6 +264,10 @@ namespace coolsynth::synth::v3
         float currentPosition = 0.0f;
         bool positionPrimed = false;
         bool phasesPending = false;
+        // The user's table fading in as it arrives or out as it leaves, and the last one there was.
+        const UserWavetable* lastUser = nullptr;
+        float presence = 1.0f, presenceStep = 1.0f;
+        bool presencePrimed = false;
         std::uint32_t rng = 1, rngStart = 1;
         std::array<float, 4> ringLeft {}, ringRight {}, ringMono {}, ringWrap {};
         unsigned int cursor = 0;

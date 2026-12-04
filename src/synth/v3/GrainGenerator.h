@@ -72,6 +72,7 @@ namespace coolsynth::synth::v3
         void prepare(double newSampleRate, int maxSubBlock, SlotMemory& memory) noexcept
         {
             sampleRate = std::max(1000.0, newSampleRate);
+            fadeStep = static_cast<float>(1.0 / (0.005 * sampleRate));
             bank = &SampleBank::instance();
             const auto n = static_cast<std::size_t>(std::max(1, maxSubBlock));
             signalTrack = memory.take(n);
@@ -128,19 +129,17 @@ namespace coolsynth::synth::v3
             }
             if (liveMode)
             {
-                // Grains reading the live recording end: the source is a sample again.
-                for (auto& g : grains)
-                    g.active = false;
+                // Grains reading the live recording fade out over 5 ms: the source is a sample again.
+                fadeOutGrains();
                 liveMode = false;
             }
 
-            // The user's own sample when the slot names one. Grains still reading a source that was swapped or
-            // dropped end at once rather than read freed memory.
+            // The user's own sample when the slot names one. Grains still reading a source that was swapped or let go
+            // fade out over 5 ms, reading it meanwhile: a file no slot names stays in memory for seconds (UserLibrary).
             const UserGrainSource* user = params.userSound >= 0 ? UserLibrary::instance().grains(params.userSound) : nullptr;
             if (user != grainSource)
             {
-                for (auto& g : grains)
-                    g.active = false;
+                fadeOutGrains();
                 grainSource = user;
             }
             const bool silent = params.userSound >= 0 && user == nullptr;
@@ -181,8 +180,10 @@ namespace coolsynth::synth::v3
                     from -= frames * std::floor(from / frames);
 
                     g->active = true;
+                    g->fading = false;
                     g->offset = offset;
                     g->frame = from;
+                    g->frames = frames;
                     g->step = grainRatio * framesPerSample;
                     g->data = user != nullptr ? user->data(SampleBank::levelFor(grainRatio)) : bank->data(which, SampleBank::levelFor(grainRatio));
                     g->phase = 0.0f;
@@ -197,32 +198,7 @@ namespace coolsynth::synth::v3
             }
             untilNext -= static_cast<double>(n);
 
-            for (auto& g : grains)
-            {
-                if (! g.active)
-                    continue;
-                for (int s = g.offset; s < n; ++s)
-                {
-                    const int index = static_cast<int>(g.frame);
-                    const float v = SampleGenerator::hermite(g.data + index, static_cast<float>(g.frame - index));
-                    // A smooth bump, close to a Hann window and far cheaper: (4 x (1 - x)) squared.
-                    const float bump = 4.0f * g.phase * (1.0f - g.phase);
-                    const float windowed = v * bump * bump;
-                    sumLeft[static_cast<std::size_t>(s)] += windowed * g.gainLeft;
-                    sumRight[static_cast<std::size_t>(s)] += windowed * g.gainRight;
-
-                    g.frame += g.step;
-                    if (g.frame >= frames)
-                        g.frame -= frames;
-                    g.phase += g.phaseStep;
-                    if (g.phase >= 1.0f)
-                    {
-                        g.active = false;
-                        break;
-                    }
-                }
-                g.offset = 0;
-            }
+            renderGrains(n, liveSource);
 
             scanFrames += static_cast<double>(n) * juce::jlimit(-2.0, 2.0, static_cast<double>(params.p[scan])) * framesPerSample;
             scanFrames -= frames * std::floor(scanFrames / frames);
@@ -241,11 +217,11 @@ namespace coolsynth::synth::v3
         {
             if (! liveMode)
             {
-                for (auto& g : grains) // grains reading a sample end: the source is the recording now
-                    g.active = false;
+                fadeOutGrains(); // grains reading a sample fade out over 5 ms: the source is the recording now
                 liveMode = true;
                 grainSource = nullptr;
             }
+            liveSource = &live;
             const int n = std::min(numSamples, static_cast<int>(sumLeft.size()));
             const bool frozen = std::abs(params.p[scan]) < 0.01f;
             if (! frozen)
@@ -262,10 +238,13 @@ namespace coolsynth::synth::v3
             const double overlap = std::min(static_cast<double>(maxGrains), sizeSamples / interval);
             const float level = static_cast<float>(std::min(1.0, 0.9 / std::sqrt(0.41 * overlap)));
 
-            // A grain must not catch up with the recording: it starts at least as far back as it reads in its life.
+            // A grain must not catch up with the recording: it starts at least as far back as it reads in its life. Frozen,
+            // Position counts from the newest frame as before, but no grain starts nearer than it reads either: there the
+            // newest frame meets the oldest, a second earlier, and a grain read across them stepped (M10).
             const double fastest = ratio * std::exp2(pitchAmount * pitchAmount * pitchSpraySemitones / 12.0);
             const double room = frames - 4.0;
-            const double ahead = std::min(room, frozen ? 4.0 : sizeSamples * framesPerSample * std::max(1.0, fastest) + 4.0);
+            const double nearest = std::min(room, sizeSamples * framesPerSample * std::max(1.0, fastest) + 4.0);
+            const double ahead = frozen ? std::min(room, 4.0) : nearest;
             const double reach = std::max(0.0, room - ahead);
             const double back = ahead + juce::jlimit(0.0, 1.0, static_cast<double>(params.p[position])) * reach;
 
@@ -279,14 +258,16 @@ namespace coolsynth::synth::v3
                 {
                     const double detune = pitchAmount * pitchAmount * pitchSpraySemitones * nextBipolar();
                     const double grainRatio = ratio * std::exp2(detune / 12.0);
-                    const double distance = juce::jlimit(ahead, room, back + sprayAmount * sprayAmount * 0.5 * reach * nextBipolar());
+                    const double distance = juce::jlimit(nearest, room, back + sprayAmount * sprayAmount * 0.5 * reach * nextBipolar());
                     // The recording's newest frame is at the end of this block; a grain starting earlier in it starts further back.
                     double from = static_cast<double>(live.writePosition()) - static_cast<double>(n - offset) * framesPerSample - distance;
                     from -= frames * std::floor(from / frames);
 
                     g->active = true;
+                    g->fading = false;
                     g->offset = offset;
                     g->frame = from;
+                    g->frames = frames;
                     g->step = grainRatio * framesPerSample;
                     g->data = nullptr;
                     g->level = SampleBank::levelFor(grainRatio);
@@ -301,22 +282,49 @@ namespace coolsynth::synth::v3
             }
             untilNext -= static_cast<double>(n);
 
+            renderGrains(n, &live);
+            finish(left, right, numSamples, n, params);
+        }
+
+        /** Every sounding grain into this block's sums: a sample's grains from their data, the live recording's from
+            `live` (when there is none, they end). A fading grain falls to silence over 5 ms. */
+        void renderGrains(int n, const LiveBuffer* live) noexcept
+        {
             for (auto& g : grains)
             {
                 if (! g.active)
                     continue;
+                if (g.data == nullptr && live == nullptr)
+                {
+                    g.active = false;
+                    continue;
+                }
                 for (int s = g.offset; s < n; ++s)
                 {
-                    const float v = live.read(g.level, g.frame);
+                    float v;
+                    if (g.data != nullptr)
+                    {
+                        const int index = static_cast<int>(g.frame);
+                        v = SampleGenerator::hermite(g.data + index, static_cast<float>(g.frame - index));
+                    }
+                    else
+                        v = live->read(g.level, g.frame);
+                    // A smooth bump, close to a Hann window and far cheaper: (4 x (1 - x)) squared.
                     const float bump = 4.0f * g.phase * (1.0f - g.phase);
-                    const float windowed = v * bump * bump;
+                    float windowed = v * bump * bump;
+                    if (g.fading)
+                    {
+                        windowed *= g.fade;
+                        g.fade -= fadeStep;
+                    }
                     sumLeft[static_cast<std::size_t>(s)] += windowed * g.gainLeft;
                     sumRight[static_cast<std::size_t>(s)] += windowed * g.gainRight;
+
                     g.frame += g.step;
-                    if (g.frame >= frames)
-                        g.frame -= frames;
+                    if (g.frame >= g.frames)
+                        g.frame -= g.frames;
                     g.phase += g.phaseStep;
-                    if (g.phase >= 1.0f)
+                    if (g.phase >= 1.0f || (g.fading && g.fade <= 0.0f))
                     {
                         g.active = false;
                         break;
@@ -324,7 +332,17 @@ namespace coolsynth::synth::v3
                 }
                 g.offset = 0;
             }
-            finish(left, right, numSamples, n, params);
+        }
+
+        /** The sounding grains' source is going: they fade out over 5 ms, reading it meanwhile. */
+        void fadeOutGrains() noexcept
+        {
+            for (auto& g : grains)
+                if (g.active && ! g.fading)
+                {
+                    g.fading = true;
+                    g.fade = 1.0f;
+                }
         }
 
         /** The block's sums out, two samples late, with the previous generator's ring or AM on them. */
@@ -361,10 +379,13 @@ namespace coolsynth::synth::v3
             int offset = 0;        // where in the current block it begins
             double frame = 0.0;    // in source frames
             double step = 0.0;
+            double frames = 0.0;   // its source's length, where it wraps
             const float* data = nullptr; // a sample's band level, or null when reading the live recording
             int level = 0;               // the live recording's band level
             float phase = 0.0f, phaseStep = 0.0f; // through its window
             float gainLeft = 0.0f, gainRight = 0.0f;
+            bool fading = false; // its source went: it falls to silence
+            float fade = 1.0f;
         };
 
         Grain* freeGrain() noexcept
@@ -388,6 +409,8 @@ namespace coolsynth::synth::v3
         const SampleBank* bank = nullptr;
         const UserGrainSource* grainSource = nullptr; // the user's sample the grains read, or none (the factory's)
         bool liveMode = false;                        // the grains read the voice's live recording
+        const LiveBuffer* liveSource = nullptr;       // the voice's recording, for live grains fading out after it
+        float fadeStep = 1.0f;                        // a fading grain's fall per sample: 5 ms
         std::array<Grain, maxGrains> grains {};
         double untilNext = 0.0;  // output samples until the next grain starts
         double scanFrames = 0.0; // how far Scan has moved the spot

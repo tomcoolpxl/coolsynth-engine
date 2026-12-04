@@ -71,6 +71,7 @@ namespace coolsynth::synth::v3
         static constexpr int mostAttackSlices = 128;              // Attacks
         static constexpr int latencySamples = generatorLatencySamples;
         static constexpr double endFadeFrames = 480.0; // 10 ms of a generated sample
+        static constexpr double endFadeSeconds = 0.010; // and of a recording played to its end
         static constexpr double shortestLoopFrames = 64.0;
         static constexpr int firstInstrument = SampleBank::sampleCount; // Sample values from here on are catalogue instruments
 
@@ -227,6 +228,8 @@ namespace coolsynth::synth::v3
             riseIndex = 0;
             capturing = false;
             struck = false;
+            loopHeld.valid = false;
+            jump = {};
         }
 
         void noteOn(const NoteContext& context) noexcept
@@ -264,6 +267,23 @@ namespace coolsynth::synth::v3
         void process(float* left, float* right, int numSamples, const SlotParams& params) noexcept
         {
             const int which = std::max(0, static_cast<int>(std::lround(params.p[sample])));
+            // The Sample Source changed under a sounding note: what sounded fades out over 5 ms. Another generated
+            // sample goes on from the same place, rising over 2 ms; an instrument or the user's file waits for the next
+            // note, as it would have to start. An instrument's note keeps its own instrument and style (D155).
+            const int source = params.userSound >= 0 ? userSource : which >= firstInstrument ? instrumentSource : std::min(which, SampleBank::sampleCount - 1);
+            if (! startPending && ! finished && sourcePlaying != noSource && source != sourcePlaying)
+            {
+                captureTail(params);
+                if (source < 0 || sourcePlaying < 0)
+                {
+                    finished = true;
+                    zone = nullptr;
+                    slicing = false;
+                    hold(nullptr);
+                    playingStyle = nullptr;
+                }
+            }
+            sourcePlaying = source;
             if (params.userSound >= 0)
             {
                 const LoadedStyle* user = UserLibrary::instance().sample(params.userSound);
@@ -360,11 +380,10 @@ namespace coolsynth::synth::v3
             const float* fuller = bank->data(which, lowerLevel);
             const float* darker = bank->data(which, lowerLevel + 1);
 
-            const double loopFrom = juce::jlimit(0.0, frames - shortestLoopFrames, static_cast<double>(params.p[loopStart]) * frames);
-            const double loopTo = juce::jlimit(loopFrom + shortestLoopFrames, frames, static_cast<double>(params.p[loopEnd]) * frames);
-            const double loopFrames = loopTo - loopFrom;
-            const bool wholeSample = loopFrames >= frames - 0.5;
-            const double fadeFrames = wholeSample ? 0.0 : 0.5 * loopFrames * juce::jlimit(0.0, 1.0, static_cast<double>(params.p[fade]));
+            const double newFrom = juce::jlimit(0.0, frames - shortestLoopFrames, static_cast<double>(params.p[loopStart]) * frames);
+            const double newTo = juce::jlimit(newFrom + shortestLoopFrames, frames, static_cast<double>(params.p[loopEnd]) * frames);
+            const bool wholeSample = newTo - newFrom >= frames - 0.5;
+            const double newFade = wholeSample ? 0.0 : 0.5 * (newTo - newFrom) * juce::jlimit(0.0, 1.0, static_cast<double>(params.p[fade]));
 
             if (startPending)
             {
@@ -378,7 +397,16 @@ namespace coolsynth::synth::v3
                 zone = nullptr;
                 hold(nullptr);
                 playingStyle = nullptr;
+                loopHeld.valid = false;
+                jump = {};
             }
+
+            // The loop's points as the values set them, except while the play position is in the crossfade before the
+            // loop's end, the old one's or the new one's: there the points it is fading by hold until it wraps, so a
+            // pass always meets its end through its crossfade (a Loop End under an LFO stepped, audit M6).
+            if (! looping || ! loopHeld.valid || position < std::min(loopHeld.to - loopHeld.fade, newTo - newFade))
+                loopHeld = { true, newFrom, newTo, newFade };
+            double loopFrom = loopHeld.from, loopTo = loopHeld.to, loopFrames = loopTo - loopFrom, fadeFrames = loopHeld.fade;
 
             const float panAngle = (juce::jlimit(-1.0f, 1.0f, params.pan) + 1.0f) * 0.25f * juce::MathConstants<float>::pi;
             const float gainLeft = std::cos(panAngle), gainRight = std::sin(panAngle);
@@ -411,9 +439,31 @@ namespace coolsynth::synth::v3
                             const float x = static_cast<float>(intoFade / fadeFrames) * juce::MathConstants<float>::halfPi;
                             value = value * std::cos(x) + read(position - loopFrames) * std::sin(x);
                         }
+                        if (jump.index < jump.length)
+                        {
+                            // Where the play position was before a jump into the loop, fading out (a raised cosine).
+                            const float x = (static_cast<float>(jump.index++) + 0.5f) / static_cast<float>(jump.length);
+                            const float g = 0.5f + 0.5f * std::cos(juce::MathConstants<float>::pi * x);
+                            value += (read(jump.position) - value) * g;
+                            jump.position += step;
+                        }
                         position += step;
                         if (position >= loopTo)
+                        {
                             position -= loopFrames;
+                            // The wrap: the values' points take over. A position already in their crossfade or past their
+                            // end goes to their loop's start, the old place fading out over 5 ms.
+                            if (position >= newTo - newFade)
+                            {
+                                jump = { 0, std::max(1, static_cast<int>(std::lround(tailSeconds * sampleRate))), position };
+                                position = newFrom;
+                            }
+                            loopHeld = { true, newFrom, newTo, newFade };
+                            loopFrom = newFrom;
+                            loopTo = newTo;
+                            loopFrames = newTo - newFrom;
+                            fadeFrames = newFade;
+                        }
                     }
                     else
                     {
@@ -427,6 +477,8 @@ namespace coolsynth::synth::v3
                 }
                 emit(left, right, s, value * gainLeft, value * gainRight, value, params);
             }
+            if (! capturing)
+                lastGenerated = which;
         }
 
         /** The next few milliseconds of what is sounding, read ahead before a strike starts the recording over, so emit()
@@ -441,6 +493,8 @@ namespace coolsynth::synth::v3
                 return; // not prepared
             const double savedPosition = position, savedPlayed = played;
             const bool savedFinished = finished;
+            const LoopHeld savedLoop = loopHeld;
+            const Jump savedJump = jump;
             capturing = true;
             const bool savedStart = startPending;
             startPending = false;
@@ -464,15 +518,14 @@ namespace coolsynth::synth::v3
                 }
             }
             else
-            {
-                renderGenerated(tailLeft.data(), tailRight.data(), frames, params, std::min(std::max(0, static_cast<int>(std::lround(params.p[sample]))),
-                                                                                         SampleBank::sampleCount - 1));
-            }
+                renderGenerated(tailLeft.data(), tailRight.data(), frames, params, lastGenerated); // the sample that sounded
             capturing = false;
             startPending = savedStart;
             position = savedPosition;
             played = savedPlayed;
             finished = savedFinished;
+            loopHeld = savedLoop;
+            jump = savedJump;
             tailLength = frames;
             riseLength = std::max(1, static_cast<int>(std::lround(riseSeconds * sampleRate)));
             riseIndex = 0;
@@ -571,9 +624,13 @@ namespace coolsynth::synth::v3
                     }
                 }
             }
-            // The user's file was replaced or let go under this note: it stops rather than read freed memory.
+            // The user's file was replaced or let go under this note: what sounded fades out over 5 ms (captureTail), read
+            // now, in the block that sees the change; a file no slot names stays in memory for seconds after (UserLibrary:
+            // five before it leaves the audio thread's reach, two more before it is freed). Then the note is silent.
             if (loaded != playingStyle)
             {
+                if (! finished && zone != nullptr)
+                    captureTail(params);
                 zone = nullptr;
                 finished = true;
             }
@@ -685,6 +742,7 @@ namespace coolsynth::synth::v3
             // A slice's fades: in over 1 ms, out over its last 4 ms (at most a third of it), in the recording's frames.
             const double fadeIn = std::max(1.0, 0.001 * zone->rate);
             const double fadeOut = std::max(1.0, std::min(0.004 * zone->rate, (sliceTo - sliceFrom) / 3.0));
+            const double endFade = std::max(1.0, endFadeSeconds * zone->rate);
 
             for (int s = 0; s < numSamples; ++s)
             {
@@ -721,6 +779,15 @@ namespace coolsynth::synth::v3
                     }
                     else
                     {
+                        // A one-shot's last 10 ms fade out, as a generated sample's: a recording ending above silence
+                        // would stop on a step (D430).
+                        const double remaining = frames - position;
+                        if (remaining < endFade)
+                        {
+                            const auto g = static_cast<float>(std::max(0.0, remaining / endFade));
+                            valueLeft *= g;
+                            valueRight *= g;
+                        }
                         position += step;
                         if (position >= frames)
                             finished = true;
@@ -745,6 +812,23 @@ namespace coolsynth::synth::v3
         bool armed = false; // the slot is set to slices or names a kit: a note about to start will be a slice
         double sliceFrom = 0.0, sliceTo = 0.0, played = 0.0;
         const LoadedStyle* playingStyle = nullptr; // the style in memory this note started on
+        // The Sample Source the last block played: a generated sample's index, or one of these.
+        static constexpr int noSource = -1000, instrumentSource = -1, userSource = -2;
+        int sourcePlaying = noSource;
+        int lastGenerated = 0; // the generated sample the last block played
+        // A generated sample's loop points while its play position is in their crossfade, and a jump into the loop.
+        struct LoopHeld
+        {
+            bool valid = false;
+            double from = 0.0, to = 0.0, fade = 0.0;
+        };
+        struct Jump
+        {
+            int index = 0, length = 0;
+            double position = 0.0;
+        };
+        LoopHeld loopHeld;
+        Jump jump;
         /** The style this note counts itself a user of. A copy of the generator holds nothing of its own. */
         struct Held
         {

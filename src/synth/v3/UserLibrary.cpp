@@ -670,6 +670,18 @@ namespace coolsynth::synth::v3
         source->rootHz = rootHz > 0.0 ? rootHz : 261.6255653005986;
         const int n = source->length;
         const int stride = n + UserGrainSource::guardBefore + UserGrainSource::guardAfter;
+
+        // A grain reads on round the end into the start: both ends fade over 10 ms (a one-shot's end fade), so one
+        // across them passes through silence instead of stepping from the last frame to the first (D430).
+        std::vector<float> edged(mono, mono + n);
+        const int edge = std::max(1, std::min(n / 4, static_cast<int>(std::lround(0.010 * rate))));
+        for (int i = 0; i < edge; ++i)
+        {
+            const float g = (static_cast<float>(i) + 0.5f) / static_cast<float>(edge);
+            edged[static_cast<std::size_t>(i)] *= g;
+            edged[static_cast<std::size_t>(n - 1 - i)] *= g;
+        }
+        mono = edged.data();
         source->storage.assign(static_cast<std::size_t>(UserGrainSource::levels * stride), 0.0f);
 
         // Levels 1 and 2: a Kaiser-windowed sinc low-pass (63 taps, beta 8: about 80 dB down) at a fifth and a tenth

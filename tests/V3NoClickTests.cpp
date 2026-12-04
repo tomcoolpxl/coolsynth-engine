@@ -1,3 +1,4 @@
+#include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_core/juce_core.h>
 
 #include <algorithm>
@@ -6,6 +7,7 @@
 #include <memory>
 #include <span>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 #include "synth/v3/EngineV3.h"
@@ -372,6 +374,7 @@ public:
         bypassPoints();
         sampleRestrikeVelocity();
         finishedOneShotStruckAgain();
+        filesArrivingAndLeaving();
     }
 
 private:
@@ -1156,6 +1159,325 @@ private:
         logMessage("a finished one-shot struck again: its largest step " + juce::String(struck, 5) + ", the wave's own " + juce::String(own, 5)
                    + (part->voiceForTesting(0).isActive() ? "" : " (the voice had ended)"));
         expectLessThan(struck, own * 1.05);
+    }
+    // ---- Files arriving and leaving --------------------------------------------------------------------------------
+
+    /** Steps played one after another on one part, each with its own settings. */
+    struct Stage
+    {
+        PartSettings settings;
+        int samples;
+        std::vector<EngineMidiEvent> events;
+    };
+
+    std::vector<float> playStages(Part& part, const std::vector<Stage>& stages, int block)
+    {
+        std::vector<float> out;
+        for (const auto& stage : stages)
+        {
+            const auto x = play(part, stage.settings, { { stage.samples, stage.events } }, block);
+            out.insert(out.end(), x.begin(), x.end());
+        }
+        return out;
+    }
+
+    /** Mono audio as a 24-bit WAV at kRate, with sampler metadata if given. */
+    static void writeWav(const juce::File& file, const std::vector<float>& mono, const juce::StringPairArray& metadata = {})
+    {
+        file.deleteFile();
+        std::unordered_map<juce::String, juce::String> values;
+        for (const auto& key : metadata.getAllKeys())
+            values[key] = metadata[key];
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::OutputStream> stream = std::make_unique<juce::FileOutputStream>(file);
+        if (auto writer = wav.createWriterFor(stream, juce::AudioFormatWriterOptions {}.withSampleRate(kRate).withNumChannels(1).withBitsPerSample(24)
+                                                          .withMetadataValues(values)))
+        {
+            juce::AudioBuffer<float> buffer(1, static_cast<int>(mono.size()));
+            std::copy(mono.begin(), mono.end(), buffer.getWritePointer(0));
+            writer->writeFromAudioSampleBuffer(buffer, 0, buffer.getNumSamples());
+        }
+    }
+
+    /** A cosine of `hz` at `level` over `offset`, `samples` long, at its crest on its last sample. */
+    static std::vector<float> toneEndingAtCrest(int samples, double hz, float level, float offset = 0.0f)
+    {
+        std::vector<float> x(static_cast<std::size_t>(samples));
+        for (int i = 0; i < samples; ++i)
+            x[static_cast<std::size_t>(i)] = offset + level * static_cast<float>(std::cos(2.0 * juce::MathConstants<double>::pi * hz * (i - (samples - 1)) / kRate));
+        return x;
+    }
+
+    /** One generator of `type` at its defaults, some values in its units, playing the user's sound `handle`. */
+    static PartSettings userSound(int type, int handle, std::initializer_list<std::pair<int, float>> units = {})
+    {
+        auto s = plainSound(type, PlayMode::poly);
+        auto& g = s.voice.generators[0];
+        const auto& d = GeneratorSlot::typeTable().descriptor(type);
+        for (const auto& [index, value] : units)
+            g.p[static_cast<std::size_t>(index)] = unitsToNormalised(d.params[static_cast<std::size_t>(index)], value);
+        g.userSound = handle;
+        return s;
+    }
+
+    static PartSettings namingSound(PartSettings s, int handle)
+    {
+        s.voice.generators[0].userSound = handle;
+        return s;
+    }
+
+    /** G1 a sine the mix does not hear; G2 a Grain cloud set to Live on it, as V3LiveGrainTests' cloud. */
+    static PartSettings liveCloudSound(float position, float scan)
+    {
+        auto s = sineSound(PlayMode::poly);
+        s.voice.generators[0].level = 0.0f; // heard only through the grains
+        auto& cloud = s.voice.generators[1];
+        cloud.type = generatorType::grain;
+        const auto& d = GrainGenerator::descriptor();
+        for (int i = 0; i < d.usedParams; ++i)
+            cloud.p[static_cast<std::size_t>(i)] = unitsToNormalised(d.params[static_cast<std::size_t>(i)], d.params[static_cast<std::size_t>(i)].def);
+        for (const auto& [index, value] : { std::pair<int, float> { GrainGenerator::position, position }, { GrainGenerator::scan, scan },
+                                            { GrainGenerator::size, 80.0f }, { GrainGenerator::density, 40.0f }, { GrainGenerator::spray, 0.0f },
+                                            { GrainGenerator::pitchSpray, 0.0f }, { GrainGenerator::spread, 0.0f } })
+            cloud.p[static_cast<std::size_t>(index)] = unitsToNormalised(d.params[static_cast<std::size_t>(index)], value);
+        cloud.level = 0.5f;
+        cloud.combine = Combine::live;
+        return s;
+    }
+
+    /** C10 and the tests first of L6, M6 and M10: the user's files coming and going under a note, one-shots ending,
+        grains at a source's edges. Each against the sound's own largest step, under 1.5 times it. */
+    void filesArrivingAndLeaving()
+    {
+        auto& library = UserLibrary::instance();
+        const auto folder = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                .getChildFile("CoolSynthNoClickTests_" + juce::String::toHexString(juce::Random::getSystemRandom().nextInt()));
+        folder.createDirectory();
+        library.setFolder(folder);
+
+        // 230 Hz for a quarter second, 57.5 cycles: it ends on its crest at 0.5 and starts at -0.5.
+        writeWav(folder.getChildFile("ends high.wav"), toneEndingAtCrest(at(0.25), 230.0, 0.5f));
+        writeWav(folder.getChildFile("long a.wav"), toneEndingAtCrest(at(1.5), 220.0, 0.5f));
+        writeWav(folder.getChildFile("long b.wav"), toneEndingAtCrest(at(1.5), 330.0, 0.5f));
+        writeWav(folder.getChildFile("cycle.wav"), toneEndingAtCrest(600, kRate / 600.0, 0.5f)); // one cycle: a wavetable of one frame
+        writeWav(folder.getChildFile("offset.wav"), toneEndingAtCrest(at(1.0), 220.0, 0.3f, 0.2f));
+        juce::StringPairArray loopMeta;
+        loopMeta.set("MidiUnityNote", "60");
+        loopMeta.set("NumSampleLoops", "1");
+        loopMeta.set("Loop0Type", "0");
+        loopMeta.set("Loop0Start", "1000");
+        loopMeta.set("Loop0End", "20000"); // 87.08 cycles of 220 Hz: the loop does not meet itself
+        writeWav(folder.getChildFile("looped.wav"), toneEndingAtCrest(at(1.0), 220.0, 0.5f), loopMeta);
+
+        const int endsHigh = library.acquire("ends high.wav"), longA = library.acquire("long a.wav"), longB = library.acquire("long b.wav"),
+                  cycle = library.acquire("cycle.wav"), offset = library.acquire("offset.wav"), looped = library.acquire("looped.wav"),
+                  missing = library.acquire("not there.wav");
+        bool loaded = true;
+        for (const int handle : { endsHigh, longA, longB, cycle, offset, looped })
+            loaded = library.waitUntilLoaded(handle, 20000) && loaded;
+        library.waitUntilLoaded(missing, 20000);
+        expect(loaded, "the test files load");
+        expect(library.sample(missing) == nullptr && library.wavetable(missing) == nullptr && library.grains(missing) == nullptr, "a missing file holds nothing");
+
+        if (loaded)
+        {
+            oneShotEndingHigh(endsHigh);
+            fileChangedUnderANote(longA, longB, missing);
+            wavetableArrivingAndLeaving(cycle, missing);
+            grainSourceChanged(longA, longB, missing);
+            grainAcrossTheEnd(endsHigh);
+            userFilesPlayAsTheyAre(offset, looped);
+        }
+
+        for (const int handle : { endsHigh, longA, longB, cycle, offset, looped, missing })
+            library.release(handle);
+        library.setFolder(juce::File());
+        folder.deleteRecursively();
+
+        frozenLiveSeam();
+        liveCloudAtANoteStart();
+        sampleSourceSwitched();
+        loopEndSwept();
+    }
+
+    void reportStep(const juce::String& what, double step, double own, double limit = 1.5)
+    {
+        logMessage(what + ": the largest step " + juce::String(step, 5) + ", the sound's own " + juce::String(own, 5) + " ("
+                   + juce::String(step / std::max(1.0e-12, own), 2) + " times)");
+        expectLessThan(step, own * limit, what);
+    }
+
+    void oneShotEndingHigh(int endsHigh)
+    {
+        beginTest("a user's one-shot ending above silence fades out at its end");
+        auto part = makePart();
+        // The file lasts 0.25 s from 0.1 s in: it ends about 0.35 s in, the key still held.
+        const auto x = play(*part, userSound(generatorType::sample, endsHigh), { { at(0.1), {} }, { at(0.4), { on(60) } } }, 32);
+        reportStep("the end of a one-shot at its crest", largestStep(x, ix(0.32), ix(0.4)), largestStep(x, ix(0.15), ix(0.32)));
+    }
+
+    void fileChangedUnderANote(int longA, int longB, int missing)
+    {
+        beginTest("a user's file replaced or let go under a held note fades out");
+        for (const int next : { longB, missing })
+        {
+            auto part = makePart();
+            const auto a = userSound(generatorType::sample, longA);
+            const auto x = playStages(*part, { { a, at(0.1), {} }, { a, at(0.3), { on(60) } }, { namingSound(a, next), at(0.2), {} } }, 32);
+            reportStep(next == missing ? "the file let go" : "the file replaced", largestStep(x, ix(0.4), ix(0.45)), largestStep(x, ix(0.15), ix(0.4)));
+        }
+    }
+
+    void wavetableArrivingAndLeaving(int cycle, int missing)
+    {
+        beginTest("a user's wavetable arriving or leaving under a held note fades in or out");
+        const auto there = userSound(generatorType::wavetable, cycle), gone = userSound(generatorType::wavetable, missing);
+        for (const bool arriving : { true, false })
+        {
+            auto part = makePart();
+            const auto& first = arriving ? gone : there;
+            const auto& second = arriving ? there : gone;
+            const auto x = playStages(*part, { { first, at(0.1), {} }, { first, at(0.3), { on(57) } }, { second, at(0.3), {} } }, 32);
+            const double own = arriving ? largestStep(x, ix(0.5), ix(0.7)) : largestStep(x, ix(0.15), ix(0.4));
+            reportStep(arriving ? "the table arriving" : "the table leaving", largestStep(x, ix(0.4), ix(0.45)), own);
+        }
+    }
+
+    void grainSourceChanged(int longA, int longB, int missing)
+    {
+        beginTest("a Grain slot's user source changed or let go under a held note fades its grains");
+        for (const int next : { longB, missing })
+        {
+            auto part = makePart();
+            const auto a = userSound(generatorType::grain, longA, { { GrainGenerator::spray, 0.0f }, { GrainGenerator::spread, 0.0f } });
+            const auto x = playStages(*part, { { a, at(0.1), {} }, { a, at(0.5), { on(60) } }, { namingSound(a, next), at(0.2), {} } }, 32);
+            reportStep(next == missing ? "the grains' file let go" : "the grains' file replaced", largestStep(x, ix(0.6), ix(0.62)),
+                       largestStep(x, ix(0.25), ix(0.6)));
+        }
+    }
+
+    void grainAcrossTheEnd(int endsHigh)
+    {
+        beginTest("a grain across the end of a user's file passes it without a step");
+        // Frozen (Scan 0), no spray: every grain starts at Position; at 0.97 it starts 7.5 ms before the end (0.5)
+        // and reads on into the start (-0.5).
+        const auto render = [&](float position)
+        {
+            auto part = makePart();
+            const auto settings = userSound(generatorType::grain, endsHigh, { { GrainGenerator::position, position }, { GrainGenerator::scan, 0.0f },
+                                                                             { GrainGenerator::spray, 0.0f }, { GrainGenerator::spread, 0.0f },
+                                                                             { GrainGenerator::size, 80.0f } });
+            return largestStep(play(*part, settings, { { at(0.1), {} }, { at(0.6), { on(60) } } }, 32), ix(0.15), ix(0.7));
+        };
+        reportStep("grains across the file's end", render(0.97f), render(0.3f));
+    }
+
+    void userFilesPlayAsTheyAre(int offset, int looped)
+    {
+        beginTest("a user's file plays as it is: its offset, and its loop without a crossfade (D433)");
+        {
+            auto part = makePart();
+            const auto x = play(*part, userSound(generatorType::sample, offset), { { at(0.1), {} }, { at(0.6), { on(60) } } }, 32);
+            double mean = 0.0;
+            for (std::size_t i = ix(0.3); i < ix(0.6); ++i)
+                mean += x[i];
+            mean /= static_cast<double>(ix(0.6) - ix(0.3));
+            logMessage("a file 0.2 over zero: its held mean " + juce::String(mean, 4) + ", the largest step at the note's start "
+                       + juce::String(largestStep(x, ix(0.1), ix(0.12)), 5) + ", the tone's own " + juce::String(largestStep(x, ix(0.3), ix(0.6)), 5));
+            expectGreaterThan(mean, 0.02, "the offset is kept");
+        }
+        {
+            const LoadedStyle* style = UserLibrary::instance().sample(looped);
+            expect(style != nullptr && ! style->zones.empty() && style->zones.front().loopEnd > 0 && style->zones.front().loopFade == 0,
+                   "the file's own loop, with no crossfade added");
+            auto part = makePart();
+            auto settings = userSound(generatorType::sample, looped);
+            const auto x = play(*part, settings, { { at(0.1), {} }, { at(1.5), { on(60) } } }, 32);
+            logMessage("a loop that does not meet itself: the largest step over 1.5 s " + juce::String(largestStep(x, ix(0.15), ix(1.6)), 5)
+                       + ", the tone's own " + juce::String(largestStep(x, ix(0.15), ix(0.45)), 5));
+        }
+    }
+
+    void frozenLiveSeam()
+    {
+        beginTest("a frozen live cloud at the newest of its recording does not read across the seam");
+        // Running 1.2 s, then frozen (Scan 0): at Position 0 the grains start where the recording stopped.
+        const auto render = [&](float position)
+        {
+            auto part = makePart();
+            const auto running = liveCloudSound(position, 0.25f);
+            auto frozen = running;
+            frozen.voice.generators[1].p[GrainGenerator::scan] = unitsToNormalised(GrainGenerator::descriptor().params[GrainGenerator::scan], 0.0f);
+            const auto x = playStages(*part, { { running, at(0.1), {} }, { running, at(1.2), { on(57) } }, { frozen, at(0.6), {} } }, 32);
+            return largestStep(x, ix(1.35), ix(1.9));
+        };
+        reportStep("frozen at Position 0", render(0.0f), render(0.5f));
+    }
+
+    void liveCloudAtANoteStart()
+    {
+        beginTest("a live cloud reaching back past its note's start does not step into the recording");
+        auto part = makePart();
+        // Position 0.5: the grains reach about half a second back, into what was not recorded yet.
+        const auto x = play(*part, liveCloudSound(0.5f, 0.25f), { { at(0.1), {} }, { at(1.6), { on(57) } } }, 32);
+        reportStep("the first grains to reach the recording", largestStep(x, ix(0.1), ix(0.9)), largestStep(x, ix(1.2), ix(1.7)));
+    }
+
+    void sampleSourceSwitched()
+    {
+        beginTest("the Sample Source switched under a held note does not step");
+        expect(SampleLibrary::instance().loadNow(0, 0) != nullptr, "the test library's first instrument loads");
+        struct SourceCase { const char* name; float from, to; };
+        const auto instrument = static_cast<float>(SampleGenerator::firstInstrument);
+        for (const SourceCase& c : { SourceCase { "a generated sample to an instrument", 0.0f, instrument },
+                                     SourceCase { "an instrument to a generated sample", instrument, 0.0f },
+                                     SourceCase { "one generated sample to another", 0.0f, 1.0f } })
+        {
+            const auto source = [&](float value)
+            {
+                auto s = sampledSound(true);
+                s.voice.generators[0].p[SampleGenerator::sample] = unitsToNormalised(GeneratorSlot::typeTable().descriptor(generatorType::sample)
+                                                                                          .params[SampleGenerator::sample], value);
+                return s;
+            };
+            // Switched 0.15 s into the note, while the instrument's quarter-second recording still sounds; against
+            // the rougher of the two sources' own.
+            auto part = makePart();
+            const auto x = playStages(*part, { { source(c.from), at(0.1), {} }, { source(c.from), at(0.15), { on(60) } }, { source(c.to), at(0.2), {} } }, 32);
+            auto other = makePart();
+            const auto y = play(*other, source(c.to), { { at(0.1), {} }, { at(0.15), { on(60) } } }, 32);
+            reportStep(c.name, largestStep(x, ix(0.25), ix(0.28)), std::max(largestStep(x, ix(0.12), ix(0.25)), largestStep(y, ix(0.12), ix(0.25))));
+        }
+    }
+
+    void loopEndSwept()
+    {
+        beginTest("a loop end swept by an LFO moves without a step");
+        const auto render = [&](bool swept)
+        {
+            auto part = makePart();
+            auto settings = sampledSound(true, 0.1f);
+            const auto& d = GeneratorSlot::typeTable().descriptor(generatorType::sample);
+            auto& g = settings.voice.generators[0].p;
+            g[SampleGenerator::sample] = unitsToNormalised(d.params[SampleGenerator::sample], 0.0f);
+            g[SampleGenerator::loopStart] = unitsToNormalised(d.params[SampleGenerator::loopStart], 0.1f);
+            g[SampleGenerator::loopEnd] = unitsToNormalised(d.params[SampleGenerator::loopEnd], 0.2f);
+            if (swept)
+            {
+                settings.voice.lfos[0].rateHz = 2.0f;
+                MatrixSlot sweep;
+                sweep.source = ModSource::lfo1;
+                sweep.destination = modDestination::generatorParameter(0, SampleGenerator::loopEnd);
+                sweep.amount = 0.05f;
+                settings.voice.matrix.add(sweep);
+            }
+            const auto x = play(*part, settings, { { at(0.1), {} }, { at(1.5), { on(60) } } }, 32);
+            return std::pair { loudestMs(highBand(x), ix(0.15), ix(1.6)), largestStep(x, ix(0.15), ix(1.6)) };
+        };
+        const auto swept = render(true), held = render(false);
+        logMessage("Loop End swept 0.15 to 0.25 at 2 Hz: above 3 kHz the loudest ms " + juce::String(swept.first, 1) + " dBFS, held at 0.2 "
+                   + juce::String(held.first, 1) + "; the largest step " + juce::String(swept.second, 5) + " against " + juce::String(held.second, 5));
+        expectLessThan(swept.first - held.first, 10.0, "Loop End swept");
     }
 };
 

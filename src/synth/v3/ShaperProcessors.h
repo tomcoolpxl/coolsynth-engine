@@ -405,7 +405,7 @@ namespace coolsynth::synth::v3
             return a + std::log1p(std::exp(-2.0 * a)) - 0.69314718055994530942;
         }
 
-        float driveChannel(Channel& ch, float x, Curve c, double normalise, float wet, float toneShare, float toneCoefficient, float blocker, bool settling) noexcept
+        float driveChannel(Channel& ch, float x, Curve c, double normalise, float wet, float share, float toneCoefficient, float blocker, bool settling) noexcept
         {
             const double u = gain * static_cast<double>(x);
             const double middle = 0.5 * (u + ch.previousU);
@@ -444,12 +444,12 @@ namespace coolsynth::synth::v3
                 ch.dcOut = blocked;
                 out = blocked;
             }
-            if (toneShare > 0.0f)
+            if (share > 0.0f)
             {
                 const float v = (out - ch.tone) * toneCoefficient;
                 const float low = v + ch.tone;
                 ch.tone = low + v;
-                out = toneShare >= 1.0f ? low : out + (low - out) * toneShare;
+                out = share >= 1.0f ? low : out + (low - out) * share;
             }
             else
                 ch.tone = out; // passed by, the low-pass follows as a settled one would, to come back without a step

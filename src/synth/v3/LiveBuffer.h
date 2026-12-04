@@ -31,6 +31,7 @@ namespace coolsynth::synth::v3
         {
             rate = std::max(500.0, 0.5 * voiceRate);
             length = std::max(64, static_cast<int>(std::lround(seconds * rate)));
+            riseFrames = std::max(1, static_cast<int>(std::lround(0.002 * rate)));
             for (auto& level : data)
                 level.assign(static_cast<std::size_t>(length), 0.0f);
             // Two 4th-order Butterworth low-passes, as the grain sources' levels: the poles' Q of 0.541 and 1.307.
@@ -52,6 +53,7 @@ namespace coolsynth::synth::v3
             decimator.reset();
             write = 0;
             recorded = 0;
+            rising = 0;
             havePending = false;
         }
 
@@ -69,7 +71,14 @@ namespace coolsynth::synth::v3
                     continue;
                 }
                 havePending = false;
-                const float x = decimator.process(pendingFirst, signal[i]);
+                float x = decimator.process(pendingFirst, signal[i]);
+                if (rising < riseFrames)
+                {
+                    // The recording rises over its first 2 ms, as a note's attack: a grain reaching back past the note's
+                    // start reads silence and then the recording, and stepped into it (D430).
+                    x *= (static_cast<float>(rising) + 0.5f) / static_cast<float>(riseFrames);
+                    ++rising;
+                }
                 const auto at = static_cast<std::size_t>(write);
                 data[0][at] = x;
                 data[1][at] = stages[0][1].process(stages[0][0].process(x));
@@ -148,6 +157,7 @@ namespace coolsynth::synth::v3
         int length = 0;
         int write = 0;
         int recorded = 0; // frames recorded since the last clear, up to length
+        int rising = 0, riseFrames = 1; // the first frames after a clear, rising
         float pendingFirst = 0.0f;
         bool havePending = false;
     };
