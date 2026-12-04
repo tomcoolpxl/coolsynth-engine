@@ -444,6 +444,54 @@ public:
             }
         }
 
+        beginTest("a_slow_climb_back_keeps_the_attacks_own_curve");
+        {
+            // A pad's amplifier, a 400 ms attack on its usual curve, the same key again while it sounds: once in its
+            // release, once halfway up its attack. Only a climb steeper than a straight 2 ms ramp over it takes the
+            // raised cosine, so this one follows, sample for sample, the envelope without it: the engine before
+            // f772e7c (CoolSynth's docs/research/engine-click-trial.md, a pad's swell is the sound's own).
+            const auto run = [](float attack, bool smooth)
+            {
+                Envelope envelope;
+                envelope.setSampleRate(kRate);
+                envelope.setSmoothReattack(smooth);
+                Envelope::Parameters p;
+                p.attack = attack;
+                p.decay = 0.5f;
+                p.sustain = 0.7f;
+                p.release = 1.0f;
+                envelope.setParameters(p);
+                std::vector<float> out;
+                const auto samples = [&](double seconds)
+                {
+                    for (int i = 0; i < static_cast<int>(seconds * kRate); ++i)
+                        out.push_back(envelope.getNextSample());
+                };
+                envelope.noteOn(0.8f);
+                samples(1.0);
+                envelope.noteOff();
+                samples(0.3);
+                envelope.noteOn(0.8f); // in the release
+                samples(0.2);
+                envelope.noteOn(0.8f); // halfway up the attack
+                samples(1.0);
+                return out;
+            };
+            const auto pad = run(0.4f, true);
+            const auto before = run(0.4f, false);
+            int differing = 0;
+            for (std::size_t i = 0; i < pad.size(); ++i)
+                differing += pad[i] != before[i] ? 1 : 0;
+            logMessage("a 400 ms attack struck again: " + juce::String(differing) + " samples differ from the curve's own");
+            expectEquals(differing, 0, "a pad's climb back is the attack's own curve");
+            expect(pad[static_cast<std::size_t>(1.3 * kRate)] > 0.1f, "the key comes while the pad still sounds");
+
+            // The same keys on a 2 ms attack: steep, so they climb over the raised cosine.
+            const auto sharp = run(0.002f, true);
+            const auto sharpBefore = run(0.002f, false);
+            expect(sharp != sharpBefore, "a steep climb back takes the raised cosine");
+        }
+
         beginTest("unison_stacks_detuned_voices_on_one_note");
         {
             auto part = makePart();

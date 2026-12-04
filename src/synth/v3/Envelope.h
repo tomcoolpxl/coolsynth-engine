@@ -71,8 +71,9 @@ namespace coolsynth::synth::v3
             parameters.times = std::clamp(p.times, 1.0f / 256.0f, 256.0f);
         }
 
-        /** The amplifier's envelope (env1): a key that restarts it while it still sounds climbs back over a raised
-            cosine, from zero slope, instead of the attack's curve. Every other start keeps the curve. */
+        /** The amplifier's envelope (env1): a key that restarts it while it still sounds, with a climb steeper than a
+            straight 2 ms ramp over the same climb, climbs back over a raised cosine, from zero slope, instead of the attack's
+            curve. A slower climb and every other start keep the curve. */
         void setSmoothReattack(bool smooth) noexcept { smoothReattack = smooth; }
 
         [[nodiscard]] const Parameters& getParameters() const noexcept { return parameters; }
@@ -272,10 +273,25 @@ namespace coolsynth::synth::v3
             if (reattack)
                 seconds = std::max(seconds, std::min(parameters.attack, reattackFloorSeconds));
             startSegment(Stage::attack, seconds, parameters.attackCurve);
-            // The amplifier's envelope climbing back that way starts and ends with zero slope, a raised cosine: its
-            // curve would turn a corner at the first sample over a wave at full swing, and the processors before the
-            // amplifier cannot round it off (docs/research/crackle-investigation.md, Folded Reese).
-            segmentRaisedCosine = reattack && smoothReattack;
+            // The amplifier's envelope climbing back that way starts and ends with zero slope, a raised cosine, when
+            // its curve would be steeper than a straight 2 ms ramp over the climb: that curve turns a corner at the first
+            // sample over a wave at full swing, which the processors before the amplifier cannot round off
+            // (docs/research/crackle-investigation.md, Folded Reese). A slower climb keeps its curve, sample for
+            // sample: a pad's swell is the sound's own (CoolSynth's docs/research/engine-click-trial.md).
+            segmentRaisedCosine = reattack && smoothReattack && climbsSteeperThanFloor();
+        }
+
+        /** The attack segment just started: is its steepest point steeper than a straight ramp over the same climb in
+            reattackFloorSeconds? (The click trial's rule, CoolSynth's docs/research/engine-click-trial.md.) */
+        [[nodiscard]] bool climbsSteeperThanFloor() const noexcept
+        {
+            // The curve's steepest slope over its mean: at its start when it rises fast first, at its end otherwise.
+            const double c = static_cast<double>(parameters.attackCurve) * curveRange;
+            double steepest = 1.0;
+            if (! segmentLinear)
+                steepest = c < 0.0 ? c / (std::exp(c) - 1.0) : c * std::exp(c) / (std::exp(c) - 1.0);
+            const double floorSamples = std::max(1.0, static_cast<double>(reattackFloorSeconds) * sampleRate);
+            return static_cast<double>(segmentLength) < steepest * floorSamples;
         }
 
         void startHold() noexcept
