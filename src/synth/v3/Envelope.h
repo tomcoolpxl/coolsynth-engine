@@ -71,6 +71,10 @@ namespace coolsynth::synth::v3
             parameters.times = std::clamp(p.times, 1.0f / 256.0f, 256.0f);
         }
 
+        /** The amplifier's envelope (env1): a key that restarts it while it still sounds climbs back over a raised
+            cosine, from zero slope, instead of the attack's curve. Every other start keeps the curve. */
+        void setSmoothReattack(bool smooth) noexcept { smoothReattack = smooth; }
+
         [[nodiscard]] const Parameters& getParameters() const noexcept { return parameters; }
         [[nodiscard]] bool isActive() const noexcept { return stage != Stage::idle; }
         [[nodiscard]] Stage getStage() const noexcept { return stage; }
@@ -213,6 +217,7 @@ namespace coolsynth::synth::v3
             segmentFrom = value;
             segmentLength = std::max(1, samplesFor(seconds));
             segmentIndex = 0;
+            segmentRaisedCosine = false;
             const double c = static_cast<double>(curve) * curveRange;
             segmentLinear = std::abs(c) < 1.0e-3;
             if (! segmentLinear)
@@ -227,7 +232,9 @@ namespace coolsynth::synth::v3
         {
             ++segmentIndex;
             double shape = 0.0;
-            if (segmentLinear)
+            if (segmentRaisedCosine)
+                shape = 0.5 - 0.5 * std::cos(3.14159265358979323846 * static_cast<double>(segmentIndex) / static_cast<double>(segmentLength));
+            else if (segmentLinear)
                 shape = static_cast<double>(segmentIndex) / static_cast<double>(segmentLength);
             else
             {
@@ -261,9 +268,14 @@ namespace coolsynth::synth::v3
             // A key struck again while the note still sounds climbs back from where it is: over its share of the
             // attack, but never faster than the attack's first 2 ms, or a released note jumps back up in a fraction
             // of a millisecond and ticks (a repeated piano key, the user's listening pass, 2026-11-21).
-            if (restrike && value > kSilent)
+            const bool reattack = restrike && value > kSilent;
+            if (reattack)
                 seconds = std::max(seconds, std::min(parameters.attack, reattackFloorSeconds));
             startSegment(Stage::attack, seconds, parameters.attackCurve);
+            // The amplifier's envelope climbing back that way starts and ends with zero slope, a raised cosine: its
+            // curve would turn a corner at the first sample over a wave at full swing, and the processors before the
+            // amplifier cannot round it off (docs/research/crackle-investigation.md, Folded Reese).
+            segmentRaisedCosine = reattack && smoothReattack;
         }
 
         void startHold() noexcept
@@ -320,6 +332,8 @@ namespace coolsynth::synth::v3
         int segmentLength = 1;
         int segmentIndex = 0;
         bool segmentLinear = true;
+        bool segmentRaisedCosine = false; // a re-attack of a sounding amplifier (smoothReattack)
+        bool smoothReattack = false;
         double segmentRatio = 1.0;
         double segmentPower = 1.0;
         double segmentDenominator = 1.0;

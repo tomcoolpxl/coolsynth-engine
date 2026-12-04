@@ -283,6 +283,167 @@ public:
             }
         }
 
+        beginTest("a_key_that_restarts_a_sounding_voice_brings_no_tick");
+        {
+            // A dark saw (F1 through a 600 Hz ladder), the amplifier's attack 2 ms on its usual curve, a 300 ms release.
+            // Every way a key restarts a voice that still sounds (docs/research/crackle-investigation.md, Folded Reese;
+            // docs/research/engine-click-audit.md, C1): mono and legato keys that do not overlap, the same key again in
+            // poly, a Kit strike while the last one rings, the arp's ratchets. The band above 3 kHz around each restart
+            // must stay within a few dB of the held note's own.
+            const auto highBand = [](const std::vector<float>& x)
+            {
+                // Two RBJ high-pass biquads at 3 kHz (Q 0.54 and 1.31, a fourth-order Butterworth).
+                struct Biquad
+                {
+                    double b0, b1, b2, a1, a2, x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+                    double run(double v)
+                    {
+                        const double y = b0 * v + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+                        x2 = x1; x1 = v; y2 = y1; y1 = y;
+                        return y;
+                    }
+                };
+                const auto highPass = [](double q)
+                {
+                    const double w = 2.0 * juce::MathConstants<double>::pi * 3000.0 / kRate, alpha = std::sin(w) / (2.0 * q), a0 = 1.0 + alpha;
+                    return Biquad { (1.0 + std::cos(w)) / 2.0 / a0, -(1.0 + std::cos(w)) / a0, (1.0 + std::cos(w)) / 2.0 / a0,
+                                    -2.0 * std::cos(w) / a0, (1.0 - alpha) / a0 };
+                };
+                Biquad one = highPass(0.5412), two = highPass(1.3066);
+                std::vector<double> band(x.size());
+                for (std::size_t i = 0; i < x.size(); ++i)
+                    band[i] = two.run(one.run(x[i]));
+                return band;
+            };
+            const auto loudestMs = [](const std::vector<double>& band, std::size_t from, std::size_t to)
+            {
+                constexpr std::size_t ms = 48;
+                double loudest = 1.0e-30;
+                for (std::size_t s = from; s + ms <= std::min(to, band.size()); s += ms / 4)
+                {
+                    double sum = 0.0;
+                    for (std::size_t i = s; i < s + ms; ++i)
+                        sum += band[i] * band[i];
+                    loudest = std::max(loudest, sum / static_cast<double>(ms));
+                }
+                return 10.0 * std::log10(loudest);
+            };
+            const auto darkSaw = [](PlayMode mode)
+            {
+                auto settings = basicPart(Wave::saw);
+                settings.playMode = mode;
+                auto& p1 = settings.voice.processors[0];
+                p1.type = processorType::ladder;
+                p1.p[LadderProcessor::cutoff] = unitsToNormalised(LadderProcessor::descriptor().params[LadderProcessor::cutoff], 600.0f);
+                p1.p[LadderProcessor::resonance] = 0.0f;
+                settings.voice.envelopes[0] = {};
+                settings.voice.envelopes[0].attack = 0.002f;
+                settings.voice.envelopes[0].sustain = 1.0f;
+                settings.voice.envelopes[0].release = 0.3f;
+                return settings;
+            };
+            // Renders the steps one after the other; each step's events at its start.
+            const auto play = [](Part& part, const PartSettings& settings, const std::vector<std::pair<int, std::vector<EngineMidiEvent>>>& steps)
+            {
+                std::vector<float> x;
+                for (const auto& [samples, events] : steps)
+                {
+                    const auto r = render(part, settings, samples, events);
+                    x.insert(x.end(), r.left.begin(), r.left.end());
+                }
+                return x;
+            };
+
+            // The held note's own band, a little after its start.
+            double own = 0.0;
+            {
+                auto part = makePart();
+                const auto x = play(*part, darkSaw(PlayMode::poly), { { 24000, { on(29, 0.8f) } } });
+                own = loudestMs(highBand(x), 4800, 19200);
+            }
+
+            struct Case { const char* name; PlayMode mode; bool arp; };
+            for (const Case c : { Case { "mono", PlayMode::mono, false }, Case { "legato", PlayMode::legato, false },
+                                  Case { "poly, the same key again", PlayMode::poly, false }, Case { "arp ratchets", PlayMode::poly, true } })
+            {
+                auto part = makePart();
+                auto settings = darkSaw(c.mode);
+                double atRestart = 0.0;
+                float levelAtRestart = 0.0f;
+                if (c.arp)
+                {
+                    // One key held under a 1/16 arp at 120 BPM, every step struck twice: each hit after the first
+                    // restarts the voice still ringing from the last.
+                    settings.arp.enabled = true;
+                    settings.arp.ratchetCount = coolsynth::parameters::ArpRatchetChoice::x2;
+                    settings.arp.ratchetChance = 1.0f;
+                    const auto x = play(*part, settings, { { 48000, { on(29, 0.8f) } } });
+                    atRestart = loudestMs(highBand(x), 2400, 48000);
+                    levelAtRestart = 1.0f; // not one moment; the voice is never let go between hits
+                }
+                else
+                {
+                    // The second key 150 ms after the first is let go: mono and legato a new key, poly the same.
+                    auto a = play(*part, settings, { { 24000, { on(29, 0.8f) } }, { 7200, { off(29) } } });
+                    levelAtRestart = part->voiceForTesting(0).ampLevel();
+                    const auto restart = a.size();
+                    const auto b = play(*part, settings, { { 24000, { on(c.mode == PlayMode::poly ? 29 : 32, 0.8f) } } });
+                    a.insert(a.end(), b.begin(), b.end());
+                    atRestart = loudestMs(highBand(a), restart - 96, restart + 480);
+                }
+                logMessage(juce::String(c.name) + ": restarted at an amplifier of " + juce::String(levelAtRestart, 3)
+                           + "; above 3 kHz the loudest ms at the restarts " + juce::String(atRestart, 1) + " dBFS, the held note's own "
+                           + juce::String(own, 1) + " dBFS");
+                expect(levelAtRestart > 0.01f, juce::String(c.name) + ": the voice still sounds when the key comes");
+                expectLessThan(atRestart - own, 6.0, juce::String(c.name) + ": no tick at the restart");
+            }
+
+            // The Kit: the 808 drums hold the voice while a drum rings, so a strike on a ringing kit restarts it. Its
+            // bass drum struck soft, then hard 100 ms later while the amplifier has decayed to 0.3 of the first peak:
+            // the amplifier climbs to the new peak from where it is. Followed sample by sample, its first step up must
+            // be a small part of its mean step (the attack's curve starts at 2.6 times it).
+            {
+                auto part = makePart();
+                PartSettings settings;
+                settings.playMode = PlayMode::kit;
+                auto& g = settings.voice.generators[0];
+                g.type = generatorType::drums808;
+                g.level = 0.5f;
+                const auto& d = GeneratorSlot::typeTable().descriptor(g.type);
+                for (int i = 0; i < d.usedParams; ++i)
+                    g.p[static_cast<std::size_t>(i)] = unitsToNormalised(d.params[static_cast<std::size_t>(i)], d.params[static_cast<std::size_t>(i)].def);
+                Envelope::Parameters amp;
+                amp.attack = 0.005f;
+                amp.decay = 0.02f;
+                amp.sustain = 0.3f;
+                amp.release = 0.3f;
+                amp.velocitySensitivity = 1.0f;
+                settings.voice.envelopes = { amp, amp, amp };
+                render(*part, settings, 4800, { on(36, 0.5f) });
+                const float before = part->voiceForTesting(0).ampLevel();
+                std::vector<float> level;
+                for (int i = 0; i < 600; ++i)
+                {
+                    render(*part, settings, 1, i == 0 ? std::vector<EngineMidiEvent> { on(36, 1.0f) } : std::vector<EngineMidiEvent> {});
+                    level.push_back(part->voiceForTesting(0).ampLevel());
+                }
+                std::size_t top = 0;
+                for (std::size_t i = 0; i < level.size(); ++i)
+                    if (level[i] > level[top])
+                        top = i;
+                std::size_t firstRise = 0;
+                while (firstRise + 1 < level.size() && level[firstRise + 1] <= level[firstRise])
+                    ++firstRise;
+                const float firstStep = level[firstRise + 1] - level[firstRise];
+                const float meanStep = (level[top] - level[firstRise]) / static_cast<float>(std::max<std::size_t>(1, top - firstRise));
+                logMessage("kit: struck again at an amplifier of " + juce::String(before, 3) + ", climbing to " + juce::String(level[top], 3)
+                           + " over " + juce::String(static_cast<int>(top - firstRise)) + " samples; its first step " + juce::String(firstStep, 5)
+                           + ", its mean step " + juce::String(meanStep, 5));
+                expect(before > 0.01f && level[top] > before + 0.3f, "kit: the ringing voice is struck again and climbs");
+                expectLessThan(firstStep, 0.25f * meanStep, "kit: the climb starts with no corner");
+            }
+        }
+
         beginTest("unison_stacks_detuned_voices_on_one_note");
         {
             auto part = makePart();

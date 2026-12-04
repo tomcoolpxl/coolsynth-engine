@@ -42,6 +42,7 @@ namespace coolsynth::synth::v3
         }
         for (auto& e : envelopes)
             e.setSampleRate(newSampleRate);
+        envelopes[0].setSmoothReattack(true); // the amplifier's: a sounding note struck again climbs back without a tick
         for (std::size_t i = 0; i < lfos.size(); ++i)
             lfos[i].prepare(newSampleRate, seed * 31u + static_cast<std::uint32_t>(i) + 1u);
         for (auto& applied : appliedEnvelopes)
