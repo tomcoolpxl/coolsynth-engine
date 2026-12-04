@@ -519,7 +519,7 @@ public:
             settings.glideLegatoOnly = true;
             render(*part, settings, 2400, { on(60) });
             render(*part, settings, 96, { off(60) });
-            render(*part, settings, 64, { on(67) });
+            render(*part, settings, 96, { on(67) }); // no glide: over 2 ms (CoolSynth's D432, D433), not the 100 ms glide
             expectEquals(part->voiceForTesting(0).pitchForTesting(), 67.0f);
             render(*part, settings, 64, { on(72) });
             const float moving = part->voiceForTesting(0).pitchForTesting();

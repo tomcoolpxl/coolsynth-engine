@@ -170,6 +170,56 @@ namespace
             g.p[static_cast<std::size_t>(i)] = unitsToNormalised(d.params[static_cast<std::size_t>(i)], d.params[static_cast<std::size_t>(i)].def);
         return s;
     }
+
+    // ---- Pitch moves -----------------------------------------------------------------------------------------------
+
+    /** One generator at its defaults and nothing after it, the amplifier 2 ms up and open; no glide. */
+    PartSettings plainSound(int type, PlayMode mode)
+    {
+        PartSettings s;
+        s.playMode = mode;
+        auto& g = s.voice.generators[0];
+        g.type = type;
+        const auto& d = GeneratorSlot::typeTable().descriptor(type);
+        for (int i = 0; i < d.usedParams; ++i)
+            g.p[static_cast<std::size_t>(i)] = unitsToNormalised(d.params[static_cast<std::size_t>(i)], d.params[static_cast<std::size_t>(i)].def);
+        g.level = 0.5f;
+        Envelope::Parameters amp;
+        amp.attack = 0.002f;
+        amp.decay = 0.1f;
+        amp.sustain = 1.0f;
+        amp.release = 0.3f;
+        s.voice.envelopes[0] = amp;
+        return s;
+    }
+
+    PartSettings sineSound(PlayMode mode)
+    {
+        auto s = plainSound(generatorType::va, mode);
+        const auto& va = VaGenerator::descriptor();
+        auto& g = s.voice.generators[0];
+        g.p[VaGenerator::shape] = unitsToNormalised(va.params[VaGenerator::shape], static_cast<float>(Wave::sine));
+        g.p[VaGenerator::unison] = 0.0f;
+        return s;
+    }
+
+    /** The largest step from one sample to the next in [from, to). */
+    double largestStep(const std::vector<float>& x, std::size_t from, std::size_t to)
+    {
+        double largest = 0.0;
+        for (std::size_t i = std::max<std::size_t>(from, 1); i < std::min(to, x.size()); ++i)
+            largest = std::max(largest, std::abs(static_cast<double>(x[i]) - x[i - 1]));
+        return largest;
+    }
+
+    /** The largest second difference in [from, to): how sharply the wave turns. */
+    double sharpestTurn(const std::vector<float>& x, std::size_t from, std::size_t to)
+    {
+        double sharpest = 0.0;
+        for (std::size_t i = std::max<std::size_t>(from, 2); i < std::min(to, x.size()); ++i)
+            sharpest = std::max(sharpest, std::abs(static_cast<double>(x[i]) - 2.0 * x[i - 1] + x[i - 2]));
+        return sharpest;
+    }
 }
 
 class V3NoClickTests final : public juce::UnitTest
@@ -184,6 +234,8 @@ public:
         softerKeyStruckAgain();
         kitStrikeOnARingingInstrument();
         restartAtTheEndOfARelease();
+        pitchJumpsOnASoundingVoice();
+        stringPickTap();
     }
 
 private:
@@ -410,6 +462,87 @@ private:
                    + juce::String(juce::Decibels::gainToDecibels(juce::FloatVectorOperations::findMaximum(c.data(), at(0.001)), -200.0f), 1) + " dBFS");
         expect(ampThen > 0.0f, "the key comes while the release still runs");
         expectLessThan(last, 1.0e-4f, "what is cut is under -80 dBFS");
+    }
+
+    /** Audit M3: a pitch jump without glide on a sounding voice, legato over a held key and a mono key in the release,
+        two octaves up on a 110 Hz sine. The band above 3 kHz at the jump within 3 dB of the same move made by a glide
+        of 2 ms set in the sound (the held note's own band, near -130 dBFS, no move can keep). */
+    void pitchJumpsOnASoundingVoice()
+    {
+        beginTest("a pitch jump on a sounding voice without glide slides, with no tick");
+        for (const int block : { 1, 32, 512 })
+        {
+            struct Case { const char* name; PlayMode mode; bool overlap; };
+            for (const Case c : { Case { "legato over a held key", PlayMode::legato, true }, Case { "mono, a key in the release", PlayMode::mono, false } })
+            {
+                const double jumpAt = c.overlap ? 0.5 : 0.55;
+                const auto jumpBand = [&](float glide, double* held)
+                {
+                    auto part = makePart();
+                    auto settings = sineSound(c.mode);
+                    settings.voice.glideSeconds = glide;
+                    const std::vector<Step> steps = c.overlap
+                        ? std::vector<Step> { { at(0.1), {} }, { at(0.4), { on(45) } }, { at(0.3), { on(69) } } }
+                        : std::vector<Step> { { at(0.1), {} }, { at(0.4), { on(45) } }, { at(0.05), { off(45) } }, { at(0.3), { on(69) } } };
+                    const auto band = highBand(play(*part, settings, steps, block));
+                    if (held != nullptr)
+                        *held = loudestMs(band, ix(jumpAt - 0.3), ix(jumpAt - 0.06));
+                    return loudestMs(band, ix(jumpAt - 0.002), ix(jumpAt + 0.012));
+                };
+                double held = 0.0;
+                const double jump = jumpBand(0.0f, &held), glided = jumpBand(0.002f, nullptr);
+                logMessage(juce::String(c.name) + ", block " + juce::String(block) + ": above 3 kHz the jump's loudest ms " + juce::String(jump, 1)
+                           + " dBFS, with a 2 ms glide of its own " + juce::String(glided, 1) + ", the held note's own " + juce::String(held, 1));
+                expectLessThan(jump - glided, 3.0, juce::String(c.name) + ", block " + juce::String(block));
+            }
+        }
+    }
+
+    /** Audit C11: String's pick tap was moved once a sub-block while the delay beside it moved every sample. A legato
+        octave without glide, and Pick Position swept by a 20 Hz LFO: no step and no turn over the wave's own (the
+        notes' on either side of the move; the same note held still). */
+    void stringPickTap()
+    {
+        beginTest("String's pick tap follows the pitch and Pick Position without a step");
+        // legato an octave up, against the same move made by a 2 ms glide of its own in blocks of one sample (where the
+        // tap moved every sample before the fix too)
+        {
+            const auto legato = [](float glide, int block)
+            {
+                auto part = makePart();
+                auto settings = plainSound(generatorType::string, PlayMode::legato);
+                settings.voice.glideSeconds = glide;
+                const auto x = play(*part, settings, { { at(0.1), {} }, { at(0.4), { on(57) } }, { at(0.4), { on(69) } } }, block);
+                return std::make_pair(largestStep(x, ix(0.5), ix(0.51)), sharpestTurn(x, ix(0.5), ix(0.51)));
+            };
+            const auto slid = legato(0.0f, 32), glided = legato(0.002f, 1);
+            logMessage("String legato an octave: at the move the largest step " + juce::String(slid.first, 6) + " and turn " + juce::String(slid.second, 6)
+                       + ", with a 2 ms glide of its own " + juce::String(glided.first, 6) + " and " + juce::String(glided.second, 6));
+            expectLessThan(slid.first, glided.first * 1.05, "String legato, step");
+            expectLessThan(slid.second, glided.second * 1.5, "String legato, turn");
+        }
+        // Pick Position swept
+        {
+            const auto render = [](float depth)
+            {
+                auto part = makePart();
+                auto settings = plainSound(generatorType::string, PlayMode::poly);
+                auto& g = settings.voice.generators[0];
+                g.p[StringGenerator::decay] = unitsToNormalised(StringGenerator::descriptor().params[StringGenerator::decay], 10.0f);
+                settings.voice.lfos[0].rateHz = 20.0f;
+                MatrixSlot sweep;
+                sweep.source = ModSource::lfo1;
+                sweep.destination = modDestination::generatorParameter(0, StringGenerator::position);
+                sweep.amount = depth;
+                settings.voice.matrix.add(sweep);
+                const auto x = play(*part, settings, { { at(0.1), {} }, { at(0.8), { on(57) } } }, 32);
+                return std::make_pair(largestStep(x, ix(0.3), ix(0.8)), sharpestTurn(x, ix(0.3), ix(0.8)));
+            };
+            const auto swept = render(0.5f), still = render(0.0f);
+            logMessage("String, Pick Position swept at 20 Hz: the largest step " + juce::String(swept.first, 6) + " and turn " + juce::String(swept.second, 6)
+                       + ", held still " + juce::String(still.first, 6) + " and " + juce::String(still.second, 6));
+            expectLessThan(swept.second, still.second * 1.5, "String Pick Position swept, turn");
+        }
     }
 };
 

@@ -323,6 +323,7 @@ namespace coolsynth::synth::v3
         targetPitch = static_cast<float>(start.note) + start.detuneCents * 0.01f;
         currentPitch = start.glideFrom >= 0 ? static_cast<float>(start.glideFrom) + start.detuneCents * 0.01f : targetPitch;
         glideSpan = std::abs(targetPitch - currentPitch);
+        pitchSliding = false; // a note from silence starts at its pitch
         noteRandom = nextRandom();
         lfoRestartPending = true;
         lfoRateScale = { 1.0f, 1.0f };
@@ -346,8 +347,9 @@ namespace coolsynth::synth::v3
     void Voice::retarget(int noteNumber, float detuneCents, bool glide) noexcept
     {
         targetPitch = static_cast<float>(noteNumber) + detuneCents * 0.01f;
-        if (! glide)
-            currentPitch = targetPitch;
+        // With no glide the sounding voice still slides, over 2 ms in short steps: in one sub-block its waves would
+        // keep their phase and turn a corner (audit M3; CoolSynth's D432, D433).
+        pitchSliding = ! glide && targetPitch != currentPitch;
         glideSpan = std::abs(targetPitch - currentPitch);
     }
 
@@ -461,6 +463,8 @@ namespace coolsynth::synth::v3
             int n = std::min(maxSubBlock, numSamples - done);
             if (stealRemaining > 0)
                 n = std::min(n, stealRemaining);
+            if (pitchSliding)
+                n = std::min(n, pitchSlideSubBlock); // the pitch is read once a sub-block: short ones while it slides
 
             renderSubBlock(left + done, right + done, done, n, settings, globals, taps);
             done += n;
@@ -817,7 +821,19 @@ namespace coolsynth::synth::v3
     void Voice::advancePitch(int n, const VoiceSettings& settings) noexcept
     {
         if (currentPitch == targetPitch)
+        {
+            pitchSliding = false;
             return;
+        }
+        if (pitchSliding && glideSpan > 0.0f)
+        {
+            // the whole jump in pitchSlideSeconds, a straight line in semitones
+            const float remaining = targetPitch - currentPitch;
+            const float step = glideSpan * static_cast<float>(n) / (pitchSlideSeconds * sampleRate);
+            currentPitch = std::abs(remaining) <= step ? targetPitch : currentPitch + std::copysign(step, remaining);
+            pitchSliding = currentPitch != targetPitch;
+            return;
+        }
         if (settings.glideSeconds <= 0.0f || glideSpan <= 0.0f)
         {
             currentPitch = targetPitch;

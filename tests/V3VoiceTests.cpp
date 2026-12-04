@@ -397,8 +397,10 @@ public:
             expectWithinAbsoluteError(voice->pitchForTesting(), 63.0f, 0.02f);
             expect(voice->ampLevel() >= 0.999f);
 
-            voice->legato(noteAt(48)); // no glide source: jumps
+            voice->legato(noteAt(48)); // no glide source: slides over 2 ms (CoolSynth's D432, D433), 96 samples here
             renderVoice(*voice, settings, 32);
+            expect(voice->pitchForTesting() > 48.0f && voice->pitchForTesting() < 62.9f); // from mid-glide, near 63
+            renderVoice(*voice, settings, 96);
             expectEquals(voice->pitchForTesting(), 48.0f);
         }
 

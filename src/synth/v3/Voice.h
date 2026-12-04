@@ -246,6 +246,10 @@ namespace coolsynth::synth::v3
         static constexpr double stealFadeSeconds = 0.005; // the 2-5 ms floor for a fast kill without a click (D170)
         static constexpr float minAmpAttackSeconds = 0.0005f;
         static constexpr float minAmpReleaseSeconds = 0.002f;
+        // A pitch jump on a sounding voice with no glide slides over this, in steps of pitchSlideSubBlock voice samples
+        // (CoolSynth's D432, D433: legato and mono restarts alike).
+        static constexpr float pitchSlideSeconds = 0.002f;
+        static constexpr int pitchSlideSubBlock = 4;
 
         /** Message thread. sampleRate is the voice rate (twice the host rate in the engine). */
         void prepare(double sampleRate, std::uint32_t seed);
@@ -390,6 +394,7 @@ namespace coolsynth::synth::v3
         float currentPitch = 60.0f;
         float targetPitch = 60.0f;
         float glideSpan = 0.0f;
+        bool pitchSliding = false; // a sounding voice's jump with no glide, sliding over pitchSlideSeconds
         float releaseVelocity = 0.0f;
         float noteRandom = 0.0f;
         float polyPressure = 0.0f;     // the key's own pressure, as last sent

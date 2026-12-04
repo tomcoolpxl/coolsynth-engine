@@ -154,7 +154,7 @@ namespace coolsynth::synth::v3
             const float exciteCoefficient = static_cast<float>(1.0 - std::exp(-2.0 * juce::MathConstants<double>::pi * pickHz / sampleRate));
             const bool click = params.p[excitation] >= 0.5f;
             // At least two samples back, so the 4-point read stays behind the write position.
-            const double tapOffset = std::max(2.0, juce::jlimit(0.02, 0.5, static_cast<double>(params.p[position])) * period);
+            const double targetTap = std::max(2.0, juce::jlimit(0.02, 0.5, static_cast<double>(params.p[position])) * period);
 
             if (strikePending)
             {
@@ -165,9 +165,12 @@ namespace coolsynth::synth::v3
             if (! primed)
             {
                 delay = targetDelay;
+                tapOffset = targetTap;
                 primed = true;
             }
             const double delayStep = (targetDelay - delay) / static_cast<double>(std::max(1, numSamples));
+            // The pick tap moves with the delay, a step every sample, not once a sub-block (audit C11).
+            const double tapStep = (targetTap - tapOffset) / static_cast<double>(std::max(1, numSamples));
             // Filtered noise loses level as the filter closes: bring it back, so Pick changes colour, not loudness.
             const float exciteMakeup = std::sqrt((2.0f - exciteCoefficient) / exciteCoefficient);
 
@@ -180,6 +183,7 @@ namespace coolsynth::synth::v3
             for (int s = 0; s < numSamples; ++s)
             {
                 delay += delayStep;
+                tapOffset += tapStep;
 
                 float excite = 0.0f;
                 if (exciteRemaining > 0)
@@ -265,6 +269,7 @@ namespace coolsynth::synth::v3
         int length = 0;
         int write = 0;
         double delay = 100.0;
+        double tapOffset = 2.0; // the pick tap's distance behind the write position, samples
         bool primed = false;
         bool strikePending = false;
         bool gateOpen = false;
