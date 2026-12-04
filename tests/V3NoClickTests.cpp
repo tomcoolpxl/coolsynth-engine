@@ -370,6 +370,8 @@ public:
         bendSteps();
         noteStartDc();
         bypassPoints();
+        sampleRestrikeVelocity();
+        finishedOneShotStruckAgain();
     }
 
 private:
@@ -1094,6 +1096,66 @@ private:
                        + juce::String(held, 1));
             expectLessThan(swept - held, 10.0, c.name);
         }
+    }
+
+    /** The test library's first instrument (TestSampleLibrary.h: keys 57 to 66 at 0.25 up to velocity 63, at 0.5
+        above), its loop as given, played from Start. */
+    PartSettings sampledSound(bool loop, float start = 0.0f)
+    {
+        auto s = plainSound(generatorType::sample, PlayMode::poly);
+        const auto& d = GeneratorSlot::typeTable().descriptor(generatorType::sample);
+        auto& g = s.voice.generators[0];
+        g.p[SampleGenerator::sample] = unitsToNormalised(d.params[SampleGenerator::sample], static_cast<float>(SampleGenerator::firstInstrument));
+        g.p[SampleGenerator::loop] = unitsToNormalised(d.params[SampleGenerator::loop], loop ? 1.0f : 0.0f);
+        g.p[SampleGenerator::start] = unitsToNormalised(d.params[SampleGenerator::start], start);
+        return s;
+    }
+
+    /** The largest absolute sample in [from, to). */
+    double peakOf(const std::vector<float>& x, std::size_t from, std::size_t to)
+    {
+        double peak = 0.0;
+        for (std::size_t i = from; i < std::min(to, x.size()); ++i)
+            peak = std::max(peak, std::abs(static_cast<double>(x[i])));
+        return peak;
+    }
+
+    /** The sweep: a Sample voice struck again while it sounds kept its first note's velocity, for its level and its
+        velocity layer. Velocity 30, then the same key at 127 in its release: the second note's peak within 1 dB of a
+        127 on a fresh voice. */
+    void sampleRestrikeVelocity()
+    {
+        beginTest("a sampled key struck again plays at its new velocity");
+        expect(SampleLibrary::instance().loadNow(0, 0) != nullptr, "the test library's first instrument loads");
+        const auto settings = sampledSound(true);
+        auto part = makePart();
+        const auto x = play(*part, settings, { { at(0.1), {} }, { at(0.2), { on(60, 30.0f / 127.0f) } }, { at(0.05), { off(60) } }, { at(0.2), { on(60, 1.0f) } } }, 32);
+        auto freshPart = makePart();
+        const auto y = play(*freshPart, settings, { { at(0.35), {} }, { at(0.2), { on(60, 1.0f) } } }, 32);
+        const double struck = peakOf(x, ix(0.36), ix(0.55)), fresh = peakOf(y, ix(0.36), ix(0.55)), soft = peakOf(x, ix(0.15), ix(0.3));
+        logMessage("velocity 30 peaks at " + juce::String(juce::Decibels::gainToDecibels(soft), 1) + " dBFS; struck again at 127 "
+                   + juce::String(juce::Decibels::gainToDecibels(struck), 1) + ", a fresh 127 " + juce::String(juce::Decibels::gainToDecibels(fresh), 1));
+        expectWithinAbsoluteError(juce::Decibels::gainToDecibels(struck), juce::Decibels::gainToDecibels(fresh), 1.0);
+    }
+
+    /** L6: a finished one-shot struck again started with no 2 ms rise, as the rise was set only when something still
+        sounded; with Start above 0 the step is the sample's value there. A one-shot from Start 0.3 played to its end
+        and struck again under the pedal: no step over the wave's own. */
+    void finishedOneShotStruckAgain()
+    {
+        beginTest("a finished one-shot struck again starts without a step");
+        expect(SampleLibrary::instance().loadNow(0, 0) != nullptr, "the test library's first instrument loads");
+        auto settings = sampledSound(false, 0.3f);
+        settings.voice.envelopes[0].release = 1.0f;
+        auto part = makePart();
+        // The recording lasts 0.25 s, from 0.3 of it 0.175 s; held 0.4 s, let go under the pedal, struck again 0.1 s
+        // later. Let go without the pedal, a finished one-shot's voice ends at once (TODO 10) and the key is a fresh note.
+        const auto x = play(*part, settings, { { at(0.1), { pedal(true) } }, { at(0.4), { on(60) } }, { at(0.1), { off(60) } }, { at(0.3), { on(60) } } }, 32);
+        const double own = largestStep(x, ix(0.12), ix(0.2));
+        const double struck = largestStep(x, ix(0.599), ix(0.61));
+        logMessage("a finished one-shot struck again: its largest step " + juce::String(struck, 5) + ", the wave's own " + juce::String(own, 5)
+                   + (part->voiceForTesting(0).isActive() ? "" : " (the voice had ended)"));
+        expectLessThan(struck, own * 1.05);
     }
 };
 

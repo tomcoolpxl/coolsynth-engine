@@ -226,11 +226,13 @@ namespace coolsynth::synth::v3
             riseLength = 0;
             riseIndex = 0;
             capturing = false;
+            struck = false;
         }
 
         void noteOn(const NoteContext& context) noexcept
         {
             startPending = true;
+            struck = false;
             noteVelocity = context.velocity;
             noteNumber = context.noteNumber;
         }
@@ -241,8 +243,13 @@ namespace coolsynth::synth::v3
         /** A slice or a kit's file plays to its end after the key is let go (D207): the voice waits while this is true. */
         [[nodiscard]] bool holdsRelease() const noexcept { return (slicing && ! finished) || (startPending && armed); }
 
-        /** The same voice again: the sample starts over. */
-        void strike() noexcept { startPending = true; }
+        /** The same voice again: the sample starts over, at the new note's velocity (its level and its velocity layer). */
+        void strike(float velocity) noexcept
+        {
+            startPending = true;
+            struck = true;
+            noteVelocity = velocity;
+        }
 
         /** A one-shot recording that has played to its end, with no start waiting: silence until the next note, so
             a released voice need not ring out its envelope (TODO 10). A loop never ends. */
@@ -363,6 +370,8 @@ namespace coolsynth::synth::v3
             {
                 if (! finished && zone == nullptr)
                     captureTail(params); // a strike while it sounds: what was playing fades out under the new start
+                else
+                    riseAfterStrike();
                 position = juce::jlimit(0.0, frames - 1.0, static_cast<double>(params.p[start]) * frames);
                 finished = false;
                 startPending = false;
@@ -467,6 +476,18 @@ namespace coolsynth::synth::v3
             tailLength = frames;
             riseLength = std::max(1, static_cast<int>(std::lround(riseSeconds * sampleRate)));
             riseIndex = 0;
+            struck = false;
+        }
+
+        /** A key struck again on a voice whose recording had finished (or was not yet sounding): nothing to fade out,
+            but the voice's envelope is open, so the new start rises over 2 ms as after a tail (audit L6). */
+        void riseAfterStrike() noexcept
+        {
+            if (! struck)
+                return;
+            struck = false;
+            riseLength = std::max(1, static_cast<int>(std::lround(riseSeconds * sampleRate)));
+            riseIndex = 0;
         }
 
         void renderInstrument(float* left, float* right, int numSamples, const SlotParams& params, int instrument) noexcept
@@ -495,6 +516,8 @@ namespace coolsynth::synth::v3
                 if (! finished && zone != nullptr && playingStyle != nullptr
                     && (held ? heldStyle.style == playingStyle : loaded == playingStyle))
                     captureTail(params);
+                else
+                    riseAfterStrike();
                 startPending = false;
                 hold(held ? loaded : nullptr);
                 playingStyle = loaded;
@@ -712,6 +735,7 @@ namespace coolsynth::synth::v3
         const SincKernels* kernels = nullptr;
         double position = 0.0; // in source frames
         bool startPending = false;
+        bool struck = false; // the pending start is a key struck again on this voice, not a fresh note
         bool finished = true;
         float noteVelocity = 1.0f;
         int noteNumber = 60;

@@ -291,7 +291,7 @@ public:
             expectGreaterThan(rms(looped, 100000, 144000), 0.02);
 
             // A retriggered voice starts the sample again.
-            round->generator.strike();
+            round->generator.strike(1.0f);
             render(round->generator, sampleParams(SampleBank::Sample::strings, kC4, true), kSubBlock);
             expectWithinAbsoluteError(round->generator.positionForTesting(), 0.5 * kSubBlock, 1.0e-6);
         }
