@@ -30,6 +30,11 @@ namespace coolsynth::synth::v3
         busLeft.assign(static_cast<std::size_t>(maxBlock * oversampleFactor), 0.0f);
         busRight.assign(static_cast<std::size_t>(maxBlock * oversampleFactor), 0.0f);
         tapBus.assign(static_cast<std::size_t>(CircuitWatch::lightCount * maxBlock * oversampleFactor), 0.0f);
+        traceBus.assign(static_cast<std::size_t>(voiceTraceBuses * maxBlock), 0.0f); // at the host's rate
+        for (auto& ring : traceRings)
+            ring.prepare(hostRate);
+        tracesRunning = false;
+        traceSpanSamples = TraceRing::spanFor(48, hostRate); // until a note sounds: two cycles of C3
         frames.assign(static_cast<std::size_t>((maxBlock * oversampleFactor) / Voice::maxSubBlock + 2), {});
         for (std::size_t i = 0; i < globalLfos.size(); ++i)
             globalLfos[i].prepare(voiceRate, seed ^ (0x51ED2700u + static_cast<std::uint32_t>(i)));
@@ -263,9 +268,27 @@ namespace coolsynth::synth::v3
         for (std::size_t k = 0; k < globalLfos.size(); ++k)
             into.globalLfoPhase[k] = static_cast<float>(globalLfos[k].phaseForTesting());
         into.globalEnvelope = globalEnvelope.getValue();
+        into.globalEnvelopeStage = static_cast<std::int32_t>(globalEnvelope.getStage());
+        into.globalEnvelopeProgress = globalEnvelope.progress();
         const int length = std::clamp(settings.step.length, 1, stepCount);
         into.stepPosition = static_cast<std::int32_t>(static_cast<long long>(std::floor(stepModulator.positionForTesting())) % length);
         into.voices = sounding;
+    }
+
+    void Part::snapshotTraces(std::array<LiveTrace, liveLayerTraces>& into, const PartSettings& settings) const noexcept
+    {
+        // A filled slot's and the Amp's; an empty slot's, and all while the part has not rendered, are zero.
+        for (int k = 0; k <= voiceTraceBuses; ++k)
+        {
+            auto& trace = into[static_cast<std::size_t>(k)];
+            const bool filled = k == liveTraceAmp
+                                || (k < generatorSlotCount ? settings.voice.generators[static_cast<std::size_t>(k)].type
+                                                           : settings.voice.processors[static_cast<std::size_t>(k - generatorSlotCount)].type) != 0;
+            if (tracesRunning && filled)
+                traceRings[static_cast<std::size_t>(k)].snapshot(traceSpanSamples, trace);
+            else
+                trace = {};
+        }
     }
 
     int Part::activeVoiceCountForTesting() const noexcept
@@ -286,6 +309,11 @@ namespace coolsynth::synth::v3
                       bool live) noexcept
     {
         globals.live = live; // the live tap (LiveTap.h): the voices keep what each slot is given
+        // The traces (WP10) start again after a block that kept none, so a ring never joins old sound to new.
+        if (live && ! tracesRunning)
+            for (auto& ring : traceRings)
+                ring.restart();
+        tracesRunning = live;
         // The drums on their own outputs (CoolSynth's D343): the lights given a tap. A light given one anew starts its
         // decimator from silence, as what it held is from long ago.
         std::uint32_t separate = 0;
@@ -358,6 +386,10 @@ namespace coolsynth::synth::v3
         for (int l = 0; tapOut != nullptr && l < CircuitWatch::lightCount; ++l)
             if (((tapsLive >> l) & 1u) != 0u)
                 std::fill_n(busOf(l), voiceSamples, 0.0f);
+        const auto traceBusOf = [this](int slot) { return traceBus.data() + static_cast<std::size_t>(slot * maxBlock); };
+        if (globals.live)
+            for (int k = 0; k < voiceTraceBuses; ++k)
+                std::fill_n(traceBusOf(k), n, 0.0f);
         updateGlobals(settings);
 
         const bool hostTempo = transport.hostHasTempo && transport.hostBpm > 0.0;
@@ -409,12 +441,15 @@ namespace coolsynth::synth::v3
         const int chordCount = chordMemory.process(events, offsetBase, n, settings.chord, chordEvents, chordInputsBefore);
         const std::span<const EngineMidiEvent> played(chordEvents.data(), static_cast<std::size_t>(chordCount));
 
-        // Note-ons reach the arp before it generates this block's steps, note-offs after.
+        // Note-ons reach the arp before it generates this block's steps, note-offs after. Each brings its own sample: a
+        // step never plays a key before it went down, and the first key on the arp's own clock starts the clock there
+        // (CoolSynth's D416).
         if (arpEnabled)
             for (const auto& event : played)
                 if (event.type == EngineMidiEventType::noteOn)
                 {
-                    arpeggiator.onNoteOn(static_cast<int>(event.noteNumber), std::clamp(event.value, 0.0f, 1.0f));
+                    arpeggiator.onNoteOn(static_cast<int>(event.noteNumber), std::clamp(event.value, 0.0f, 1.0f),
+                                         std::clamp(event.sampleOffset, 0, n - 1));
                     arpGain = event.gain;
                 }
 
@@ -516,6 +551,31 @@ namespace coolsynth::synth::v3
             std::copy(br, br + n, right);
         }
 
+        // The traces (WP10): each slot's bus at the host's rate (every voice sample that falls on one; a picture needs no
+        // filter), at the headroom the mix has; the Amp is the layer's output itself. Empty slots keep nothing.
+        if (globals.live)
+        {
+            for (int k = 0; k < voiceTraceBuses; ++k)
+            {
+                auto& ring = traceRings[static_cast<std::size_t>(k)];
+                const int type = k < generatorSlotCount ? settings.voice.generators[static_cast<std::size_t>(k)].type
+                                                        : settings.voice.processors[static_cast<std::size_t>(k - generatorSlotCount)].type;
+                if (type == 0)
+                {
+                    ring.restart();
+                    continue;
+                }
+                ring.push(traceBusOf(k), n, voiceHeadroom);
+            }
+            traceRings[static_cast<std::size_t>(liveTraceAmp)].pushMean(left, right, n);
+            int lowest = 128;
+            for (const auto& v : voices)
+                if (v.isActive())
+                    lowest = std::min(lowest, v.currentNote());
+            if (lowest < 128)
+                traceSpanSamples = TraceRing::spanFor(lowest, hostRate);
+        }
+
         // Each drum on its own output the same way, through its own decimator.
         for (int l = 0; tapOut != nullptr && l < CircuitWatch::lightCount; ++l)
         {
@@ -599,6 +659,13 @@ namespace coolsynth::synth::v3
                 spanTaps[static_cast<std::size_t>(l)] = ((tapsLive >> l) & 1u) != 0u
                     ? tapBus.data() + static_cast<std::size_t>(l * maxBlock * oversampleFactor + offset) : nullptr;
         float* const* taps = tapsLive != 0u ? spanTaps.data() : nullptr;
+        // The traces' buses (WP10) from this span on, while live.
+        std::array<float*, voiceTraceBuses> spanTraces;
+        if (globals.live)
+            for (int k = 0; k < voiceTraceBuses; ++k)
+                spanTraces[static_cast<std::size_t>(k)] = traceBus.data() + static_cast<std::size_t>(k * maxBlock + start);
+        globals.traces = globals.live ? spanTraces.data() : nullptr;
+        globals.traceStride = oversampleFactor;
 
         for (std::size_t i = 0; i < voices.size(); ++i)
         {
@@ -612,6 +679,7 @@ namespace coolsynth::synth::v3
                 state[i].sustained = false;
             }
         }
+        globals.traces = nullptr; // the array is this span's
     }
 
     void Part::updateGlobals(const PartSettings& settings) noexcept

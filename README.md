@@ -50,6 +50,13 @@ ctest --test-dir coolsynth-engine/build -C Debug --output-on-failure
   given, envelopes, effect values, peaks), published once per block for a window to read (CoolSynth's D375, WP02);
   since D382 the engine publishes it after its sum and soft clip, with the main output's peak and a clip flag, and the
   effects' values after Space.
+  - Since CoolSynth's WP10 it also carries each block's waveform for the glass (`LiveTrace.h`: two cycles of the lowest
+    note from a rising zero crossing, every voice summed, 128 points, 60 snapshots a second), how far each envelope is
+    through its stage, the global envelope's stage, and the Amp's level and pan in use. 6356 bytes a record.
+- A slot's switch (`on` in `GeneratorSettings`, `ProcessorSettings`, `InsertSettings`): off, the slot plays as the
+  Off type through its type crossfade, so a source is silent and a filter or effect is passed by, without a click.
+- The arpeggiator takes each key's sample in its block: no step plays a key before it, and on its own clock the
+  first key after silence starts the clock (CoolSynth's D416).
 - `src/sync`: the beat sync (CoolSynth's D361), our own code that keeps one tempo, beat grid and play state with
   other programs on the local network, wire-compatible with the protocol DAWs speak. Its own target,
   `coolsynth_sync`, which the engine links; an app uses `BeatSync` on the message thread and `BeatSyncAudio` on the

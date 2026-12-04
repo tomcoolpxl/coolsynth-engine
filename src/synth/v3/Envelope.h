@@ -76,6 +76,25 @@ namespace coolsynth::synth::v3
         [[nodiscard]] Stage getStage() const noexcept { return stage; }
         [[nodiscard]] float getValue() const noexcept { return value; }
         [[nodiscard]] float getPeak() const noexcept { return peak; }
+        /** How far through its stage, 0 to 1 (CoolSynth's WP10, D397): delay and hold by their time, attack, decay and
+            release by their segment. The sustain has no length, so it and idle read 0. */
+        [[nodiscard]] float progress() const noexcept
+        {
+            switch (stage)
+            {
+                case Stage::delay:
+                case Stage::hold:
+                    return stageLength > 0 ? std::clamp(static_cast<float>(stageLength - remaining) / static_cast<float>(stageLength), 0.0f, 1.0f) : 0.0f;
+                case Stage::attack:
+                case Stage::decay:
+                case Stage::release:
+                    return std::clamp(static_cast<float>(segmentIndex) / static_cast<float>(segmentLength), 0.0f, 1.0f);
+                case Stage::idle:
+                case Stage::sustain:
+                    break;
+            }
+            return 0.0f;
+        }
 
         void reset() noexcept
         {
@@ -103,6 +122,7 @@ namespace coolsynth::synth::v3
                 value = 0.0f;
                 stage = Stage::delay;
                 remaining = samplesFor(parameters.delay);
+                stageLength = remaining;
                 return;
             }
             startAttack(true);
@@ -256,6 +276,7 @@ namespace coolsynth::synth::v3
             }
             stage = Stage::hold;
             remaining = samples;
+            stageLength = samples;
         }
 
         void startDecay() noexcept { startSegment(Stage::decay, parameters.decay, parameters.decayCurve); }
@@ -293,6 +314,7 @@ namespace coolsynth::synth::v3
         float timeScale = 1.0f;
         bool gate = false;
         int remaining = 0;
+        int stageLength = 0; // delay and hold: the samples the stage began with, for progress()
 
         float segmentFrom = 0.0f;
         int segmentLength = 1;

@@ -220,6 +220,16 @@ namespace coolsynth::synth::v3
         LiveTap* liveTap = nullptr; // the app's, while this unit plays the sound being played (LiveTap.h)
         LiveFrame liveFrame {};     // filled over a block while the tap is wanted, then published by the engine
         bool liveFilled = false;    // the last block filled it
+        // The glass's traces of the inserts and the master slots (WP10), while live; they start again after a gap.
+        std::array<std::array<TraceRing, insertSlotCount>, partCount> insertTraces;
+        std::array<TraceRing, masterSlotCount> masterTraces;
+        bool tracesRunning = false;
+        // The snapshots are taken 60 times a second, not every block (a window reads at 30), and each block's record
+        // carries the latest: cheaper by the blocks between, at 128 samples seven.
+        static constexpr double traceSnapshotsPerSecond = 60.0;
+        double untilSnapshot = 0.0; // samples
+        std::array<std::array<LiveTrace, liveLayerTraces>, partCount> keptLayerTraces {};
+        std::array<LiveTrace, masterSlotCount> keptMasterTraces {};
         static_assert(std::tuple_size_v<decltype(LiveFrame::layers)> == partCount
                       && std::tuple_size_v<decltype(LiveLayer::slots)> == generatorSlotCount + processorSlotCount
                       && std::tuple_size_v<decltype(LiveLayer::inserts)> == insertSlotCount

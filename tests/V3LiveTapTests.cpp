@@ -640,3 +640,510 @@ public:
 };
 
 static V3LiveOutputTests v3LiveOutputTests;
+
+/*
+    The glass's traces (CoolSynth's WP10, D389, D415): each filled block's waveform as heard, every voice of it summed,
+    about two cycles of the lowest note from a rising zero crossing, so a steady note stands still; an empty slot's is
+    zero. A slot switched off (D390, D415): a source silent, a filter or an effect passed by, without a click, and on again
+    it plays. And how far each envelope is through its stage (D397).
+*/
+class V3LiveTraceTests final : public juce::UnitTest
+{
+public:
+    V3LiveTraceTests() : juce::UnitTest("V3 live traces and slot switches", "V3") {}
+
+    void runTest() override
+    {
+        const auto defaultsOf = [](const ModuleDescriptor& d)
+        {
+            std::array<float, maxSlotParameters> p {};
+            for (int i = 0; i < d.usedParams; ++i)
+                p[static_cast<std::size_t>(i)] = unitsToNormalised(d.params[static_cast<std::size_t>(i)], d.params[static_cast<std::size_t>(i)].def);
+            return p;
+        };
+        // A sine through an SVF at its defaults, a flat EQ as I1 and as F1: every block's trace should be the sine.
+        const auto sineSound = [&]
+        {
+            EngineSettings s;
+            s.parts[0] = ladderPart(Wave::sine);
+            auto& p1 = s.parts[0].voice.processors[0];
+            p1.type = processorType::svf;
+            p1.p = defaultsOf(SvfProcessor::descriptor());
+            p1.p[SvfProcessor::cutoff] = 1.0f; // wide open
+            s.parts[0].voice.env2ToP1 = 0.0f;
+            s.inserts[0][0] = InsertSettings::of(insertType::eq);
+            s.master[0] = InsertSettings::of(insertType::eq);
+            s.masterGainLinear = 1.0f;
+            return s;
+        };
+        const auto correlation = [](const LiveTrace& t)
+        {
+            // against two cycles of a sine starting at its rising zero crossing
+            double xy = 0.0, xx = 0.0, yy = 0.0;
+            for (int k = 0; k < liveTracePoints; ++k)
+            {
+                const double x = t.points[static_cast<std::size_t>(k)];
+                const double y = std::sin(2.0 * juce::MathConstants<double>::pi * 2.0 * k / (liveTracePoints - 1));
+                xy += x * y;
+                xx += x * x;
+                yy += y * y;
+            }
+            return xx > 0.0 ? xy / std::sqrt(xx * yy) : 0.0;
+        };
+        struct Rig
+        {
+            std::unique_ptr<EngineV3> engine = std::make_unique<EngineV3>();
+            std::unique_ptr<LiveTap> tap = std::make_unique<LiveTap>();
+            std::unique_ptr<LiveFrame> frame = std::make_unique<LiveFrame>();
+            juce::AudioBuffer<float> buffer { 2, kBlock };
+            Rig()
+            {
+                engine->prepare(kRate, kBlock, 2);
+                engine->setLiveTap(tap.get());
+                tap->setWanted(true);
+            }
+            void block(const EngineSettings& s, std::vector<EngineMidiEvent> events = {})
+            {
+                buffer.clear();
+                engine->render(buffer, events, s);
+                (void) tap->read(*frame);
+            }
+        };
+
+        beginTest("each_filled_blocks_trace_is_its_waveform_two_cycles_from_a_rising_zero_crossing");
+        {
+            Rig rig;
+            const auto s = sineSound();
+            rig.block(s, { note(Type::noteOn, 57) }); // 220 Hz
+            for (int b = 0; b < 40; ++b)
+                rig.block(s);
+            const auto& layer = rig.frame->layers[0];
+            const std::pair<const char*, const LiveTrace*> filled[] {
+                { "G1", &layer.traces[0] }, { "P1", &layer.traces[3] }, { "Amp", &layer.traces[liveTraceAmp] },
+                { "I1", &layer.traces[static_cast<std::size_t>(liveTraceInsert(0))] }, { "F1", &rig.frame->masterTraces[0] } };
+            for (const auto& [name, trace] : filled)
+            {
+                const double c = correlation(*trace);
+                logMessage(juce::String(name) + ": peak " + juce::String(trace->peak, 4) + ", first points " + juce::String(trace->points[0]) + " "
+                           + juce::String(trace->points[1]) + " " + juce::String(trace->points[2]) + ", like two cycles of the sine "
+                           + juce::String(c, 4));
+                expect(c > 0.99, juce::String(name) + ": two cycles of a sine from its rising zero crossing");
+                expect(std::abs(trace->points[0]) <= 8 && trace->points[2] > trace->points[0], juce::String(name) + ": starts at 0, rising");
+            }
+            // The scale is the sound's: the source's trace as heard is what the Amp passes on, and the last effect's is
+            // what leaves the engine (master gain 1, below the clip).
+            expectWithinAbsoluteError(layer.traces[0].peak, layer.traces[liveTraceAmp].peak, 0.05f * layer.traces[liveTraceAmp].peak, "G1 as the Amp hears it");
+            float outPeak = 0.0f;
+            for (int i = 0; i < kBlock; ++i)
+                outPeak = std::max(outPeak, std::abs(0.5f * (rig.buffer.getSample(0, i) + rig.buffer.getSample(1, i))));
+            expectWithinAbsoluteError(rig.frame->masterTraces[0].peak, outPeak, 0.01f * outPeak, "F1's trace is what the engine wrote");
+            expectWithinAbsoluteError(layer.traces[static_cast<std::size_t>(liveTraceInsert(0))].peak, layer.peakLeft, 0.01f * layer.peakLeft,
+                                      "I1's trace is what the layer gave out");
+            for (const LiveTrace* empty : std::initializer_list<const LiveTrace*> { &layer.traces[1], &layer.traces[2], &layer.traces[4], &layer.traces[5],
+                                       &layer.traces[static_cast<std::size_t>(liveTraceInsert(1))], &rig.frame->masterTraces[1],
+                                       &rig.frame->layers[1].traces[liveTraceAmp] })
+                expect(empty->peak == 0.0f && empty->points == std::array<std::int8_t, liveTracePoints> {}, "an empty block's trace is zero");
+
+            // A steady note stands still: the next blocks' traces are the same picture.
+            const auto before = layer.traces[0];
+            int moved = 0;
+            for (int b = 0; b < 10; ++b)
+            {
+                rig.block(s);
+                for (int k = 0; k < liveTracePoints; ++k)
+                    moved = std::max(moved, std::abs(layer.traces[0].points[static_cast<std::size_t>(k)] - before.points[static_cast<std::size_t>(k)]));
+            }
+            logMessage("over ten blocks a point moved at most " + juce::String(moved) + " of 127");
+            expect(moved <= 3, "it stands still");
+        }
+
+        beginTest("a_trace_is_every_voice_of_its_slot_summed");
+        {
+            float peaks[2] {};
+            for (int voices = 1; voices <= 2; ++voices)
+            {
+                Rig rig;
+                const auto s = sineSound();
+                rig.block(s, voices == 1 ? std::vector<EngineMidiEvent> { note(Type::noteOn, 57) }
+                                         : std::vector<EngineMidiEvent> { note(Type::noteOn, 57), note(Type::noteOn, 64) });
+                for (int b = 0; b < 40; ++b)
+                    rig.block(s);
+                peaks[voices - 1] = rig.frame->layers[0].traces[0].peak;
+            }
+            logMessage("G1's trace peak, one voice " + juce::String(peaks[0], 4) + ", two " + juce::String(peaks[1], 4));
+            expect(peaks[1] > 1.3f * peaks[0], "two voices sum");
+        }
+
+        // A switch's worst step between samples, against the steady sine's: a cut would jump by its whole height.
+        const auto worstStep = [](const std::vector<float>& x, std::size_t from, std::size_t to)
+        {
+            float worst = 0.0f;
+            for (std::size_t i = std::max<std::size_t>(from, 1); i < to; ++i)
+                worst = std::max(worst, std::abs(x[i] - x[i - 1]));
+            return worst;
+        };
+
+        beginTest("a_source_switched_off_is_silent_and_back_on_plays_without_a_click");
+        {
+            Rig rig;
+            auto s = sineSound();
+            s.inserts[0][0] = {};
+            s.master[0] = {};
+            std::vector<float> out;
+            const auto play = [&](int blocks, std::vector<EngineMidiEvent> events = {})
+            {
+                for (int b = 0; b < blocks; ++b)
+                {
+                    rig.block(s, b == 0 ? events : std::vector<EngineMidiEvent> {});
+                    out.insert(out.end(), rig.buffer.getReadPointer(0), rig.buffer.getReadPointer(0) + kBlock);
+                }
+            };
+            play(20, { note(Type::noteOn, 57) });
+            const float steady = worstStep(out, out.size() - 4 * kBlock, out.size());
+            const auto offAt = out.size();
+            s.parts[0].voice.generators[0].on = false;
+            play(10);
+            const float offStep = worstStep(out, offAt, offAt + 2 * kBlock);
+            float silent = 0.0f;
+            for (std::size_t i = out.size() - 4 * kBlock; i < out.size(); ++i)
+                silent = std::max(silent, std::abs(out[i]));
+            expect(silent < 1.0e-6f, "off: silent, but for the filter's last ringing: " + juce::String(silent));
+            expectEquals(rig.frame->layers[0].traces[0].peak, 0.0f, "its trace: nothing heard");
+            expect(s.parts[0].voice.generators[0].type == generatorType::va, "its settings kept");
+            const auto onAt = out.size();
+            s.parts[0].voice.generators[0].on = true;
+            play(10);
+            const float onStep = worstStep(out, onAt, onAt + 2 * kBlock);
+            float back = 0.0f;
+            for (std::size_t i = out.size() - 4 * kBlock; i < out.size(); ++i)
+                back = std::max(back, std::abs(out[i]));
+            logMessage("the steady sine's largest step " + juce::String(steady, 5) + "; switching off " + juce::String(offStep, 5) + ", on "
+                       + juce::String(onStep, 5) + "; back on its peak " + juce::String(back, 4));
+            expect(back > 0.05f, "on again: it plays");
+            expect(offStep <= 1.5f * steady && onStep <= 1.5f * steady, "no click either way");
+        }
+
+        beginTest("a_filter_or_effect_switched_off_is_passed_by_without_a_click");
+        {
+            // A saw through a low ladder; a chorus in I1, a drive in F1, each alone. Each switched off while it plays must
+            // end as the same sound with that slot empty from the start, bit for bit, once its fade is done; on again, it
+            // works on the sound.
+            enum class Which { filter, insert, master };
+            for (const Which which : { Which::filter, Which::insert, Which::master })
+            {
+                const auto sawSound = [which]
+                {
+                    EngineSettings s;
+                    s.parts[0] = ladderPart(Wave::saw);
+                    if (which == Which::insert)
+                        s.inserts[0][0] = InsertSettings::of(insertType::chorus);
+                    if (which == Which::master)
+                        s.master[0] = InsertSettings::of(insertType::drive, { { 0, 0.6f } });
+                    return s;
+                };
+                const juce::String name = which == Which::filter ? "P1" : which == Which::insert ? "I1" : "F1";
+                auto switched = sawSound();
+                auto empty = sawSound();
+                const auto setOn = [&](EngineSettings& s, bool on)
+                {
+                    if (which == Which::filter) s.parts[0].voice.processors[0].on = on;
+                    else if (which == Which::insert) s.inserts[0][0].on = on;
+                    else s.master[0].on = on;
+                };
+                if (which == Which::filter) empty.parts[0].voice.processors[0].type = processorType::off;
+                else if (which == Which::insert) empty.inserts[0][0].type = insertType::off;
+                else empty.master[0].type = insertType::off;
+
+                Rig a, b;
+                std::vector<float> outA, outB;
+                for (int k = 0; k < 60; ++k)
+                {
+                    if (k == 10)
+                        setOn(switched, false);
+                    const auto events = k == 0 ? std::vector<EngineMidiEvent> { note(Type::noteOn, 48) } : std::vector<EngineMidiEvent> {};
+                    a.block(switched, events);
+                    b.block(empty, events);
+                    outA.insert(outA.end(), a.buffer.getReadPointer(0), a.buffer.getReadPointer(0) + kBlock);
+                    outB.insert(outB.end(), b.buffer.getReadPointer(0), b.buffer.getReadPointer(0) + kBlock);
+                }
+                // The delay's and the chorus's tails of before the switch fade with them (10 ms); the filter's in 5 ms.
+                const std::vector<float> tailA(outA.end() - 20 * kBlock, outA.end()), tailB(outB.end() - 20 * kBlock, outB.end());
+                expect(tailA == tailB, name + " off: the sound as with the slot empty, bit for bit");
+                // No click: the switch's largest step between samples no larger than the sound's own, with the slot or
+                // without it, over the same stretch (a cut would jump by the wave's height).
+                const float steady = std::max(worstStep(outA, 6 * kBlock, 10 * kBlock), worstStep(outB, 10 * kBlock, 13 * kBlock));
+                const float atSwitch = worstStep(outA, 10 * kBlock, 13 * kBlock);
+                logMessage(name + " off: the largest step " + juce::String(atSwitch, 5) + " against " + juce::String(steady, 5) + " steady");
+                expect(atSwitch <= 1.5f * steady, name + ": no click");
+
+                setOn(switched, true);
+                std::vector<float> backA;
+                for (int k = 0; k < 20; ++k)
+                {
+                    a.block(switched);
+                    b.block(empty);
+                    backA.insert(backA.end(), a.buffer.getReadPointer(0), a.buffer.getReadPointer(0) + kBlock);
+                }
+                bool differs = false;
+                for (int i = 0; i < kBlock && ! differs; ++i)
+                    differs = a.buffer.getSample(0, i) != b.buffer.getSample(0, i);
+                expect(differs, name + " on again: it works on the sound");
+                expect(worstStep(backA, 1, 3 * kBlock) <= 1.5f * steady, name + " on: no click");
+            }
+        }
+
+        beginTest("the_record_gives_a_sources_level_pan_and_pitch_and_the_amps_level_and_pan_in_use");
+        {
+            for (const float macro : { 0.0f, 0.5f })
+            {
+                Rig rig;
+                auto s = sineSound();
+                auto& g = s.parts[0].voice.generators[0];
+                g.level = 0.6f;
+                g.pan = 0.3f;
+                g.pitchSemitones = 7.0f;
+                s.parts[0].unisonSpread = 0.0f;
+                s.parts[0].voiceSpread = 0.0f;
+                s.mix[0].levelDb = -6.0f;
+                s.mix[0].pan = -0.2f;
+                auto& m = s.parts[0].voice.matrix;
+                m.add({ ModSource::macro1, modDestination::generator(0, modDestination::generatorField::level), 0.4f });
+                m.add({ ModSource::macro1, modDestination::generator(0, modDestination::generatorField::pan), 0.4f });
+                m.add({ ModSource::macro1, modDestination::generator(0, modDestination::generatorField::pitch), 0.4f });
+                m.add({ ModSource::macro1, modDestination::vca, -0.5f });
+                m.add({ ModSource::macro1, modDestination::pan, 0.4f });
+                s.parts[0].macros[0] = macro;
+                rig.block(s, { note(Type::noteOn, 57) });
+                for (int b = 0; b < 20; ++b)
+                    rig.block(s);
+                const auto& layer = rig.frame->layers[0];
+                const auto& slot = layer.slots[0];
+                logMessage("macro " + juce::String(macro, 1) + ": G1 level " + juce::String(slot.level, 4) + ", pan " + juce::String(slot.pan, 4) + ", pitch "
+                           + juce::String(slot.pitch, 3) + " st; the Amp " + juce::String(layer.ampLevelDb, 2) + " dB, pan " + juce::String(layer.ampPan, 3));
+                if (macro == 0.0f)
+                {
+                    expectWithinAbsoluteError(slot.level, 0.6f, 1.0e-4f, "the level as set");
+                    expectWithinAbsoluteError(slot.pan, 0.3f, 1.0e-4f, "its own pan as set");
+                    expectWithinAbsoluteError(slot.pitch, 7.0f, 1.0e-4f, "octave, semitone and fine together");
+                    expectWithinAbsoluteError(layer.ampLevelDb, -6.0f, 1.0e-3f, "the Amp's level as set");
+                    expectWithinAbsoluteError(layer.ampPan, -0.2f, 1.0e-4f, "the Amp's pan as set");
+                }
+                else
+                {
+                    expect(slot.level > 0.6f + 0.05f && slot.pan > 0.3f + 0.05f && slot.pitch > 7.0f + 0.05f, "each moved by its route");
+                    expectWithinAbsoluteError(layer.ampLevelDb, -6.0f + juce::Decibels::gainToDecibels(1.0f - 0.25f), 0.05f, "the level route, in dB");
+                    expect(layer.ampPan > -0.2f + 0.05f, "the pan route");
+                }
+            }
+        }
+
+        beginTest("an_envelopes_progress_runs_0_to_1_through_each_stage");
+        {
+            Envelope e;
+            e.setSampleRate(kRate);
+            Envelope::Parameters p;
+            p.delay = p.attack = p.hold = p.decay = p.release = 0.01f;
+            p.sustain = 0.5f;
+            e.setParameters(p);
+            e.noteOn();
+            struct Seen { float first = -1.0f, last = -1.0f; bool rising = true; };
+            std::array<Seen, 7> seen {};
+            const auto look = [&]
+            {
+                auto& s = seen[static_cast<std::size_t>(e.getStage())];
+                const float now = e.progress();
+                if (s.first < 0.0f)
+                    s.first = now;
+                s.rising = s.rising && now >= s.last;
+                s.last = now;
+            };
+            look();
+            for (int i = 0; i < 2400; ++i)
+            {
+                (void) e.getNextSample();
+                look();
+            }
+            expect(e.getStage() == Envelope::Stage::sustain);
+            e.noteOff();
+            for (int i = 0; i < 600 && e.isActive(); ++i)
+            {
+                look();
+                (void) e.getNextSample();
+            }
+            using Stage = Envelope::Stage;
+            for (const Stage stage : { Stage::delay, Stage::attack, Stage::hold, Stage::decay, Stage::release })
+            {
+                const auto& s = seen[static_cast<std::size_t>(stage)];
+                logMessage("stage " + juce::String(static_cast<int>(stage)) + ": from " + juce::String(s.first, 4) + " to " + juce::String(s.last, 4));
+                expect(s.first >= 0.0f && s.first < 0.01f && s.last > 0.99f && s.last <= 1.0f && s.rising, "0 to 1, rising");
+            }
+            expectEquals(seen[static_cast<std::size_t>(Stage::sustain)].last, 0.0f, "the sustain has no length");
+        }
+
+        beginTest("the_record_gives_the_global_envelopes_stage_and_progress");
+        {
+            Rig rig;
+            auto s = sineSound();
+            s.parts[0].globalEnvelope.attack = 0.5f; // 94 blocks
+            s.parts[0].globalEnvelope.delay = 0.1f;
+            float lastProgress = -1.0f;
+            bool rising = true;
+            rig.block(s, { note(Type::noteOn, 57) });
+            expectEquals(static_cast<int>(rig.frame->layers[0].globalEnvelopeStage), static_cast<int>(Envelope::Stage::delay), "its delay first");
+            for (int b = 0; b < 30; ++b)
+                rig.block(s);
+            expectEquals(static_cast<int>(rig.frame->layers[0].globalEnvelopeStage), static_cast<int>(Envelope::Stage::attack));
+            for (int b = 0; b < 40; ++b)
+            {
+                rig.block(s);
+                rising = rising && rig.frame->layers[0].globalEnvelopeProgress > lastProgress;
+                lastProgress = rig.frame->layers[0].globalEnvelopeProgress;
+            }
+            expect(rising && lastProgress > 0.3f && lastProgress < 1.0f, "its progress rises through the attack: " + juce::String(lastProgress, 3));
+            expect(rig.frame->layers[0].envelopeProgress[0] == 0.0f && rig.frame->layers[0].envelopeStage[0] == static_cast<int>(Envelope::Stage::sustain),
+                   "ENV1 sustains, progress 0");
+        }
+    }
+};
+
+static V3LiveTraceTests v3LiveTraceTests;
+
+/*
+    What the record costs the audio thread (CoolSynth's WP10): a sound with every slot of both layers and the master
+    filled, four keys on both layers, 48 kHz and 128 samples. Blocks with the tap wanted and not wanted are timed in
+    turn, the best of five runs each; the difference is what filling and publishing the record costs, against the
+    block's own time and against a core (a block's period). A measurement, reported; the aim is under 1 % of a core.
+*/
+class V3LiveTapCostTests final : public juce::UnitTest
+{
+public:
+    V3LiveTapCostTests() : juce::UnitTest("V3 live tap cost", "V3") {}
+
+    void runTest() override
+    {
+        beginTest("the_record_with_every_slot_filled_costs_little_of_a_block");
+        {
+            constexpr double rate = 48000.0;
+            constexpr int block = 128;
+            const auto defaultsOf = [](const ModuleDescriptor& d)
+            {
+                std::array<float, maxSlotParameters> p {};
+                for (int i = 0; i < d.usedParams; ++i)
+                    p[static_cast<std::size_t>(i)] = unitsToNormalised(d.params[static_cast<std::size_t>(i)], d.params[static_cast<std::size_t>(i)].def);
+                return p;
+            };
+            EngineSettings settings;
+            for (int p = 0; p < partCount; ++p)
+            {
+                auto& part = settings.parts[static_cast<std::size_t>(p)];
+                part = ladderPart(Wave::saw);
+                const int generators[] { generatorType::va, generatorType::va, generatorType::noise };
+                const int processors[] { processorType::ladder, processorType::svf, processorType::drive };
+                for (int g = 0; g < generatorSlotCount; ++g)
+                {
+                    auto& slot = part.voice.generators[static_cast<std::size_t>(g)];
+                    slot.type = generators[g];
+                    slot.p = defaultsOf(GeneratorSlot::descriptorFor(slot.type));
+                    slot.level = 0.5f;
+                }
+                for (int k = 0; k < processorSlotCount; ++k)
+                {
+                    auto& slot = part.voice.processors[static_cast<std::size_t>(k)];
+                    slot.type = processors[k];
+                    slot.p = defaultsOf(ProcessorSlot::descriptorFor(slot.type));
+                }
+                const int inserts[] { insertType::chorus, insertType::delay, insertType::phaser, insertType::flanger, insertType::eq,
+                                      insertType::reverb };
+                for (int i = 0; i < insertSlotCount; ++i)
+                    settings.inserts[static_cast<std::size_t>(p)][static_cast<std::size_t>(i)] = InsertSettings::of(inserts[i]);
+            }
+            const int masters[] { insertType::compressor, insertType::delay, insertType::reverb, insertType::chorus, insertType::eq,
+                                  insertType::drive };
+            for (int i = 0; i < masterSlotCount; ++i)
+                settings.master[static_cast<std::size_t>(i)] = InsertSettings::of(masters[i]);
+            settings.masterGainLinear = 0.3f;
+
+            auto engine = std::make_unique<EngineV3>();
+            engine->prepare(rate, block, 2);
+            auto tap = std::make_unique<LiveTap>();
+            engine->setLiveTap(tap.get());
+            auto frame = std::make_unique<LiveFrame>();
+            juce::AudioBuffer<float> buffer(2, block);
+            const juce::ScopedNoDenormals noDenormals;
+            const auto timed = [&](std::vector<EngineMidiEvent> events)
+            {
+                buffer.clear();
+                const auto start = std::chrono::steady_clock::now();
+                engine->render(buffer, events, settings);
+                return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+            };
+            (void) timed({ note(Type::noteOn, 36), note(Type::noteOn, 48), note(Type::noteOn, 55), note(Type::noteOn, 64) });
+            for (int b = 0; b < 400; ++b)
+                (void) timed({});
+            // Wanted and not wanted in turns of 70 blocks (ten of the traces' snapshots each), so a drift of the machine
+            // meets both alike; each turn's first block, where the traces start again, and the slowest tenth of each (the
+            // system's interruptions) are left out.
+            std::vector<double> offTimes, onTimes;
+            for (int turn = 0; turn < 160; ++turn)
+            {
+                const bool wanted = (turn & 1) != 0;
+                tap->setWanted(wanted);
+                for (int b = 0; b < 70; ++b)
+                {
+                    const double us = timed({});
+                    if (b > 0)
+                        (wanted ? onTimes : offTimes).push_back(us);
+                }
+                if (wanted)
+                    (void) tap->read(*frame);
+            }
+            const auto trimmedMean = [](std::vector<double> times)
+            {
+                std::sort(times.begin(), times.end());
+                times.resize(times.size() * 9 / 10);
+                double sum = 0.0;
+                for (const double t : times)
+                    sum += t;
+                return sum / static_cast<double>(times.size());
+            };
+            const double off = trimmedMean(offTimes), on = trimmedMean(onTimes);
+            const double period = 1.0e6 * block / rate;
+            logMessage("every slot filled, " + juce::String(frame->layers[0].voices + frame->layers[1].voices) + " voices, "
+                       + juce::String(static_cast<int>(sizeof(LiveFrame))) + " bytes a record: a block " + juce::String(off, 2)
+                       + " us with the tap not wanted, " + juce::String(on, 2) + " us wanted; the record costs " + juce::String(on - off, 2)
+                       + " us a block, " + juce::String(100.0 * (on - off) / period, 3) + " % of a core at 48 kHz and 128 samples ("
+                       + juce::String(period, 1) + " us a block)");
+            expect(frame->layers[0].voices > 0 && frame->layers[1].voices > 0, "both layers sound");
+
+            // Its parts, alone: 32 rings each given a block, and 32 snapshots of two cycles of C2.
+            {
+                std::vector<TraceRing> rings(32);
+                for (auto& ring : rings)
+                    ring.prepare(rate);
+                LiveTrace trace;
+                std::array<float, 1024> wave {};
+                for (std::size_t i = 0; i < wave.size(); ++i)
+                    wave[i] = static_cast<float>(std::sin(0.01 * static_cast<double>(i)));
+                const auto pushStart = std::chrono::steady_clock::now();
+                constexpr int rounds = 2000;
+                for (int r = 0; r < rounds; ++r)
+                    for (auto& ring : rings)
+                        ring.push(wave.data() + (r & 7) * block, block);
+                const double pushUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - pushStart).count() / rounds;
+                const auto snapStart = std::chrono::steady_clock::now();
+                float sum = 0.0f;
+                for (int r = 0; r < rounds; ++r)
+                    for (auto& ring : rings)
+                    {
+                        ring.snapshot(TraceRing::spanFor(36, rate), trace);
+                        sum += trace.peak;
+                    }
+                const double snapUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - snapStart).count() / rounds;
+                logMessage("32 rings: a block's pushes " + juce::String(pushUs, 2) + " us, 32 snapshots " + juce::String(snapUs, 2)
+                           + " us" + (sum < 0.0f ? "" : " "));
+            }
+        }
+    }
+};
+
+static V3LiveTapCostTests v3LiveTapCostTests;

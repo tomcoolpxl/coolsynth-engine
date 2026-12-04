@@ -13,7 +13,8 @@
     block by the engine after its sum and soft clip (CoolSynth's D382), on the thread that called the engine's render;
     copied by a window without ever making that thread wait.
 
-    The record is plain numbers only (floats and 32-bit integers), so it is stored word by word. The lock is a sequence
+    The record is plain numbers only (floats, 32-bit integers and the traces' bytes, whole words), so it is stored word
+    by word. The lock is a sequence
     lock for one writer, after crill's seqlock_object (https://github.com/crill-dev/crill): the writer raises a counter
     to odd, stores every word, raises it to even; a reader copies, then checks the counter was even and did not move.
     The words are relaxed atomics, so a reader copying during a store is defined behaviour.
@@ -24,12 +25,32 @@
 namespace coolsynth::synth::v3
 {
     /** What one module was given in the block's last sub-block: its 12 values in their units, level, pan, pitch and
-        amount, after the matrix, the built-in connections and Brightness. */
+        amount, after the matrix, the built-in connections and Brightness. A generator's level (0..1), pan (-1..1, its
+        own: without the voice's place, unison spread or the layer's pan route) and pitch (octave, semitone and fine
+        together, in semitones) are the values in use for its knobs (WP10). */
     struct LiveSlot
     {
         std::array<float, 12> value {};
         float level = 0.0f, pan = 0.0f, pitch = 0.0f, amount = 0.0f;
     };
+
+    /**
+        A block's output as a waveform for the panel's glass (CoolSynth's WP10, D389, D415): about two cycles of the lowest
+        note sounding, from a rising zero crossing so a steady note stands still, every voice of the slot summed as heard
+        (after the slot's level and the voices' amplifiers). 128 points: a block on the glass is at most about 150 design
+        pixels wide, so a point a pixel; each point a signed byte of the trace's own peak, as the trace is 26 pixels high.
+        All zero where the slot is empty or nothing was heard.
+    */
+    inline constexpr int liveTracePoints = 128;
+    struct LiveTrace
+    {
+        float peak = 0.0f;                                  // the largest magnitude of the points, in the signal's units
+        std::array<std::int8_t, liveTracePoints> points {}; // -127..127 of the peak, oldest first
+    };
+    /** A layer's traces: its generators, processors, the Amp (the layer's voices summed), its inserts. */
+    inline constexpr int liveTraceAmp = 6;
+    inline constexpr int liveLayerTraces = 13; // G1 G2 G3 P1 P2 P3 Amp I1 .. I6
+    [[nodiscard]] inline constexpr int liveTraceInsert(int insert) noexcept { return 7 + insert; }
 
     struct LiveLayer
     {
@@ -40,12 +61,19 @@ namespace coolsynth::synth::v3
         std::array<float, 3> envelopeTimeOctaves {};
         std::array<float, 3> envelopeLevel {};
         std::array<std::int32_t, 3> envelopeStage {};
+        std::array<float, 3> envelopeProgress {}; // how far through its stage, 0..1 (WP10, D397); 0 in sustain and idle
         std::array<float, 2> lfoPhase {}, globalLfoPhase {};
         float globalEnvelope = 0.0f;
+        std::int32_t globalEnvelopeStage = 0;  // Envelope::Stage, as envelopeStage (WP10, D397)
+        float globalEnvelopeProgress = 0.0f;   // as envelopeProgress
         std::int32_t stepPosition = 0;
         std::array<std::array<float, 12>, 6> inserts {}; // each insert's values as processed: after the effect routes and Space, last step of the block
         std::int32_t voices = 0;
         float peakLeft = 0.0f, peakRight = 0.0f;
+        std::array<LiveTrace, liveLayerTraces> traces {}; // WP10: each block's waveform, see LiveTrace
+        // The Amp's level (dB, -60..6) and pan (-1..1) in use (WP10): the layer's mix as the engine plays it, with the
+        // newest voice's level and pan routes.
+        float ampLevelDb = 0.0f, ampPan = 0.0f;
     };
 
     struct LiveFrame
@@ -58,10 +86,14 @@ namespace coolsynth::synth::v3
         // (D343) is not in it.
         float outputPeakLeft = 0.0f, outputPeakRight = 0.0f;
         std::int32_t outputClipped = 0;
+        std::array<LiveTrace, 6> masterTraces {}; // WP10: each master effect's waveform, both layers' lowest note
     };
 
     static_assert(std::is_trivially_copyable_v<LiveFrame>, "the record is copied word by word");
     static_assert(sizeof(LiveFrame) % sizeof(std::uint32_t) == 0, "the record is whole words");
+    // 2076 bytes before WP10; its envelopes' progress, the global envelope's stage, the Amp's level and pan and the 32
+    // traces add 4280.
+    static_assert(sizeof(LiveTrace) == 132 && sizeof(LiveFrame) == 6356, "the record's size, as the docs give it");
 
     class LiveTap final
     {

@@ -177,6 +177,19 @@ namespace coolsynth::synth::v3
     {
         int type = insertType::off;
         std::array<float, maxSlotParameters> p {};
+        // Switched off (CoolSynth's WP10, D390, D415): bypassed, its settings kept; the engine plays it as Off, through the
+        // slot's type fade, so off and on never click (its tail goes with it, as at a type change).
+        bool on = true;
+
+        /** As the engine plays it: switched off, the Off type. */
+        [[nodiscard]] InsertSettings played() const noexcept
+        {
+            if (on)
+                return *this;
+            auto off = *this;
+            off.type = insertType::off;
+            return off;
+        }
 
         /** A slot of this type with every value at the type's default, then the given values (in the type's units). */
         [[nodiscard]] static InsertSettings of(int typeIndex, std::initializer_list<std::pair<int, float>> unitsByIndex = {}) noexcept

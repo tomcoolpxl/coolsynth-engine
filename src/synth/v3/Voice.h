@@ -162,6 +162,9 @@ namespace coolsynth::synth::v3
         Combine combine = Combine::off;
         float combineAmount = 0.5f;
         int userSound = -1; // the user's own sound this slot plays (a UserLibrary handle), or -1 for the slot's own choice
+        // Switched off (CoolSynth's WP10, D390, D415): silent, its settings kept; it plays as the Off type, through the
+        // slot's type crossfade, so off and on never click. Its link to the next slot goes with it.
+        bool on = true;
     };
 
     /** One processor slot as the patch sets it. Generic values are normalised 0..1. */
@@ -169,6 +172,7 @@ namespace coolsynth::synth::v3
     {
         int type = processorType::off;
         std::array<float, maxSlotParameters> p {};
+        bool on = true; // switched off it is passed by (the Off type, through the type crossfade), its settings kept (D415)
     };
 
     /** Everything a voice reads from the patch, once per block. */
@@ -203,7 +207,13 @@ namespace coolsynth::synth::v3
         std::uint32_t* takeTurn = nullptr;   // the part's count of takes played: each part its own, no global (D162)
         CircuitWatch* watch = nullptr;       // the app's watch on the 808's circuits, or none (CoolSynth's D313)
         bool live = false;                   // a window wants this block's live record: keep what each slot is given (LiveTap.h)
+        // While live (WP10): one bus per generator and processor slot, at the host's rate from the render call's start,
+        // that each voice adds its slot outputs into, as heard (after the slot's level and the voice's amplifier), every
+        // traceStride-th voice sample (the oversampling); null for none.
+        float* const* traces = nullptr;
+        int traceStride = 1;
     };
+    inline constexpr int voiceTraceBuses = 6; // G1 G2 G3 P1 P2 P3
 
     /** The live tap's copy of what a module is given. */
     inline void keepLiveSlot(LiveSlot& into, const SlotParams& params) noexcept

@@ -10,6 +10,7 @@
 #include "ChordMemory.h"
 #include "EffectRoutes.h"
 #include "GlobalModulators.h"
+#include "LiveTrace.h"
 #include "Voice.h"
 
 /*
@@ -152,8 +153,15 @@ namespace coolsynth::synth::v3
 
         /** The live tap (LiveTap.h), after a render: the newest sounding voice's sources, slots, offsets, envelopes and
             LFOs, or with none sounding the layer-wide sources and each slot's base values from `settings`; the global
-            LFOs' phases, the global envelope, the step and the voices sounding. Not the inserts or the peaks. */
+            LFOs' phases, the global envelope, the step and the voices sounding. Not the inserts, the peaks or the traces. */
         void fillLive(LiveLayer& into, const PartSettings& settings) const noexcept;
+        /** The traces of its generators, processors and Amp (WP10), into the first seven of a layer's; the inserts' are
+            the unit's. */
+        void snapshotTraces(std::array<LiveTrace, liveLayerTraces>& into, const PartSettings& settings) const noexcept;
+        /** A live block in which the part did not render: its traces start again from its next one. */
+        void traceGap() noexcept { tracesRunning = false; }
+        /** The traces' span (two cycles of the lowest note sounding, or of the last one heard), in host samples. */
+        [[nodiscard]] double traceSpan() const noexcept { return traceSpanSamples; }
 
         /** True once after an All Sound Off, so the engine clears its effect tails too. */
         [[nodiscard]] bool consumeSoundOff() noexcept
@@ -273,6 +281,12 @@ namespace coolsynth::synth::v3
         std::vector<float> tapBus;
         std::array<HalfBandDecimator2x, CircuitWatch::lightCount> tapDecimators;
         std::uint32_t tapsLive = 0;
+        // The glass's traces (WP10), while the live tap is wanted: a bus per generator and processor slot at the voice
+        // rate, each voice adding into it, and a ring per slot and the Amp at the host's rate.
+        std::vector<float> traceBus;
+        std::array<TraceRing, voiceTraceBuses + 1> traceRings; // G1 G2 G3 P1 P2 P3 Amp
+        bool tracesRunning = false;
+        double traceSpanSamples = 0.0;
         ChordMemory chordMemory;
         std::vector<EngineMidiEvent> chordEvents;     // one chunk's events after chord memory
         std::vector<std::uint16_t> chordInputsBefore; // per chord event: the played events read by then

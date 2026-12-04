@@ -355,8 +355,10 @@ namespace coolsynth::synth::v3
             auto& g = generators[i];
             const auto& s = settings.generators[i];
             const int type = std::clamp(s.type, 0, GeneratorSlot::typeCount - 1);
-            if (type != g.slot.typeIndex())
-                g.slot.requestType(type);
+            // Switched off, the slot plays the Off type: its type crossfade takes it out and back without a click (D415).
+            const int played = s.on ? type : generatorType::off;
+            if (played != g.slot.typeIndex())
+                g.slot.requestType(played);
             const auto& d = GeneratorSlot::typeTable().descriptor(type);
             for (int k = 0; k < maxSlotParameters; ++k)
             {
@@ -375,8 +377,9 @@ namespace coolsynth::synth::v3
             auto& p = processors[i];
             const auto& s = settings.processors[i];
             const int type = std::clamp(s.type, 0, ProcessorSlot::typeCount - 1);
-            if (type != p.slot.typeIndex())
-                p.slot.requestType(type);
+            const int played = s.on ? type : processorType::off; // passed by, through the type crossfade (D415)
+            if (played != p.slot.typeIndex())
+                p.slot.requestType(played);
             const auto& d = ProcessorSlot::typeTable().descriptor(type);
             for (int k = 0; k < maxSlotParameters; ++k)
             {
@@ -398,7 +401,7 @@ namespace coolsynth::synth::v3
         {
             const auto& s = settings.generators[i];
             const int type = std::clamp(s.type, 0, GeneratorSlot::typeCount - 1);
-            if (type == generatorType::off)
+            if (type == generatorType::off || ! s.on)
                 continue;
             fromRest = GeneratorSlot::startsFromRest(type, s.p.data());
             if (! fromRest)
@@ -598,6 +601,33 @@ namespace coolsynth::synth::v3
         std::fill_n(mixL, n, 0.0f);
         std::fill_n(mixR, n, 0.0f);
 
+        // The VCA ramps from the previous sub-block's gain, so a gating LFO does not click.
+        const float vcaTarget = std::clamp(1.0f + matrixOffsets.vca, 0.0f, 1.0f);
+        const float vcaFrom = vcaSnap ? vcaTarget : vcaGain;
+        vcaSnap = false;
+        vcaGain = vcaTarget;
+        const float vcaStep = (vcaTarget - vcaFrom) / static_cast<float>(n);
+
+        const float fadeScale = 1.0f / static_cast<float>(stealTotal);
+        const auto gainAt = [&](int s)
+        {
+            float gain = amp[s] * note.gain * (vcaFrom + vcaStep * static_cast<float>(s + 1));
+            if (stealRemaining > 0)
+                gain *= static_cast<float>(stealRemaining - 1 - s) * fadeScale;
+            return gain;
+        };
+
+        // The glass's traces (WP10): each slot's output as heard, at the voice's gain, the two sides' mean; only the voice
+        // samples that fall on a host sample, as the buses are at the host's rate.
+        float* const* traces = globals.traces;
+        const int traceStride = std::max(1, globals.traceStride);
+        const int traceFirst = (traceStride - offset % traceStride) % traceStride;
+        const int traceAt = (offset + traceFirst) / traceStride; // the host sample of the first
+        std::array<float, maxSubBlock> traceGain;
+        if (traces != nullptr)
+            for (int s = traceFirst; s < n; s += traceStride)
+                traceGain[static_cast<std::size_t>(s)] = 0.5f * gainAt(s);
+
         // The drums on their own outputs (CoolSynth's D343), the lights whose taps are given (`taps` from the render
         // call's start, so `offset` on): a scratch per light for each generator in turn, and the voice's sum of them.
         constexpr int lightCount = CircuitWatch::lightCount;
@@ -638,7 +668,13 @@ namespace coolsynth::synth::v3
             offsets.pan += note.pan + matrixOffsets.pan;
             SlotParams params = buildSlotParams(g.slot.descriptor(), g.base, offsets);
             if (globals.live)
-                keepLiveSlot(liveSlots[i], params);
+            {
+                keepLiveSlot(liveSlots[i], gs.on ? params
+                                                 : buildSlotParams(GeneratorSlot::descriptorFor(std::clamp(gs.type, 0, GeneratorSlot::typeCount - 1)),
+                                                                   g.base, offsets)); // switched off: its own type's values
+                // Its own pan in use, for its knob (WP10): without the voice's place and the layer's pan route.
+                liveSlots[i].pan = std::clamp(g.base.panValue() + matrixOffsets.generators[i].pan, -1.0f, 1.0f);
+            }
             params.frequencyHz = dsp::pitchToHz((gs.keyTrack ? pitch : 60.0f) + params.pitchSemitones);
             params.combine = i == 0 ? Combine::off : gs.combine;
             params.userSound = gs.userSound;
@@ -674,6 +710,12 @@ namespace coolsynth::synth::v3
                 mixL[s] += gl[s] * level;
                 mixR[s] += gr[s] * level;
             }
+            if (traces != nullptr && gs.type != generatorType::off)
+            {
+                float* trace = traces[i] + traceAt;
+                for (int s = traceFirst; s < n; s += traceStride)
+                    *trace++ += (gl[s] + gr[s]) * (from + step * static_cast<float>(s + 1)) * traceGain[static_cast<std::size_t>(s)];
+            }
             // Each tap at the same level, sample for sample.
             for (int l = 0; taps != nullptr && l < lightCount; ++l)
             {
@@ -704,29 +746,24 @@ namespace coolsynth::synth::v3
             // first parameter, and they ramp it per sample.
             if (const int type = settings.processors[j].type; type == processorType::ladder || type == processorType::svf)
                 offsets.p[0] += brightness;
+            const auto& ps = settings.processors[j];
             SlotParams params = buildSlotParams(p.slot.descriptor(), p.base, offsets);
             if (globals.live)
-                keepLiveSlot(liveSlots[generators.size() + j], params);
+                keepLiveSlot(liveSlots[generators.size() + j],
+                             ps.on ? params
+                                   : buildSlotParams(ProcessorSlot::descriptorFor(std::clamp(ps.type, 0, ProcessorSlot::typeCount - 1)), p.base,
+                                                     offsets)); // switched off: its own type's values
             params.frequencyHz = noteHz;
             params.modulator = generators.back().slot.link().signal; // generator 3, for a filter that it shakes
             p.slot.process(mixL, mixR, n, params);
+            if (traces != nullptr && ps.type != processorType::off)
+            {
+                float* trace = traces[generators.size() + j] + traceAt;
+                for (int s = traceFirst; s < n; s += traceStride)
+                    *trace++ += (mixL[s] + mixR[s]) * traceGain[static_cast<std::size_t>(s)];
+            }
         }
 
-        // The VCA ramps from the previous sub-block's gain, so a gating LFO does not click.
-        const float vcaTarget = std::clamp(1.0f + matrixOffsets.vca, 0.0f, 1.0f);
-        const float vcaFrom = vcaSnap ? vcaTarget : vcaGain;
-        vcaSnap = false;
-        vcaGain = vcaTarget;
-        const float vcaStep = (vcaTarget - vcaFrom) / static_cast<float>(n);
-
-        const float fadeScale = 1.0f / static_cast<float>(stealTotal);
-        const auto gainAt = [&](int s)
-        {
-            float gain = amp[s] * note.gain * (vcaFrom + vcaStep * static_cast<float>(s + 1));
-            if (stealRemaining > 0)
-                gain *= static_cast<float>(stealRemaining - 1 - s) * fadeScale;
-            return gain;
-        };
         float peak = 0.0f; // this voice's own output, for ending a released one early (TODO 10)
         for (int s = 0; s < n; ++s)
         {
@@ -767,6 +804,7 @@ namespace coolsynth::synth::v3
         {
             into.envelopeLevel[k] = envelopes[k].getValue();
             into.envelopeStage[k] = static_cast<std::int32_t>(envelopes[k].getStage());
+            into.envelopeProgress[k] = envelopes[k].progress();
         }
         for (std::size_t k = 0; k < lfos.size(); ++k)
             into.lfoPhase[k] = static_cast<float>(lfos[k].phaseForTesting());

@@ -75,6 +75,17 @@ namespace coolsynth::synth::v3
             return broken;
         }
 
+        /** A slot's output into its trace (WP10), the two sides' mean; an empty slot's ring keeps nothing. */
+        void pushTrace(TraceRing& ring, bool filled, const juce::AudioBuffer<float>& audio, int n) noexcept
+        {
+            if (! filled)
+            {
+                ring.restart();
+                return;
+            }
+            ring.pushMean(audio.getReadPointer(0), audio.getReadPointer(1), n);
+        }
+
         void reportBroken(int stage, int samples) noexcept
         {
             diag::record(diag::Event::stageBroken, stage, samples);
@@ -123,7 +134,13 @@ namespace coolsynth::synth::v3
                     slot.prepare(sampleRate, block, seed * 0x9E3779B1u + 0x51A70000u + ++place);
             for (auto& slot : *masterSlots)
                 slot.prepare(sampleRate, block, seed * 0x9E3779B1u + 0x4A570000u + ++place);
+            for (int p = 0; p < partsHeld; ++p)
+                for (auto& ring : insertTraces[static_cast<std::size_t>(p)])
+                    ring.prepare(hostRate);
+            for (auto& ring : masterTraces)
+                ring.prepare(hostRate);
         }
+        tracesRunning = false;
         work.setSize(2, block, false, true, true);
         for (auto& buffer : partBuffers)
             buffer.setSize(2, block, false, true, true);
@@ -346,6 +363,17 @@ namespace coolsynth::synth::v3
         liveFilled = live != nullptr;
         if (live != nullptr)
             liveFrame = {};
+        // The effects' traces (WP10) start again after a block that kept none.
+        if (live != nullptr && ! tracesRunning)
+        {
+            for (auto& rings : insertTraces)
+                for (auto& ring : rings)
+                    ring.restart();
+            for (auto& ring : masterTraces)
+                ring.restart();
+            untilSnapshot = 0.0;
+        }
+        tracesRunning = live != nullptr;
 
         // The drums on their own outputs (CoolSynth's D343): layer A's lights given a tap.
         std::uint32_t separate = 0;
@@ -383,7 +411,10 @@ namespace coolsynth::synth::v3
             auto& part = *parts[p];
             // A part the mode leaves out costs nothing once it has rung out.
             if (! active[p] && partEventCount[p] == 0 && ! part.isSounding())
+            {
+                part.traceGap(); // its traces start again when it plays again (WP10)
                 continue;
+            }
 
             auto& patch = resolved[p];
             patch = settings.parts[p];
@@ -413,7 +444,16 @@ namespace coolsynth::synth::v3
         }
         if (live != nullptr)
             for (std::size_t p = 0; p < held; ++p)
-                parts[p]->fillLive(live->layers[p], rendered[p] ? resolved[p] : settings.parts[p]);
+            {
+                auto& layer = live->layers[p];
+                parts[p]->fillLive(layer, rendered[p] ? resolved[p] : settings.parts[p]);
+                // The Amp's level and pan in use (WP10): the layer's mix as played, with the newest voice's routes to its
+                // level (a gain, 0 to 1) and pan (0 with no voice sounding).
+                const auto& mix = settings.mix[p];
+                const float routed = std::clamp(1.0f + layer.loudness, 0.0f, 1.0f);
+                layer.ampLevelDb = std::clamp(mix.levelDb + juce::Decibels::gainToDecibels(routed, -100.0f), silentLevelDb, 6.0f);
+                layer.ampPan = std::clamp(mix.pan + layer.pan, -1.0f, 1.0f);
+            }
 
         if (soundOff)
             clearEffects();
@@ -452,7 +492,11 @@ namespace coolsynth::synth::v3
             const auto from = mixPrimed ? lastGains[p] : target;
             lastGains[p] = target;
             if (! rendered[p])
+            {
+                for (auto& ring : insertTraces[p])
+                    ring.restart();
                 continue;
+            }
 
             juce::AudioBuffer<float> partAudio(partBuffers[p].getArrayOfWritePointers(), 2, n);
             const StageClock insertsClock { slowest, p == 0 ? 3 : 4 };
@@ -462,10 +506,11 @@ namespace coolsynth::synth::v3
             for (std::size_t slot = 0; unitShape.effects && slot < inserts[p].size(); ++slot)
             {
                 // The record keeps the values the effect is processed with: after the routes and Space (D382).
+                // A slot switched off is played as Off, its settings kept (WP10, D415).
                 if (! routesMove)
                 {
                     const auto spaced = withSpace(settings.inserts[p][slot], settings.space);
-                    inserts[p][slot].process(partAudio, spaced, beat);
+                    inserts[p][slot].process(partAudio, spaced.played(), beat);
                     if (live != nullptr)
                         live->layers[p].inserts[slot] = spaced.p;
                 }
@@ -477,13 +522,15 @@ namespace coolsynth::synth::v3
                         const auto spaced = withSpace(moved, settings.space);
                         if (live != nullptr)
                             live->layers[p].inserts[slot] = spaced.p; // the block's last step is the one kept
-                        inserts[p][slot].process(piece, spaced, at);
+                        inserts[p][slot].process(piece, spaced.played(), at);
                     });
                 if (const int broken = scrubBroken(partAudio.getWritePointer(0), partAudio.getWritePointer(1), n); broken > 0)
                 {
                     inserts[p][slot].clear();
                     reportBroken(p == 0 ? 3 : 4, broken);
                 }
+                if (live != nullptr)
+                    pushTrace(insertTraces[p][slot], settings.inserts[p][slot].type != insertType::off, partAudio, n);
             }
 
             const float* pl = partAudio.getReadPointer(0);
@@ -562,7 +609,7 @@ namespace coolsynth::synth::v3
             if (! masterRoutesMove)
             {
                 const auto spaced = withSpace(settings.master[slot], settings.space);
-                (*masterSlots)[slot].process(stereo, spaced, beat);
+                (*masterSlots)[slot].process(stereo, spaced.played(), beat);
                 if (live != nullptr)
                     live->master[slot] = spaced.p;
             }
@@ -576,13 +623,51 @@ namespace coolsynth::synth::v3
                     const auto spaced = withSpace(moved, settings.space);
                     if (live != nullptr)
                         live->master[slot] = spaced.p; // the block's last step is the one kept
-                    (*masterSlots)[slot].process(piece, spaced, at);
+                    (*masterSlots)[slot].process(piece, spaced.played(), at);
                 });
             if (const int broken = scrubBroken(l, r, n); broken > 0)
             {
                 (*masterSlots)[slot].clear();
                 reportBroken(10 + static_cast<int>(slot), broken);
             }
+            if (live != nullptr)
+                pushTrace(masterTraces[slot], settings.master[slot].type != insertType::off, stereo, n);
+        }
+
+        // The traces (WP10), 60 times a second: a layer's own over its lowest note, the master's over both layers'; an
+        // empty slot's, and a layer's that did not play, zero. Every record carries the latest.
+        if (live != nullptr)
+        {
+            untilSnapshot -= n;
+            if (untilSnapshot <= 0.0)
+            {
+                untilSnapshot += hostRate / traceSnapshotsPerSecond;
+                untilSnapshot = std::max(untilSnapshot, 0.0);
+                double masterSpan = 0.0;
+                for (std::size_t p = 0; p < held; ++p)
+                {
+                    auto& traces = keptLayerTraces[p];
+                    parts[p]->snapshotTraces(traces, rendered[p] ? resolved[p] : settings.parts[p]);
+                    for (int slot = 0; slot < insertSlotCount; ++slot)
+                    {
+                        auto& trace = traces[static_cast<std::size_t>(liveTraceInsert(slot))];
+                        trace = {};
+                        if (rendered[p] && unitShape.effects && settings.inserts[p][static_cast<std::size_t>(slot)].type != insertType::off)
+                            insertTraces[p][static_cast<std::size_t>(slot)].snapshot(parts[p]->traceSpan(), trace);
+                    }
+                    if (rendered[p])
+                        masterSpan = std::max(masterSpan, parts[p]->traceSpan());
+                }
+                for (std::size_t slot = 0; slot < masterTraces.size(); ++slot)
+                {
+                    keptMasterTraces[slot] = {};
+                    if (masterSpan > 0.0 && unitShape.effects && settings.master[slot].type != insertType::off)
+                        masterTraces[slot].snapshot(masterSpan, keptMasterTraces[slot]);
+                }
+            }
+            for (std::size_t p = 0; p < held; ++p)
+                live->layers[p].traces = keptLayerTraces[p];
+            live->masterTraces = keptMasterTraces;
         }
 
         // What the parts kept out of the effects joins here.
