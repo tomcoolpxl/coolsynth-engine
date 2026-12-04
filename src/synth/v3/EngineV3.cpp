@@ -368,6 +368,8 @@ namespace coolsynth::synth::v3
                     pushEvent(current, event);
                     keyOwner.fill(-1);
                     state[static_cast<std::size_t>(current)].keysHeld = 0;
+                    // The output's DC blocker would ring its memory on into the silence: it forgets at this sample.
+                    outputDcResetAt = std::max(0, event.sampleOffset);
                     break;
                 case EngineMidiEventType::modWheel:
                     pushEvent(current, event);
@@ -470,6 +472,7 @@ namespace coolsynth::synth::v3
             units[static_cast<std::size_t>(current)]->setLiveTap(liveTap);
             liveHolder = current;
         }
+        outputDcResetAt = -1;
         routeEvents(events);
 
         // Short of time: the oldest earlier sound gives way, as on the Kronos. With none left and a dropout near, the
@@ -553,6 +556,8 @@ namespace coolsynth::synth::v3
         const int clippedBefore = clippedSamples;
         for (int i = 0; i < n; ++i)
         {
+            if (i == outputDcResetAt)
+                outputDc.reset();
             sl[i] = outputDc.process(0, sl[i]);
             sr[i] = outputDc.process(1, sr[i]);
             clippedSamples += (std::abs(sl[i]) > 0.8f ? 1 : 0) + (std::abs(sr[i]) > 0.8f ? 1 : 0);

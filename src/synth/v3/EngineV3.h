@@ -267,5 +267,6 @@ namespace coolsynth::synth::v3
         int clippedSamples = 0;   // flight recorder: samples into the soft clipper's knee since last asked
         double hostRate = 48000.0;
         OutputDcBlocker outputDc;
+        int outputDcResetAt = -1; // this block's sample of an All Sound Off: the blocker forgets there (D426)
     };
 }
