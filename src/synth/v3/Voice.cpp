@@ -623,10 +623,11 @@ namespace coolsynth::synth::v3
         const int traceStride = std::max(1, globals.traceStride);
         const int traceFirst = (traceStride - offset % traceStride) % traceStride;
         const int traceAt = (offset + traceFirst) / traceStride; // the host sample of the first
-        std::array<float, maxSubBlock> traceGain;
+        std::array<float, maxSubBlock> traceGains;
+        float* const traceGain = traceGains.data(); // indexed per sample: a plain pointer (D423)
         if (traces != nullptr)
             for (int s = traceFirst; s < n; s += traceStride)
-                traceGain[static_cast<std::size_t>(s)] = 0.5f * gainAt(s);
+                traceGain[s] = 0.5f * gainAt(s);
 
         // The drums on their own outputs (CoolSynth's D343), the lights whose taps are given (`taps` from the render
         // call's start, so `offset` on): a scratch per light for each generator in turn, and the voice's sum of them.
@@ -714,7 +715,7 @@ namespace coolsynth::synth::v3
             {
                 float* trace = traces[i] + traceAt;
                 for (int s = traceFirst; s < n; s += traceStride)
-                    *trace++ += (gl[s] + gr[s]) * (from + step * static_cast<float>(s + 1)) * traceGain[static_cast<std::size_t>(s)];
+                    *trace++ += (gl[s] + gr[s]) * (from + step * static_cast<float>(s + 1)) * traceGain[s];
             }
             // Each tap at the same level, sample for sample.
             for (int l = 0; taps != nullptr && l < lightCount; ++l)
@@ -760,7 +761,7 @@ namespace coolsynth::synth::v3
             {
                 float* trace = traces[generators.size() + j] + traceAt;
                 for (int s = traceFirst; s < n; s += traceStride)
-                    *trace++ += (mixL[s] + mixR[s]) * traceGain[static_cast<std::size_t>(s)];
+                    *trace++ += (mixL[s] + mixR[s]) * traceGain[s];
             }
         }
 

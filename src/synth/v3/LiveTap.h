@@ -104,18 +104,31 @@ namespace coolsynth::synth::v3
         [[nodiscard]] bool wanted() const noexcept { return wantedFlag.load(std::memory_order_relaxed); }
 
         /** The engine, at the end of a block, after its sum and soft clip, from the thread that called its render. Never
-            waits, never allocates. */
-        void publish(const LiveFrame& frame) noexcept
+            waits, never allocates. The traces are new 60 times a second (WP10): without `withTraces` their words are
+            left as the last record that carried them, so every record still carries the latest (CoolSynth's D423). */
+        void publish(const LiveFrame& frame, bool withTraces = true) noexcept
         {
             const auto before = sequence.load(std::memory_order_relaxed);
             sequence.store(before + 1, std::memory_order_relaxed);
             std::atomic_thread_fence(std::memory_order_release);
             const auto* bytes = reinterpret_cast<const unsigned char*>(&frame);
-            for (std::size_t i = 0; i < wordCount; ++i)
+            const auto store = [&](std::size_t from, std::size_t to)
             {
-                std::uint32_t word;
-                std::memcpy(&word, bytes + i * sizeof(word), sizeof(word));
-                words[i].store(word, std::memory_order_relaxed);
+                for (std::size_t i = from; i < to; ++i)
+                {
+                    std::uint32_t word;
+                    std::memcpy(&word, bytes + i * sizeof(word), sizeof(word));
+                    words[i].store(word, std::memory_order_relaxed);
+                }
+            };
+            if (withTraces)
+                store(0, wordCount);
+            else
+            {
+                store(0, layerTraces[0]);
+                store(layerTraces[0] + layerTraceWords, layerTraces[1]);
+                store(layerTraces[1] + layerTraceWords, masterTraceWord);
+                store(masterTraceWord + masterTraceWords, wordCount);
             }
             sequence.store(before + 2, std::memory_order_release);
         }
@@ -148,6 +161,17 @@ namespace coolsynth::synth::v3
 
     private:
         static constexpr std::size_t wordCount = sizeof(LiveFrame) / sizeof(std::uint32_t);
+        // Where the traces lie in the record, in words: each layer's, then the master's at the end.
+        static constexpr std::size_t layerTraceWords = sizeof(LiveLayer::traces) / sizeof(std::uint32_t);
+        static constexpr std::size_t masterTraceWords = sizeof(LiveFrame::masterTraces) / sizeof(std::uint32_t);
+        static constexpr std::size_t layerTraces[2] {
+            (offsetof(LiveFrame, layers) + offsetof(LiveLayer, traces)) / sizeof(std::uint32_t),
+            (offsetof(LiveFrame, layers) + sizeof(LiveLayer) + offsetof(LiveLayer, traces)) / sizeof(std::uint32_t)
+        };
+        static constexpr std::size_t masterTraceWord = offsetof(LiveFrame, masterTraces) / sizeof(std::uint32_t);
+        static_assert(layerTraces[0] + layerTraceWords <= layerTraces[1] && layerTraces[1] + layerTraceWords <= masterTraceWord
+                      && masterTraceWord + masterTraceWords <= wordCount && offsetof(LiveLayer, traces) % sizeof(std::uint32_t) == 0,
+                      "the traces in order, on whole words");
         static_assert(std::atomic<std::uint64_t>::is_always_lock_free && std::atomic<std::uint32_t>::is_always_lock_free);
 
         std::atomic<bool> wantedFlag { false };

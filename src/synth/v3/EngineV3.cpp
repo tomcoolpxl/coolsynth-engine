@@ -569,7 +569,7 @@ namespace coolsynth::synth::v3
                 live->outputPeakLeft = peakLeft;
                 live->outputPeakRight = peakRight;
                 live->outputClipped = clippedSamples != clippedBefore ? 1 : 0;
-                liveTap->publish(*live);
+                liveTap->publish(*live, units[static_cast<std::size_t>(current)]->filledLiveTraces());
             }
 
         const int channels = buffer.getNumChannels();

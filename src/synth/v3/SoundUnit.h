@@ -108,6 +108,8 @@ namespace coolsynth::synth::v3
         void setLiveTap(LiveTap* t) noexcept { liveTap = t; }
         /** The record the last block filled, for the engine to finish and publish; null when the tap was not wanted. */
         [[nodiscard]] LiveFrame* filledLiveFrame() noexcept { return liveFilled ? &liveFrame : nullptr; }
+        /** That record took the traces anew; between, the tap keeps the last ones (D423). */
+        [[nodiscard]] bool filledLiveTraces() const noexcept { return liveTracesNew; }
         /** Silent and idle at once: voices, held keys, effect tails, the mix's and the master gain's ramps. */
         void panic() noexcept;
         /** Every random number of the sound back to where prepare left it, the beat count at 0: a defined start (D222). */
@@ -228,8 +230,7 @@ namespace coolsynth::synth::v3
         // carries the latest: cheaper by the blocks between, at 128 samples seven.
         static constexpr double traceSnapshotsPerSecond = 60.0;
         double untilSnapshot = 0.0; // samples
-        std::array<std::array<LiveTrace, liveLayerTraces>, partCount> keptLayerTraces {};
-        std::array<LiveTrace, masterSlotCount> keptMasterTraces {};
+        bool liveTracesNew = false; // the last block took the traces (60 a second): the record carries them
         static_assert(std::tuple_size_v<decltype(LiveFrame::layers)> == partCount
                       && std::tuple_size_v<decltype(LiveLayer::slots)> == generatorSlotCount + processorSlotCount
                       && std::tuple_size_v<decltype(LiveLayer::inserts)> == insertSlotCount

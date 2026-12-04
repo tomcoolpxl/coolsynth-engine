@@ -81,31 +81,34 @@ namespace coolsynth::synth::v3
             // From the whole sample the span starts in, in floats: a span is at most a few thousand samples.
             const auto mask = samples.size() - 1;
             const auto base = static_cast<std::uint64_t>(start);
-            const auto last = static_cast<float>(newest - static_cast<double>(base));
+            const auto newestAt = static_cast<float>(newest - static_cast<double>(base));
             const auto from = static_cast<float>(start - static_cast<double>(base));
             const auto step = static_cast<float>(span / static_cast<double>(liveTracePoints - 1));
             float peak = 0.0f;
-            std::array<float, liveTracePoints> values;
+            std::array<float, liveTracePoints> sampled;
+            float* const values = sampled.data(); // indexed per point: plain pointers (D423)
+            const float* const ring = samples.data();
             for (int k = 0; k < liveTracePoints; ++k)
             {
-                const float t = std::min(from + step * static_cast<float>(k), last);
+                const float t = std::min(from + step * static_cast<float>(k), newestAt);
                 const auto whole = static_cast<std::uint64_t>(t);
                 const float f = t - static_cast<float>(whole);
                 const auto i = base + whole;
-                const float a = samples[i & mask];
-                const float b = samples[(i + 1) & mask]; // past the newest only at f = 0, where it counts for nothing
+                const float a = ring[i & mask];
+                const float b = ring[(i + 1) & mask]; // past the newest only at f = 0, where it counts for nothing
                 const float v = a + (b - a) * f;
-                values[static_cast<std::size_t>(k)] = v;
+                values[k] = v;
                 peak = std::max(peak, std::abs(v));
             }
             out.peak = peak;
             if (peak <= 0.0f)
                 return;
             const float scale = 127.0f / peak;
+            std::int8_t* const points = out.points.data();
             for (int k = 0; k < liveTracePoints; ++k)
             {
-                const float v = values[static_cast<std::size_t>(k)] * scale;
-                out.points[static_cast<std::size_t>(k)] = static_cast<std::int8_t>(static_cast<int>(v + (v < 0.0f ? -0.5f : 0.5f)));
+                const float v = values[k] * scale;
+                points[k] = static_cast<std::int8_t>(static_cast<int>(v + (v < 0.0f ? -0.5f : 0.5f)));
             }
         }
 

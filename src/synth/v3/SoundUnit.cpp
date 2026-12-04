@@ -635,18 +635,21 @@ namespace coolsynth::synth::v3
         }
 
         // The traces (WP10), 60 times a second: a layer's own over its lowest note, the master's over both layers'; an
-        // empty slot's, and a layer's that did not play, zero. Every record carries the latest.
+        // empty slot's, and a layer's that did not play, zero. They go into the record only then; the tap keeps the
+        // latest for the records between (CoolSynth's D423).
+        liveTracesNew = false;
         if (live != nullptr)
         {
             untilSnapshot -= n;
             if (untilSnapshot <= 0.0)
             {
+                liveTracesNew = true;
                 untilSnapshot += hostRate / traceSnapshotsPerSecond;
                 untilSnapshot = std::max(untilSnapshot, 0.0);
                 double masterSpan = 0.0;
                 for (std::size_t p = 0; p < held; ++p)
                 {
-                    auto& traces = keptLayerTraces[p];
+                    auto& traces = live->layers[p].traces;
                     parts[p]->snapshotTraces(traces, rendered[p] ? resolved[p] : settings.parts[p]);
                     for (int slot = 0; slot < insertSlotCount; ++slot)
                     {
@@ -660,14 +663,11 @@ namespace coolsynth::synth::v3
                 }
                 for (std::size_t slot = 0; slot < masterTraces.size(); ++slot)
                 {
-                    keptMasterTraces[slot] = {};
+                    live->masterTraces[slot] = {};
                     if (masterSpan > 0.0 && unitShape.effects && settings.master[slot].type != insertType::off)
-                        masterTraces[slot].snapshot(masterSpan, keptMasterTraces[slot]);
+                        masterTraces[slot].snapshot(masterSpan, live->masterTraces[slot]);
                 }
             }
-            for (std::size_t p = 0; p < held; ++p)
-                live->layers[p].traces = keptLayerTraces[p];
-            live->masterTraces = keptMasterTraces;
         }
 
         // What the parts kept out of the effects joins here.
