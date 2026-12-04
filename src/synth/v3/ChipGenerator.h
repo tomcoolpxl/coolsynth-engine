@@ -97,7 +97,12 @@ namespace coolsynth::synth::v3
         }
 
         /** Back to the register it was prepared with: a defined start (D222). A note's reset keeps it running. */
-        void reseed() noexcept { shift = registerStart; }
+        void reseed() noexcept
+        {
+            shift = registerStart;
+            noiseRegister = Register::nesLong; // and the level it last put out, as a fresh slot's (D436: Iron Choir)
+            noiseValue = noiseLevel;
+        }
 
         void reset() noexcept
         {

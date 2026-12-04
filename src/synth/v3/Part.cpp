@@ -127,6 +127,7 @@ namespace coolsynth::synth::v3
         chaos.reseed();
         arpeggiator.reseed();
         counter = 0;
+        takeTurn = 0; // a sampled instrument's takes come round from the first again (D436: Mallet Clocks)
     }
 
     int Part::quietestReleased(float& level) const noexcept

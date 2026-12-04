@@ -435,6 +435,24 @@ public:
             logMessage("largest step in Tri+Pulse: " + juce::String(still, 3) + " held at any width, " + juce::String(swept, 3) + " swept");
             expectLessThan(swept, 1.1f * still);
         }
+
+        beginTest("after_a_reseed_the_noise_plays_as_a_fresh_chips_bit_for_bit");
+        {
+            // A reset and a reseed are a defined start (D222): the noise register and the level it last put out come
+            // back as prepared, whatever played before (Iron Choir differed after a reset, D436).
+            const auto p = chipParams(Model::nes, Wave::noise, 440.0f);
+            auto fresh = makeChip(7);
+            const auto expected = render(fresh->generator, p, 4096);
+            for (const int played : { 37, 101, 333, 1000, 4097 })
+            {
+                auto used = makeChip(7);
+                render(used->generator, p, played);
+                used->generator.reset();
+                used->generator.reseed();
+                used->generator.noteOn(NoteContext {});
+                expect(render(used->generator, p, 4096) == expected, "after " + juce::String(played) + " samples");
+            }
+        }
     }
 };
 

@@ -778,6 +778,49 @@ public:
             expect(peakAbs(after) > 0.1f, "the note rings on");
             expectEquals(lean->activeVoiceCount(), 1);
         }
+
+        // D222, D436: a restart is a defined start. A sampled instrument's takes come round in turn per part; after a
+        // restart the count begins again, so the first note plays the take a fresh engine plays (Mallet Clocks
+        // played the kalimba's other take after a reset). The test library's key 72 has two takes, the second the
+        // first upside down.
+        beginTest("after_a_restart_a_sampled_instrument_starts_on_its_first_take_again");
+        {
+            auto renderAll = [&](EngineV3& engine, const EngineSettings& s, std::vector<EngineMidiEvent> events, int blocks)
+            {
+                std::vector<float> out;
+                juce::AudioBuffer<float> buffer(2, kBlock);
+                for (int b = 0; b < blocks; ++b)
+                {
+                    buffer.clear();
+                    engine.render(buffer, b == 0 ? std::span<const EngineMidiEvent>(events) : std::span<const EngineMidiEvent>(), s);
+                    for (int ch = 0; ch < 2; ++ch)
+                        out.insert(out.end(), buffer.getReadPointer(ch), buffer.getReadPointer(ch) + kBlock);
+                }
+                return out;
+            };
+            const auto& d = SampleGenerator::descriptor();
+            EngineSettings sampled;
+            sampled.parts[0] = basicPart();
+            auto& g = sampled.parts[0].voice.generators[0];
+            g.type = generatorType::sample;
+            for (int i = 0; i < d.usedParams; ++i)
+                g.p[static_cast<std::size_t>(i)] = unitsToNormalised(d.params[static_cast<std::size_t>(i)], d.params[static_cast<std::size_t>(i)].def);
+            g.p[SampleGenerator::sample] = unitsToNormalised(d.params[SampleGenerator::sample], static_cast<float>(SampleGenerator::firstInstrument));
+            g.p[SampleGenerator::loop] = 0.0f;
+            expect(SampleLibrary::instance().loadNow(0, 0) != nullptr, "the test library's first instrument loads");
+
+            auto fresh = std::make_unique<EngineV3>();
+            auto used = std::make_unique<EngineV3>();
+            fresh->prepare(kRate, kBlock, 2);
+            used->prepare(kRate, kBlock, 2);
+            (void) renderAll(*used, sampled, { on(72) }, 10);
+            (void) renderAll(*used, sampled, { off(72) }, 40);
+            used->restart();
+            const auto a = renderAll(*fresh, sampled, { on(72) }, 10);
+            const auto b = renderAll(*used, sampled, { on(72) }, 10);
+            expect(peakAbs(a) > 0.05f, "the take sounds");
+            expect(a == b, "the same take as a fresh engine's");
+        }
     }
 };
 
