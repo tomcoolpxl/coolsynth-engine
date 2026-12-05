@@ -6,6 +6,7 @@
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_dsp/juce_dsp.h>
 
+#include "BlockRamp.h"
 #include "SynthParameters.h"
 
 namespace coolsynth::synth
@@ -44,5 +45,6 @@ namespace coolsynth::synth
         double sampleRate = 44100.0;
         bool prepared = false;
         bool wasAudible = false;
+        BlockRamp depthRamp; // the sweep's depth moved across each block (C15)
     };
 }

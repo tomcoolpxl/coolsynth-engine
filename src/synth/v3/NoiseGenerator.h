@@ -126,8 +126,7 @@ namespace coolsynth::synth::v3
             const float angle = widthAmount * 0.5f * juce::MathConstants<float>::pi;
             const float sameSide = std::cos(angle), otherSide = std::sin(angle);
 
-            const float panAngle = (juce::jlimit(-1.0f, 1.0f, params.pan) + 1.0f) * 0.25f * juce::MathConstants<float>::pi;
-            const float gainLeft = std::cos(panAngle), gainRight = std::sin(panAngle);
+            const PanRamp panRamp(params, numSamples); // the pan moves across the sub-block (M1)
 
             // Tone: a one-pole low-pass, open at the top of the knob.
             const bool toneOn = toneAmount < 0.999f;
@@ -146,7 +145,6 @@ namespace coolsynth::synth::v3
                                    * std::exp2(static_cast<double>(juce::jlimit(-48.0f, 48.0f, params.p[clock])) / 12.0);
             const double clockStep = std::min(kMaxTicksPerSample, clockHz / sampleRate);
 
-            const float amount = juce::jlimit(0.0f, 1.0f, params.combineAmount);
             // The amount ramps across the sub-block from the last one's (audit L3, combineAmountRamp).
             const SubBlockRamp amountRamp = combineAmountRamp(params, numSamples);
             const bool useRing = params.combine == Combine::ring && input.signal != nullptr;
@@ -154,6 +152,7 @@ namespace coolsynth::synth::v3
 
             for (int s = 0; s < numSamples; ++s)
             {
+                const float gainLeft = panRamp.leftAt(s), gainRight = panRamp.rightAt(s);
                 const unsigned int now = cursor & 3u;
                 float a = 0.0f, b = 0.0f;
                 switch (kind)

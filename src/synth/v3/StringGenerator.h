@@ -174,9 +174,7 @@ namespace coolsynth::synth::v3
             // Filtered noise loses level as the filter closes: bring it back, so Pick changes colour, not loudness.
             const float exciteMakeup = std::sqrt((2.0f - exciteCoefficient) / exciteCoefficient);
 
-            const float panAngle = (juce::jlimit(-1.0f, 1.0f, params.pan) + 1.0f) * 0.25f * juce::MathConstants<float>::pi;
-            const float gainLeft = std::cos(panAngle), gainRight = std::sin(panAngle);
-            const float amount = juce::jlimit(0.0f, 1.0f, params.combineAmount);
+            const PanRamp panRamp(params, numSamples); // the pan moves across the sub-block (M1)
             // The amount ramps across the sub-block from the last one's (audit L3, combineAmountRamp).
             const SubBlockRamp amountRamp = combineAmountRamp(params, numSamples);
             const bool useRing = params.combine == Combine::ring && input.signal != nullptr;
@@ -232,8 +230,8 @@ namespace coolsynth::synth::v3
                     const float amountNow = amountRamp.at(s);
                     out *= useRing ? 1.0f - amountNow + amountNow * m : 1.0f - 0.5f * amountNow * (1.0f - m);
                 }
-                left[s] = out * gainLeft;
-                right[s] = out * gainRight;
+                left[s] = out * panRamp.leftAt(s);
+                right[s] = out * panRamp.rightAt(s);
                 signalTrack[static_cast<std::size_t>(s)] = out;
             }
         }

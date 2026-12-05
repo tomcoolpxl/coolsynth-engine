@@ -79,15 +79,22 @@ namespace coolsynth::synth
         std::vector<float> driveToneStates;                 // one-pole low-pass on the shaped signal
         double currentSampleRate = 48000.0;
         bool chorusWasAudible = false;
+        float chorusInputGain = 1.0f; // under 1: the chorus's input rising into its emptied line
+        float chorusRest = 1.0f;      // 0..1: the chorus faded out (0) at a depth of 0, or in (1)
+        bool chorusRestPrimed = false;
         bool delayWasAudible = false;
+        bool delayFresh = true;     // nothing played since the rack was cleared: the delay starts at its settings
         bool reverbWasAudible = false;
+        bool driveAmountPrimed = false;
         bool prepared = false;
 
         // C5: per-sample FX mix smoothers — eliminates zipper noise under automation
         juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> driveMixSmoothed;
+        juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> driveAmountSmoothed;
         juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> chorusMixSmoothed;
         juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> reverbMixSmoothed;
         juce::AudioBuffer<float> dryBuffer;   // pre-sized scratch for dry-signal preservation
         std::vector<float> mixRampScratch;    // pre-sized per-sample mix ramp (avoids per-channel smoother advance)
+        std::vector<float> drivePreGainScratch, driveToneScratch; // the drive's amount moving: its values per sample
     };
 }

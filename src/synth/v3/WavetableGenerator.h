@@ -159,6 +159,22 @@ namespace coolsynth::synth::v3
                 gainsLeft[ui] = std::cos(angle) * norm;
                 gainsRight[ui] = std::sin(angle) * norm;
             }
+            // The copies' gains move across the sub-block from the last one's pan (M1); exact while the pan rests.
+            const float panBefore = params.previous != nullptr ? params.previous->pan : params.pan;
+            const bool panMoving = panBefore != params.pan;
+            std::array<float, maxUnison> fromLeft {}, fromRight {}, stepLeft {}, stepRight {};
+            if (panMoving)
+                for (int i = 0; i < count; ++i)
+                {
+                    const auto ui = static_cast<std::size_t>(i);
+                    const double u = count > 1 ? -1.0 + 2.0 * i / (count - 1) : 0.0;
+                    const float pan = juce::jlimit(-1.0f, 1.0f, panBefore + spreadAmount * static_cast<float>(u));
+                    const float angle = (pan + 1.0f) * 0.25f * juce::MathConstants<float>::pi;
+                    fromLeft[ui] = std::cos(angle) * norm;
+                    fromRight[ui] = std::sin(angle) * norm;
+                    stepLeft[ui] = (gainsLeft[ui] - fromLeft[ui]) / static_cast<float>(std::max(1, numSamples));
+                    stepRight[ui] = (gainsRight[ui] - fromRight[ui]) / static_cast<float>(std::max(1, numSamples));
+                }
             const double referenceStep = std::min(0.45 * sampleRate, note) / sampleRate;
 
             const float amount = juce::jlimit(0.0f, 1.0f, params.combineAmount);
@@ -191,8 +207,8 @@ namespace coolsynth::synth::v3
                         if (blend > 0.0f)
                             v += (hermite(frameAt(frameA + 1, bandLevels[ui]), readPhase) - v) * blend;
                     }
-                    sumLeft += v * gainsLeft[ui];
-                    sumRight += v * gainsRight[ui];
+                    sumLeft += v * (panMoving ? fromLeft[ui] + stepLeft[ui] * static_cast<float>(s + 1) : gainsLeft[ui]);
+                    sumRight += v * (panMoving ? fromRight[ui] + stepRight[ui] * static_cast<float>(s + 1) : gainsRight[ui]);
                     sumMono += v * norm;
                     phases[ui] += steps[ui];
                     phases[ui] -= std::floor(phases[ui]);

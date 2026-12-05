@@ -88,11 +88,13 @@ namespace coolsynth::synth::v3
             vowelAt(params.p[vowel], hz, level);
             const float scale = juce::jlimit(0.5f, 2.0f, params.p[size]);
             const float q = 3.0f * std::pow(25.0f / 3.0f, juce::jlimit(0.0f, 1.0f, params.p[resonance]));
-            const float k = 1.0f / q;
+            float k = 1.0f / q;
             // Narrower bands pass less of a broadband source: make it up, about sqrt(Q) for noise-like
             // input, so the vowel's loudness holds while Resonance turns.
-            const float makeup = 1.2f * std::sqrt(q / 3.0f);
-            const float wet = juce::jlimit(0.0f, 1.0f, params.p[mix]);
+            float makeup = 1.2f * std::sqrt(q / 3.0f);
+            // Resonance and Mix move across the sub-block from the last one's (M1): held, a route stepped them at 3 kHz.
+            const SubBlockRamp resonanceRamp = valueRamp(params, resonance, numSamples), mixRamp = valueRamp(params, mix, numSamples);
+            const bool resonanceMoving = resonanceRamp.step != 0.0f;
 
             std::array<float, formants> gTarget {};
             for (std::size_t i = 0; i < gTarget.size(); ++i)
@@ -118,6 +120,13 @@ namespace coolsynth::synth::v3
                     g[i] += gStep[i];
                     gains[i] += levelStep[i];
                 }
+                if (resonanceMoving)
+                {
+                    const float qNow = 3.0f * std::pow(25.0f / 3.0f, juce::jlimit(0.0f, 1.0f, resonanceRamp.at(s)));
+                    k = 1.0f / qNow;
+                    makeup = 1.2f * std::sqrt(qNow / 3.0f);
+                }
+                const float wet = juce::jlimit(0.0f, 1.0f, mixRamp.at(s));
                 float* io[2] = { left + s, right + s };
                 for (std::size_t ch = 0; ch < 2; ++ch)
                 {
@@ -207,10 +216,10 @@ namespace coolsynth::synth::v3
                                           keyReferenceHz * std::pow(note / keyReferenceHz, key) * std::exp2(juce::jlimit(-24.0f, 24.0f, params.p[tune]) / 12.0f));
             const float targetDelay = juce::jlimit(2.0f, static_cast<float>(length - 4), sampleRate / hz);
             const float sign = params.p[polarity] >= 0.5f ? -1.0f : 1.0f;
-            const float feedbackSize = juce::jlimit(0.0f, maxFeedback, params.p[feedback]);
-            const float dampAmount = juce::jlimit(0.0f, 1.0f, params.p[damping]);
-            const float dampCoefficient = 1.0f - 0.95f * dampAmount; // one-pole low-pass in the loop: 1 is open
-            const float wet = juce::jlimit(0.0f, 1.0f, params.p[mix]);
+            // Feedback, Damping and Mix move across the sub-block from the last one's (M1): held, a route stepped them
+            // at 3 kHz.
+            const SubBlockRamp feedbackRamp = valueRamp(params, feedback, numSamples), dampingRamp = valueRamp(params, damping, numSamples),
+                               mixRamp = valueRamp(params, mix, numSamples);
 
             if (! primed)
             {
@@ -228,6 +237,9 @@ namespace coolsynth::synth::v3
                 delay += delayStep;
                 if (polarityNow != sign)
                     polarityNow = sign > polarityNow ? std::min(sign, polarityNow + polarityStep) : std::max(sign, polarityNow - polarityStep);
+                const float feedbackSize = juce::jlimit(0.0f, maxFeedback, feedbackRamp.at(s));
+                const float dampCoefficient = 1.0f - 0.95f * juce::jlimit(0.0f, 1.0f, dampingRamp.at(s)); // one-pole low-pass in the loop: 1 is open
+                const float wet = juce::jlimit(0.0f, 1.0f, mixRamp.at(s));
                 const float fb = polarityNow * feedbackSize;
                 // Both lines are read at the same place: worked out once (decision D140).
                 const Tap tap = tapAt(delay);

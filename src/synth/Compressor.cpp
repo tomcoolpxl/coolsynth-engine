@@ -70,17 +70,27 @@ namespace coolsynth::synth
         const float mix = juce::jlimit(0.0f, 1.0f, parameters.mix);
         const float amount = juce::jlimit(0.0f, 1.0f, parameters.amount);
 
-        if (! parameters.enabled || mix <= 0.0f)
+        const auto rest = [&]() noexcept
         {
             mixSmoothed.setCurrentAndTargetValue(0.0f);
             amountSmoothed.setCurrentAndTargetValue(amount);
             gainReductionDb = 0.0f;
             makeupTrackerDb = 0.0f;
+        };
+        if (! parameters.enabled)
+        {
+            rest();
             return;
         }
 
+        // A mix of 0 fades out and rests there; it comes back from 0. Snapped on the raw mix, it stepped (C12).
         mixSmoothed.setTargetValue(mix);
         amountSmoothed.setTargetValue(amount);
+        if (mixSmoothed.getCurrentValue() <= 0.0f && ! mixSmoothed.isSmoothing())
+        {
+            rest();
+            return;
+        }
 
         const int numChannels = buffer.getNumChannels();
         const int numSamples = buffer.getNumSamples();

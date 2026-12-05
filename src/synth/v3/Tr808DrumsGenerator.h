@@ -188,7 +188,6 @@ namespace coolsynth::synth::v3
             const double follow = std::exp(-1.0 / (0.02 * sampleRate)); // each instrument's level follower, for its end
             const double settleSamples = 0.05 * sampleRate;             // a hit runs at least this long
             const double shedStep = 1.0 / (shedFadeSeconds * sampleRate); // a shed instrument's fade a sample
-            const float amount = juce::jlimit(0.0f, 1.0f, params.combineAmount);
             // The amount ramps across the sub-block from the last one's (audit L3, combineAmountRamp).
             const SubBlockRamp amountRamp = combineAmountRamp(params, numSamples);
             const bool useRing = params.combine == Combine::ring && input.signal != nullptr;
@@ -199,12 +198,28 @@ namespace coolsynth::synth::v3
             const std::uint32_t heard = params.watch != nullptr ? params.watch->heardMask() : CircuitWatch::allHeard;
             // Those on their own outputs (CoolSynth's D343), out of the sum; mono, at the pan's two gains' mean.
             const std::uint32_t separate = ownOutputs.begin(params.taps, lights, ring, cursor);
-            const float panAngle = (juce::jlimit(-1.0f, 1.0f, params.pan) + 1.0f) * 0.25f * juce::MathConstants<float>::pi;
-            const float gainLeft = std::cos(panAngle), gainRight = std::sin(panAngle);
-            const float gainMono = 0.5f * (gainLeft + gainRight);
+            const PanRamp panRamp(params, numSamples); // the pan moves across the sub-block (M1)
+            // BD Level and BD Tone move across the sub-block from the last one's (M1): held, a route stepped them at
+            // 3 kHz. Each change makes the drum's output filter analyse again: Level every 2 samples (VR4 is a gain on
+            // the whole drum; every 8 it still stepped 8 dB over a block of 1), Tone every 8.
+            const auto before = [&params](int index)
+            { return params.previous != nullptr ? params.previous->p[static_cast<std::size_t>(index)] : params.p[static_cast<std::size_t>(index)]; };
+            const float levelFrom = before(bdLevel), toneFrom = before(bdTone);
+            const float levelTo = params.p[static_cast<std::size_t>(bdLevel)], toneTo = params.p[static_cast<std::size_t>(bdTone)];
+            const bool levelMoving = levelFrom != levelTo, toneMoving = toneFrom != toneTo;
 
             for (int s = 0; s < numSamples; ++s)
             {
+                if (levelMoving && (s & 1) == 0)
+                {
+                    const float t = static_cast<float>(std::min(numSamples, s + 2)) / static_cast<float>(numSamples);
+                    bass.setLevel(audioTaper(juce::jlimit(0.0, 1.0, static_cast<double>(levelFrom + (levelTo - levelFrom) * t))));
+                }
+                if (toneMoving && (s & 7) == 0)
+                {
+                    const float t = static_cast<float>(std::min(numSamples, s + 8)) / static_cast<float>(numSamples);
+                    bass.setTone(Tr808BassDrum::toneForKnob(juce::jlimit(0.0, 1.0, static_cast<double>(toneFrom + (toneTo - toneFrom) * t))));
+                }
                 for (int k = 0; k < instrumentCount; ++k)
                 {
                     const auto i = static_cast<std::size_t>(k);
@@ -362,14 +377,14 @@ namespace coolsynth::synth::v3
                 {
                     // the next slot's link is the whole generator, the separated instruments too
                     signalTrack[static_cast<std::size_t>(s)] = out + apart * shape;
-                    ownOutputs.write(params.taps, lights, s, shape * gainMono);
+                    ownOutputs.write(params.taps, lights, s, shape * 0.5f * (panRamp.leftAt(s) + panRamp.rightAt(s)));
                 }
             }
 
             for (int s = 0; s < numSamples; ++s)
             {
-                left[s] *= gainLeft;
-                right[s] *= gainRight;
+                left[s] *= panRamp.leftAt(s);
+                right[s] *= panRamp.rightAt(s);
             }
             // Each instrument's level, for a panel to show as it plays (CoolSynth's D313); nothing without a watch.
             if (params.watch != nullptr)

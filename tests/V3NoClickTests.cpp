@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <span>
 #include <tuple>
@@ -1736,6 +1737,7 @@ public:
     }
 
 private:
+    friend class V3NoClickValueTests; // the same sounds, stepped instead of switched
     static constexpr int kFade = 240; // the slot's 5 ms crossfade at 48 kHz
 
     /** Steps played one after another on one part, each with its own settings. */
@@ -2120,3 +2122,484 @@ private:
 };
 
 static V3NoClickSwitchTests v3NoClickSwitchTests;
+
+/**
+    The second run of the click fixes, bundle 2: values that step ("Values held per sub-block", "Effect values without
+    a ramp", "Effects reaching zero", "Shimmer ceiling"; TODO 48's glide, pan route and effect route). A value moved by
+    a fast source is rendered in host blocks of 1, where every value already moves sample by sample, and of 64; held
+    for a sub-block or a 32-sample piece it steps at that rate, and the band above 3 kHz at 64 is louder.
+*/
+class V3NoClickValueTests final : public juce::UnitTest
+{
+public:
+    V3NoClickValueTests() : juce::UnitTest("V3 never clicks on its own: values", "V3") {}
+
+    void runTest() override
+    {
+        SampleLibrary::instance().loadNow(0, 0);
+        voiceValuesMoveSmoothly();
+        glideMovesSmoothly();
+        effectValuesMoveSmoothly();
+        effectsReachingZero();
+        delayModeSwitched();
+        brokenSampleInADelay();
+        pumpUnderLoops();
+        shimmerSwitchedOnMidTail();
+        grainCloudChanges();
+        shimmerTailDecays();
+    }
+
+private:
+    static constexpr double kMargin = 3.0;   // dB the band at 64 may be over the band at 1
+    static constexpr double kFloor = -90.0;  // dBFS above 3 kHz under which a band counts as clean (the crackle paper's)
+
+    /** The band above 3 kHz at block 64 against block 1: over by at most kMargin, or under kFloor. */
+    void compareBlocks(const juce::String& what, double at1, double at64)
+    {
+        logMessage(what + ": above 3 kHz " + juce::String(at64, 1) + " dBFS at a block of 64, " + juce::String(at1, 1) + " at 1");
+        expectLessThan(at64 < kFloor ? 0.0 : at64 - std::max(at1, -140.0), kMargin, what);
+    }
+
+    static PartSettings underLfo(PartSettings s, int destination)
+    {
+        s.voice.lfos[0].shape = LfoShape::sine;
+        s.voice.lfos[0].rateHz = 20.0f;
+        MatrixSlot route;
+        route.source = ModSource::lfo1;
+        route.destination = destination;
+        route.amount = 1.0f;
+        s.voice.matrix.add(route);
+        return s;
+    }
+
+    static double voiceBand(const PartSettings& s, int key, int block)
+    {
+        auto part = makePart();
+        const auto x = play(*part, s, { { at(0.05), {} }, { at(0.3), { on(key) } } }, block);
+        return loudestMs(highBand(x), ix(0.1), ix(0.35));
+    }
+
+    /** M1 and TODO 48's pan: every value a route can move in every generator and processor, and each generator's pan
+        (the voice's pan route lands there too), under a 20 Hz sine at full depth. */
+    void voiceValuesMoveSmoothly()
+    {
+        beginTest("a voice's values under a fast LFO move without a step at the sub-block rate");
+        for (int type = 1; type < GeneratorSlot::typeCount; ++type)
+        {
+            const auto sound = V3NoClickSwitchTests::ofType(type);
+            const int key = V3NoClickSwitchTests::keyFor(type);
+            const auto& d = GeneratorSlot::typeTable().descriptor(type);
+            const juce::String typeName = d.name;
+            const auto check = [&](const juce::String& value, int destination)
+            {
+                const auto s = underLfo(sound, destination);
+                compareBlocks(typeName + " " + value, voiceBand(s, key, 1), voiceBand(s, key, 64));
+            };
+            check("pan", modDestination::generator(0, modDestination::generatorField::pan));
+            for (int i = 0; i < d.usedParams; ++i)
+                if (d.params[static_cast<std::size_t>(i)].modulatable)
+                    check(d.params[static_cast<std::size_t>(i)].name, modDestination::generatorParameter(0, i));
+        }
+        {
+            const auto s = underLfo(sineSound(PlayMode::poly), modDestination::pan);
+            compareBlocks("the voice's pan", voiceBand(s, 57, 1), voiceBand(s, 57, 64));
+        }
+        for (int type = 1; type < ProcessorSlot::typeCount; ++type)
+        {
+            const auto& d = ProcessorSlot::typeTable().descriptor(type);
+            for (int i = 0; i < d.usedParams; ++i)
+                if (d.params[static_cast<std::size_t>(i)].modulatable)
+                {
+                    const auto s = underLfo(V3NoClickSwitchTests::sineThrough(type), modDestination::processorParameter(0, i));
+                    compareBlocks(juce::String(d.name) + " " + d.params[static_cast<std::size_t>(i)].name, voiceBand(s, 57, 1), voiceBand(s, 57, 64));
+                }
+        }
+    }
+
+    /** TODO 48: a glide set in the sound moved the pitch once a sub-block. A two-octave legato glide on a 110 Hz sine,
+        of 2 ms and of 50 ms. */
+    void glideMovesSmoothly()
+    {
+        beginTest("a glide set in the sound moves without a step at the sub-block rate");
+        for (const float seconds : { 0.002f, 0.05f })
+        {
+            const auto band = [&](int block)
+            {
+                auto part = makePart();
+                auto s = sineSound(PlayMode::legato);
+                s.voice.glideSeconds = seconds;
+                const auto x = play(*part, s, { { at(0.1), {} }, { at(0.4), { on(45) } }, { at(0.3), { on(69) } } }, block);
+                return loudestMs(highBand(x), ix(0.498), ix(0.5 + seconds + 0.01));
+            };
+            compareBlocks("a " + juce::String(seconds * 1000.0f, 0) + " ms glide two octaves up", band(1), band(64));
+        }
+    }
+
+    /** One insert on the sine sound's part. */
+    static EngineSettings withInsert(const InsertSettings& insert)
+    {
+        EngineSettings s;
+        s.parts[0] = sineSound(PlayMode::poly);
+        s.inserts[0][0] = insert;
+        return s;
+    }
+
+    /** TODO 48's effect route and "Effect values without a ramp": every value a route can move in every insert type,
+        under a global 20 Hz sine at half depth around its default, on a held 220 Hz sine. */
+    void effectValuesMoveSmoothly()
+    {
+        beginTest("an effect's values under a fast global LFO move without a step at the route's 32-sample rate");
+        for (int type = 1; type < insertType::count; ++type)
+        {
+            const auto& d = insertDescriptor(type);
+            for (int i = 0; i < d.usedParams; ++i)
+            {
+                if (! d.params[static_cast<std::size_t>(i)].modulatable)
+                    continue;
+                const auto band = [&](int block)
+                {
+                    auto engine = std::make_unique<EngineV3>();
+                    engine->prepare(kRate, block, 1);
+                    auto s = withInsert(InsertSettings::of(type));
+                    s.parts[0].globalLfos[0].shape = LfoShape::sine;
+                    s.parts[0].globalLfos[0].rateHz = 20.0f;
+                    s.parts[0].effectRoutes[0].source = ModSource::glfo1;
+                    s.parts[0].effectRoutes[0].destination = effectDestination::insert(0, i);
+                    s.parts[0].effectRoutes[0].amount = 0.5f;
+                    const auto x = playEngine(*engine, s, { { at(0.05), {} }, { at(0.3), { on(57) } } }, block);
+                    return loudestMs(highBand(x), ix(0.1), ix(0.35));
+                };
+                compareBlocks(juce::String(d.name) + " " + d.params[static_cast<std::size_t>(i)].name, band(1), band(64));
+            }
+        }
+    }
+
+    /** C12: an effect taken to exactly 0 cut instead of fading, and came back from an emptied or stale state. Each
+        value taken to 0 and back on a held 220 Hz sine, over 300 ms and in one block: above 3 kHz no more than 20 dB
+        over the same moves stopping at 0.01. */
+    void effectsReachingZero()
+    {
+        beginTest("an effect taken to 0 and back fades as one stopping short of 0");
+        struct Case { const char* name; int type; int index; float value; std::vector<std::pair<int, float>> units; };
+        const std::vector<Case> cases {
+            { "Chorus Depth", insertType::chorus, 1, 0.5f, {} },
+            { "Phaser Depth", insertType::phaser, 1, 0.6f, {} },
+            { "Drive Mix", insertType::drive, 1, 1.0f, { { 0, 0.5f } } },
+            { "Delay Mix", insertType::delay, 2, 0.4f, { { 0, 120.0f }, { 1, 0.5f } } },
+            { "Compressor Mix", insertType::compressor, 1, 1.0f, { { 0, 0.7f } } } };
+        for (const auto& c : cases)
+            for (const bool slowly : { true, false })
+            {
+                const auto band = [&](float bottom)
+                {
+                    std::vector<std::pair<int, float>> units(c.units);
+                    units.push_back({ c.index, c.value });
+                    const auto at_ = [&](float value)
+                    {
+                        auto insert = InsertSettings::of(c.type, {});
+                        for (const auto& [i, u] : units)
+                            setUnits(insert.p, insertDescriptor(c.type), i, u);
+                        setUnits(insert.p, insertDescriptor(c.type), c.index, value);
+                        return withInsert(insert);
+                    };
+                    std::vector<EngineStage> stages { { at_(c.value), at(0.05), {} }, { at_(c.value), at(0.3), { on(57) } } };
+                    const int steps = slowly ? 30 : 1;
+                    for (int k = 1; k <= steps; ++k)
+                        stages.push_back({ at_(c.value + (bottom - c.value) * static_cast<float>(k) / static_cast<float>(steps)), at(0.01), {} });
+                    stages.push_back({ at_(bottom), at(0.2), {} });
+                    for (int k = 1; k <= steps; ++k)
+                        stages.push_back({ at_(bottom + (c.value - bottom) * static_cast<float>(k) / static_cast<float>(steps)), at(0.01), {} });
+                    stages.push_back({ at_(c.value), at(0.3), {} });
+                    auto engine = std::make_unique<EngineV3>();
+                    engine->prepare(kRate, 32, 1);
+                    const auto x = playEngineStages(*engine, stages, 32);
+                    return loudestMs(highBand(x), ix(0.34), x.size());
+                };
+                const double zero = band(0.0f), near = band(0.01f);
+                const juce::String what = juce::String(c.name) + (slowly ? " over 300 ms" : " in one block");
+                logMessage(what + ": above 3 kHz to 0 and back " + juce::String(zero, 1) + " dBFS, to 0.01 and back " + juce::String(near, 1));
+                expectLessThan(zero - std::max(near, -140.0), 20.0, what);
+            }
+    }
+
+    /** C12: the Delay's Mode switched cleared both lines in one sample. Tape to Ping-Pong and back with echoes
+        ringing: the band above 3 kHz around the switch no louder than in either mode's steady echoes (under the floor
+        counts as clean). The paper's "largest step no larger than the echoes' own" cannot hold for any fade: the
+        echoes partly cancel the held sine (120 ms is 26.4 of its periods), so the steady sound's steepest step is a
+        third of the dry sine's, and fading the echoes out passes through the dry sine. */
+    void delayModeSwitched()
+    {
+        beginTest("the Delay's mode switched with echoes ringing fades the echoes out and in");
+        const auto sound = [](float mode)
+        {
+            return withInsert(InsertSettings::of(insertType::delay, { { 0, 120.0f }, { 1, 0.6f }, { 2, 0.5f }, { 5, mode } }));
+        };
+        const auto run = [&](const std::vector<EngineStage>& stages)
+        {
+            auto engine = std::make_unique<EngineV3>();
+            engine->prepare(kRate, 32, 1);
+            return playEngineStages(*engine, stages, 32);
+        };
+        double steady = -240.0;
+        for (const float mode : { 0.0f, 1.0f })
+        {
+            const auto x = run({ { sound(mode), at(0.05), {} }, { sound(mode), at(1.0), { on(57) } } });
+            steady = std::max(steady, loudestMs(highBand(x), ix(0.6), ix(1.05)));
+        }
+        for (const float mode : { 1.0f, 0.0f })
+        {
+            const auto x = run({ { sound(1.0f - mode), at(0.05), {} }, { sound(1.0f - mode), at(0.6), { on(57) } }, { sound(mode), at(0.4), {} } });
+            const double band = loudestMs(highBand(x), ix(0.65) - 32, ix(0.75));
+            const juce::String what = mode > 0.5f ? "Tape to Ping-Pong" : "Ping-Pong to Tape";
+            logMessage(what + ": above 3 kHz around the switch " + juce::String(band, 1) + " dBFS, the steady echoes' " + juce::String(steady, 1));
+            expectLessThan(band < kFloor ? 0.0 : band - std::max(steady, -140.0), 6.0, what);
+        }
+    }
+
+    /** L12: the rack zeroed a broken sample itself, so the slot's guard never cleared the effect, and a NaN in a
+        delay's line muted it until a panic. One NaN into a delay: the slot sounds again from the next block. */
+    void brokenSampleInADelay()
+    {
+        beginTest("a broken sample into a delay leaves it sounding from the next block");
+        InsertSlot slot;
+        slot.prepare(kRate, 64);
+        const auto settings = InsertSettings::of(insertType::delay, { { 0, 120.0f }, { 1, 0.6f }, { 2, 0.5f } });
+        juce::AudioBuffer<float> block(2, 64);
+        std::vector<float> out;
+        double phase = 0.0;
+        for (int b = 0; b < at(1.0) / 64; ++b)
+        {
+            for (int i = 0; i < 64; ++i)
+            {
+                const float v = 0.3f * static_cast<float>(std::sin(phase));
+                phase += 2.0 * juce::MathConstants<double>::pi * 220.0 / kRate;
+                block.setSample(0, i, v);
+                block.setSample(1, i, v);
+            }
+            if (b == at(0.5) / 64)
+            {
+                block.setSample(0, 10, std::numeric_limits<float>::quiet_NaN());
+                block.setSample(1, 10, std::numeric_limits<float>::quiet_NaN());
+            }
+            slot.process(block, settings, {});
+            out.insert(out.end(), block.getReadPointer(0), block.getReadPointer(0) + 64);
+        }
+        const auto rms = [&](std::size_t from, std::size_t to)
+        {
+            double sum = 0.0;
+            for (std::size_t i = from; i < to; ++i)
+                sum += static_cast<double>(out[i]) * out[i];
+            return juce::Decibels::gainToDecibels(std::sqrt(sum / static_cast<double>(to - from)), -240.0);
+        };
+        const std::size_t broken = static_cast<std::size_t>(at(0.5) / 64 * 64);
+        const double before = rms(ix(0.3), broken), next = rms(broken + 64, broken + 128), later = rms(ix(0.8), ix(1.0));
+        logMessage("the delay's level before the NaN " + juce::String(before, 1) + " dBFS, the next block " + juce::String(next, 1)
+                   + ", 300 ms on " + juce::String(later, 1));
+        expectGreaterThan(next, before - 10.0, "the next block");
+        expectGreaterThan(later, before - 6.0, "300 ms on");
+    }
+
+    /** C14: the Pump's gain was a pure function of the beat, so a host loop or a division change stepped it. A DC
+        through the Pump: its gain's change per sample no larger than its designed curve's steepest. */
+    void pumpUnderLoops()
+    {
+        beginTest("the Pump under a host loop and a division change moves no faster than its own curve");
+        const double perSample = 2.0 / kRate; // 120 bpm
+        const auto gains = [&](const std::function<double(double)>& beatAt, const std::function<int(double)>& divisionAt, double seconds)
+        {
+            InsertSlot slot;
+            slot.prepare(kRate, 64);
+            juce::AudioBuffer<float> block(2, 64);
+            std::vector<float> g;
+            for (int b = 0; b < at(seconds) / 64; ++b)
+            {
+                const double t = static_cast<double>(b * 64) / kRate;
+                block.clear();
+                for (int i = 0; i < 64; ++i)
+                {
+                    block.setSample(0, i, 0.5f);
+                    block.setSample(1, i, 0.5f);
+                }
+                InsertContext context;
+                context.bpm = 120.0;
+                context.beatsAtStart = beatAt(t);
+                context.beatsPerSample = perSample;
+                slot.process(block, InsertSettings::of(insertType::pump, { { 0, 0.8f }, { 1, static_cast<float>(divisionAt(t)) }, { 2, 0.5f } }), context);
+                for (int i = 0; i < 64; ++i)
+                    g.push_back(block.getSample(0, i) / 0.5f);
+            }
+            return g;
+        };
+        const auto steepest = [](const std::vector<float>& g, std::size_t from)
+        {
+            double worst = 0.0;
+            for (std::size_t i = std::max<std::size_t>(from, 1); i < g.size(); ++i)
+                worst = std::max(worst, std::abs(static_cast<double>(g[i]) - g[i - 1]));
+            return worst;
+        };
+        const auto steady = [&](int division) { return steepest(gains([](double t) { return 2.0 * t; }, [=](double) { return division; }, 4.0), 64); };
+        const int bar = 13, quarter = 8, eighth = 5;
+        const double ownBar = steady(bar), ownQuarter = steady(quarter), ownEighth = steady(eighth);
+        for (const double loop : { 3.0, 15.0 })
+        {
+            const auto g = gains([=](double t) { return std::fmod(2.0 * t, loop); }, [=](double) { return bar; }, 9.0);
+            const double worst = steepest(g, 64);
+            const juce::String what = "a loop of " + juce::String(loop, 0) + " beats under a bar's Pump";
+            logMessage(what + ": the gain's largest step " + juce::String(worst, 5) + ", its curve's own " + juce::String(ownBar, 5));
+            expectLessThan(worst, ownBar * 1.01, what);
+        }
+        {
+            const auto g = gains([](double t) { return 2.0 * t; }, [](double t) { return t < 1.13 ? quarter : eighth; }, 3.0);
+            const double worst = steepest(g, 64), own = std::max(ownQuarter, ownEighth);
+            logMessage("a quarter's Pump changed to an eighth's mid-beat: the gain's largest step " + juce::String(worst, 5) + ", the curves' own "
+                       + juce::String(own, 5));
+            expectLessThan(worst, own * 1.01, "a division change mid-beat");
+        }
+    }
+
+    /** The plate's shimmer switched on replayed what its shifter held from the last time it was on. A plate whose
+        shimmer played on one note, was off through 6 s of silence and a second note, and comes on: against the same
+        with the first note never played, nothing left over. */
+    void shimmerSwitchedOnMidTail()
+    {
+        beginTest("shimmer switched on mid-tail starts from an empty shifter");
+        const auto render = [&](bool firstNote)
+        {
+            InsertSlot slot;
+            slot.prepare(kRate, 64);
+            juce::AudioBuffer<float> block(2, 64);
+            std::vector<float> out;
+            double phase = 0.0;
+            for (int b = 0; b < at(8.0) / 64; ++b)
+            {
+                const double t = static_cast<double>(b * 64) / kRate;
+                const bool sounding = (firstNote && t < 0.5) || (t >= 6.5 && t < 7.5);
+                const double hz = t < 0.5 ? 880.0 : 220.0;
+                for (int i = 0; i < 64; ++i)
+                {
+                    const float v = sounding ? 0.3f * static_cast<float>(std::sin(phase)) : 0.0f;
+                    phase += 2.0 * juce::MathConstants<double>::pi * hz / kRate;
+                    block.setSample(0, i, v);
+                    block.setSample(1, i, v);
+                }
+                const float shimmer = t < 0.5 || t >= 7.0 ? 0.5f : 0.0f;
+                slot.process(block, InsertSettings::of(insertType::reverb, { { 0, 0.2f }, { 1, 0.5f }, { 2, 0.5f }, { 6, shimmer } }), {});
+                out.insert(out.end(), block.getReadPointer(0), block.getReadPointer(0) + 64);
+            }
+            return out;
+        };
+        const auto stale = render(true), fresh = render(false);
+        const double before = residualDb(stale, fresh, ix(6.5), ix(7.0)), after = residualDb(stale, fresh, ix(7.0), ix(7.2));
+        logMessage("against a plate that never played the first note: " + juce::String(before, 1) + " dBFS before the shimmer comes on, "
+                   + juce::String(after, 1) + " after");
+        expectLessThan(after, std::max(before, -100.0) + 6.0, "after the shimmer comes on");
+    }
+
+    /** C15: the Grain insert's cloud level fell at once when it thinned, and a freeze let grains run into the oldest
+        sound, an unfreeze into the newest. A held 220 Hz sine through a cloud: above 3 kHz at each change within
+        6 dB of the steady cloud's, or under -90 dBFS. */
+    void grainCloudChanges()
+    {
+        beginTest("the Grain insert's density, freeze and unfreeze move without a step");
+        const auto grain = [](float density, bool freeze)
+        {
+            return withInsert(InsertSettings::of(insertType::grain, { { 0, 200.0f }, { 1, density }, { 2, 50.0f }, { 3, 0.0f },
+                                                                       { 5, 0.0f }, { 6, freeze ? 1.0f : 0.0f }, { 7, 0.5f } }));
+        };
+        const auto run = [&](const std::vector<EngineStage>& stages)
+        {
+            auto engine = std::make_unique<EngineV3>();
+            engine->prepare(kRate, 64, 1);
+            return playEngineStages(*engine, stages, 64);
+        };
+        const auto steadyBand = [&](float density, bool freeze)
+        {
+            const auto x = run({ { grain(density, false), at(0.05), {} }, { grain(density, false), at(0.6), { on(57) } }, { grain(density, freeze), at(0.6), {} } });
+            return loudestMs(highBand(x), ix(0.8), ix(1.25));
+        };
+        const double steady = std::max({ steadyBand(20.0f, false), steadyBand(25.0f, false), steadyBand(20.0f, true) });
+        const auto check = [&](const juce::String& what, double band)
+        {
+            logMessage(what + ": above 3 kHz " + juce::String(band, 1) + " dBFS, the steady cloud's " + juce::String(steady, 1));
+            expectLessThan(band < kFloor ? 0.0 : band - std::max(steady, -140.0), 6.0, what);
+        };
+        {
+            const auto x = run({ { grain(20.0f, false), at(0.05), {} }, { grain(20.0f, false), at(0.6), { on(57) } }, { grain(25.0f, false), at(0.4), {} } });
+            check("Density 20 to 25", loudestMs(highBand(x), ix(0.64), ix(1.0)));
+        }
+        {
+            const auto x = run({ { grain(20.0f, false), at(0.05), {} }, { grain(20.0f, false), at(0.6), { on(57) } }, { grain(20.0f, true), at(0.4), {} } });
+            check("freeze with Position under Size", loudestMs(highBand(x), ix(0.64), ix(1.0)));
+        }
+        {
+            // frozen on the A, the sine moved to the E while frozen, then unfrozen: the recording starts again on the E
+            const auto x = run({ { grain(20.0f, false), at(0.05), {} }, { grain(20.0f, false), at(0.6), { on(57) } }, { grain(20.0f, true), at(0.3), { off(57), on(64) } },
+                                 { grain(20.0f, false), at(0.5), {} } });
+            check("unfreeze", loudestMs(highBand(x), ix(0.94), ix(1.4)));
+        }
+    }
+
+    /** The sweep (D432): at Size 1 and Damping 0 with Shimmer 0.75 or more the plate's tail grew to full scale and
+        stayed. Size 1, Damping 0, Shimmer 1, a 220 Hz sine for 3 s, soft and hot: the tail 10 s after the key-up under
+        its level while held, and falling at least a third as fast as the plate's own without shimmer (a lone sine is
+        the hardest case measured; the sweep's two-note sound falls at half the plain plate's rate or more). A plain
+        plate at Size 1 rings for about 45 s, so the paper's "40 dB down 10 s after the key-up" cannot be met. */
+    void shimmerTailDecays()
+    {
+        beginTest("the plate's shimmer never holds its tail");
+        const auto render = [&](float shimmer, float level = 0.3f)
+        {
+            InsertSlot slot;
+            slot.prepare(kRate, 512);
+            juce::AudioBuffer<float> block(2, 512);
+            std::vector<float> out;
+            double phase = 0.0;
+            for (int b = 0; b < at(24.0) / 512; ++b)
+            {
+                const bool sounding = b * 512 < at(3.0);
+                for (int i = 0; i < 512; ++i)
+                {
+                    const float v = sounding ? level * static_cast<float>(std::sin(phase)) : 0.0f;
+                    phase += 2.0 * juce::MathConstants<double>::pi * 220.0 / kRate;
+                    block.setSample(0, i, v);
+                    block.setSample(1, i, v);
+                }
+                slot.process(block, InsertSettings::of(insertType::reverb, { { 0, 1.0f }, { 1, 0.0f }, { 2, 1.0f }, { 6, shimmer } }), {});
+                out.insert(out.end(), block.getReadPointer(0), block.getReadPointer(0) + 512);
+            }
+            return out;
+        };
+        const auto peak = [](const std::vector<float>& x, double from, double to)
+        {
+            double p = 1.0e-12;
+            for (std::size_t i = ix(from); i < std::min(ix(to), x.size()); ++i)
+                p = std::max(p, std::abs(static_cast<double>(x[i])));
+            return juce::Decibels::gainToDecibels(p, -240.0);
+        };
+        // the late fall in dB a second: a line through each second's peak from 8 to 23 s
+        const auto fall = [&](const std::vector<float>& x)
+        {
+            double st = 0.0, sp = 0.0, stt = 0.0, stp = 0.0;
+            int n = 0;
+            for (double t = 8.0; t < 23.0; t += 1.0, ++n)
+            {
+                const double p = peak(x, t, t + 1.0);
+                st += t; sp += p; stt += t * t; stp += t * p;
+            }
+            return -(n * stp - st * sp) / (n * stt - st * st);
+        };
+        for (const float level : { 0.03f, 0.3f })
+        {
+            const auto shimmer = render(1.0f, level), plain = render(0.0f, level);
+            const double held = peak(shimmer, 0.5, 3.0), after10 = peak(shimmer, 13.0, 14.0), rate = fall(shimmer), plainRate = fall(plain);
+            const juce::String what = "a sine at " + juce::String(juce::Decibels::gainToDecibels(level), 1) + " dBFS";
+            logMessage("Size 1, Damping 0, Shimmer 1, " + what + ": held " + juce::String(held, 1) + " dBFS, 10 s after the key-up "
+                       + juce::String(after10, 1) + "; falling " + juce::String(rate, 2) + " dB a second, the plate without shimmer "
+                       + juce::String(plainRate, 2));
+            expectLessThan(after10, held, what + ", 10 s after the key-up");
+            expectGreaterThan(rate, plainRate / 3.0, what + ", the tail's fall");
+        }
+    }
+};
+
+static V3NoClickValueTests v3NoClickValueTests;

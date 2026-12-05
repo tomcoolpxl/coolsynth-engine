@@ -147,19 +147,25 @@ namespace coolsynth::synth::v3
             // oscillators through whatever the cutoff (a Minimoog's faint sizzle under a closed filter), so the
             // top of a note never falls as far as the filter alone would take it.
             const float leakGain = juce::jlimit(0.0f, 0.25f, params.p[leak]);
+            // Bass and Leak move across the sub-block from the last one's (M1): held, a route stepped them at 3 kHz.
+            const SubBlockRamp bassRamp = valueRamp(params, bass, numSamples), leakRamp = valueRamp(params, leak, numSamples);
+            const bool bassMoving = lowpass && bassRamp.step != 0.0f, leakMoving = leakRamp.step != 0.0f;
 
 #if COOLSYNTH_LADDER_SSE
             // Both channels at once: lane 0 left, lane 1 right.
             Lanes lanes = load();
             const __m128 driveGainV = _mm_set1_ps(driveGain);
-            const __m128 leakV = _mm_set1_ps(leakGain);
+            __m128 leakV = _mm_set1_ps(leakGain);
             alignas(16) float out[4] {};
             for (int i = 0; i < numSamples; ++i)
             {
                 gRamp += gStep;
                 g = modulator != nullptr ? std::min(maxG, gRamp * std::exp2(shake * modulator[i])) : gRamp;
                 k += kStep;
-                const float inputGain = (1.0f + bassAmount * k) * driveNormalise;
+                const float bassNow = bassMoving ? juce::jlimit(0.0f, 1.0f, bassRamp.at(i)) : bassAmount;
+                if (leakMoving)
+                    leakV = _mm_set1_ps(juce::jlimit(0.0f, 0.25f, leakRamp.at(i)));
+                const float inputGain = (1.0f + bassNow * k) * driveNormalise;
                 const float floor = kNoiseFloor * nextNoise();
                 const __m128 in = _mm_set_ps(0.0f, 0.0f, rightSamples[i], leftSamples[i]);
                 const __m128 x = _mm_add_ps(_mm_mul_ps(fastTanh4(_mm_mul_ps(in, driveGainV)), _mm_set1_ps(inputGain)), _mm_set1_ps(floor));
@@ -174,11 +180,13 @@ namespace coolsynth::synth::v3
                 gRamp += gStep;
                 g = modulator != nullptr ? std::min(maxG, gRamp * std::exp2(shake * modulator[i])) : gRamp;
                 k += kStep;
-                const float inputGain = (1.0f + bassAmount * k) * driveNormalise;
+                const float bassNow = bassMoving ? juce::jlimit(0.0f, 1.0f, bassRamp.at(i)) : bassAmount;
+                const float leakNow = leakMoving ? juce::jlimit(0.0f, 0.25f, leakRamp.at(i)) : leakGain;
+                const float inputGain = (1.0f + bassNow * k) * driveNormalise;
                 const float floor = kNoiseFloor * nextNoise();
                 const float inLeft = leftSamples[i], inRight = rightSamples[i];
-                leftSamples[i] = tick(left, dsp::fastTanh(inLeft * driveGain) * inputGain + floor, tap) + leakGain * inLeft;
-                rightSamples[i] = tick(right, dsp::fastTanh(inRight * driveGain) * inputGain + floor, tap) + leakGain * inRight;
+                leftSamples[i] = tick(left, dsp::fastTanh(inLeft * driveGain) * inputGain + floor, tap) + leakNow * inLeft;
+                rightSamples[i] = tick(right, dsp::fastTanh(inRight * driveGain) * inputGain + floor, tap) + leakNow * inRight;
             }
 #endif
 

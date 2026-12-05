@@ -98,8 +98,18 @@ namespace coolsynth::synth::v3
             {
                 fadingOut = true; // the room is rebuilt at this size once it has faded out
             }
+            // A change of Damping moves the filters and the level across the block from the last block's values: set
+            // at once, the wet level and the reflections' filter stepped (C15).
+            bool dampingMoving = false;
             if (std::abs(damping - activeDamping) > 1.0e-4f)
+            {
+                gainFrom = lineGain;
+                dampFrom = lineDamp;
+                tapFrom = tapCoefficient;
+                wetFrom = wetGain;
                 setDamping(damping);
+                dampingMoving = true;
+            }
 
             const float mixTarget = std::clamp(settings.mix, 0.0f, 1.0f);
             const float widthTarget = std::clamp(settings.width, 0.0f, 1.0f);
@@ -138,8 +148,10 @@ namespace coolsynth::synth::v3
                     earlyRight += tapGain[1][static_cast<std::size_t>(t)] * earlyLine[static_cast<std::size_t>(at)];
                 }
                 earlyWrite = (earlyWrite + 1) % earlyLength;
-                tapState[0] = (1.0f - tapCoefficient) * earlyLeft + tapCoefficient * tapState[0];
-                tapState[1] = (1.0f - tapCoefficient) * earlyRight + tapCoefficient * tapState[1];
+                const float t = dampingMoving ? static_cast<float>(s + 1) / static_cast<float>(numSamples) : 1.0f;
+                const float tap = dampingMoving ? tapFrom + (tapCoefficient - tapFrom) * t : tapCoefficient;
+                tapState[0] = (1.0f - tap) * earlyLeft + tap * tapState[0];
+                tapState[1] = (1.0f - tap) * earlyRight + tap * tapState[1];
                 earlyLeft = tapState[0];
                 earlyRight = tapState[1];
 
@@ -149,7 +161,9 @@ namespace coolsynth::synth::v3
                 for (int j = 0; j < lineCount; ++j)
                 {
                     const auto index = static_cast<std::size_t>(j);
-                    float v = lineGain[index] * lines[index][static_cast<std::size_t>(heads[index])] + lineDamp[index] * lowPassed[index];
+                    const float g = dampingMoving ? gainFrom[index] + (lineGain[index] - gainFrom[index]) * t : lineGain[index];
+                    const float d = dampingMoving ? dampFrom[index] + (lineDamp[index] - dampFrom[index]) * t : lineDamp[index];
+                    float v = g * lines[index][static_cast<std::size_t>(heads[index])] + d * lowPassed[index];
                     if (std::abs(v) < 1.0e-18f)
                         v = 0.0f;
                     lowPassed[index] = v;
@@ -166,8 +180,9 @@ namespace coolsynth::synth::v3
                     heads[index] = (heads[index] + 1) % lineLength[index];
                 }
 
-                float wetLeft = wetGain * (earlyLeft + 0.25f * lateLeft);
-                float wetRight = wetGain * (earlyRight + 0.25f * lateRight);
+                const float wet = dampingMoving ? wetFrom + (wetGain - wetFrom) * t : wetGain;
+                float wetLeft = wet * (earlyLeft + 0.25f * lateLeft);
+                float wetRight = wet * (earlyRight + 0.25f * lateRight);
                 const float mid = 0.5f * (wetLeft + wetRight), side = 0.5f * (wetLeft - wetRight) * width;
                 wetLeft = (mid + side) * fade;
                 wetRight = (mid - side) * fade;
@@ -188,6 +203,7 @@ namespace coolsynth::synth::v3
                         heads.fill(0);
                         tapState = { 0.0f, 0.0f };
                         configure(size, damping); // the reflections' line keeps the part's sound: the new room has something to answer
+                        dampingMoving = false;    // silent here: the rebuilt room takes its own values
                     }
                 }
                 else if (fade < 1.0f)
@@ -312,6 +328,8 @@ namespace coolsynth::synth::v3
         std::array<std::array<float, tapCount>, 2> tapGain {};
         std::array<float, 2> tapState { 0.0f, 0.0f };
         float tapCoefficient = 0.0f;
+        std::array<float, lineCount> gainFrom {}, dampFrom {};
+        float tapFrom = 0.0f, wetFrom = 1.0f;
         int earlyWrite = 0;
         float activeSize = 0.4f, activeDamping = 0.5f;
         double activeSeconds = 0.3;

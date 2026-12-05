@@ -39,6 +39,7 @@ namespace coolsynth::synth
         }
         wetMixSmoothed.setCurrentAndTargetValue(0.0f);
         wasAudible = false;
+        depthRamp.reset();
     }
 
     void Phaser::process(juce::AudioBuffer<float>& buffer, const PhaserParametersV2& parameters) noexcept
@@ -48,7 +49,7 @@ namespace coolsynth::synth
 
         const float depth = juce::jlimit(0.0f, 1.0f, parameters.depth);
 
-        if (! parameters.enabled || depth <= 0.0f)
+        if (! parameters.enabled)
         {
             if (wasAudible)
                 reset();
@@ -57,9 +58,19 @@ namespace coolsynth::synth
             return;
         }
 
+        // A depth of 0 fades the wet out; the phaser is reset once it rests there and comes back from 0. Cut on
+        // the raw depth, it stepped (C12).
         const float targetWetMix = depth * maxWetMix;
         wetMixSmoothed.setTargetValue(targetWetMix);
+        if (wetMixSmoothed.getCurrentValue() <= 0.0f && ! wetMixSmoothed.isSmoothing())
+        {
+            if (wasAudible)
+                reset();
+            wasAudible = false;
+            return;
+        }
 
+        depthRamp.begin(depth, buffer.getNumSamples());
         const float rateHz = juce::jlimit(0.05f, 8.0f, parameters.rateHz);
         const float lfoIncrement = rateHz / static_cast<float>(sampleRate);
 
@@ -92,7 +103,7 @@ namespace coolsynth::synth
 
                 // LFO drives the notch frequency on a log scale, scaled by depth so a
                 // small depth produces a tight sweep rather than a full top-to-bottom one.
-                const float logF = logMin + (logMax - logMin) * (0.5f + 0.5f * lfo * depth);
+                const float logF = logMin + (logMax - logMin) * (0.5f + 0.5f * lfo * depthRamp.at(i));
                 const float f0 = std::exp(logF);
                 const float w = std::tan(pi * f0 * invSampleRate);
                 const float d = (1.0f - w) / (1.0f + w);

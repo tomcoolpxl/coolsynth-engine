@@ -58,11 +58,14 @@ namespace coolsynth::synth
 
         constexpr double kFxSmoothRampSeconds = 0.004;
         driveMixSmoothed.reset(sampleRate, kFxSmoothRampSeconds);
+        driveAmountSmoothed.reset(sampleRate, kFxSmoothRampSeconds);
         chorusMixSmoothed.reset(sampleRate, kFxSmoothRampSeconds);
         reverbMixSmoothed.reset(sampleRate, kFxSmoothRampSeconds);
 
         dryBuffer.setSize(juce::jmax(1, outputChannelCount), samplesPerBlock, false, true, true);
         mixRampScratch.resize(static_cast<size_t>(samplesPerBlock));
+        drivePreGainScratch.resize(static_cast<size_t>(samplesPerBlock));
+        driveToneScratch.resize(static_cast<size_t>(samplesPerBlock));
 
         reset();
         prepared = true;
@@ -78,9 +81,13 @@ namespace coolsynth::synth
         reverb.reset();
         phaser.reset();
         compressor.reset();
+        pump.reset();
         resetDrive();
         chorusWasAudible = false;
         delayWasAudible = false;
+        delayFresh = true;
+        chorusInputGain = 1.0f;
+        chorusRestPrimed = false;
         reverbWasAudible = false;
     }
 
@@ -93,6 +100,7 @@ namespace coolsynth::synth
         for (auto& decimator : driveDecimators)
             decimator.reset();
         std::fill(driveToneStates.begin(), driveToneStates.end(), 0.0f);
+        driveAmountPrimed = false;
     }
 
     void GlobalFxRack::clear() noexcept
@@ -106,8 +114,12 @@ namespace coolsynth::synth
         reverb.reset();
         phaser.reset();
         compressor.reset();
+        pump.reset();
         chorusWasAudible = false;
         delayWasAudible = false;
+        delayFresh = true;
+        chorusInputGain = 1.0f;
+        chorusRestPrimed = false;
         reverbWasAudible = false;
         // The mixes as prepare leaves them, and the delay starting at its settings, not gliding from the time it was
         // left at: a cleared rack plays as a fresh one (D222).
@@ -180,16 +192,24 @@ namespace coolsynth::synth
         eq.process(buffer, extra.eq);
         pump.process(buffer, extra.pump); // last: it ducks everything, tails included
 
-        // Ultimate host-safety net: catch any stray NaNs or Infinities
+        // Ultimate host-safety net: catch any stray NaNs or Infinities. One that came out of an effect sits in its
+        // lines or filters and would come back every echo, or for good: the rack is cleared, its effects sounding
+        // again from the next block (audit L12; the slot's own guard never sees what is zeroed here).
+        bool broken = false;
         for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
         {
             auto* data = buffer.getWritePointer(ch);
             for (int i = 0; i < buffer.getNumSamples(); ++i)
             {
                 if (! std::isfinite(data[i]))
+                {
                     data[i] = 0.0f;
+                    broken = true;
+                }
             }
         }
+        if (broken)
+            clear();
     }
 
     double GlobalFxRack::estimateTailLengthSeconds(const DelayParametersV2& delayParameters,
@@ -231,20 +251,40 @@ namespace coolsynth::synth
             return;
         }
 
+        // It runs at a mix of 0 too: dry and wet share the 2x filters, whose delay depends on the frequency, so
+        // skipping them at 0 shifted the signal and restarted stale filters as the mix reached or left it (C12).
         driveMixSmoothed.setTargetValue(clampUnit(parameters.mix));
-        if (driveMixSmoothed.getCurrentValue() <= 0.0f && ! driveMixSmoothed.isSmoothing())
-            return;
+        const float amount = clampUnit(parameters.amount);
+        if (! driveAmountPrimed)
+        {
+            driveAmountSmoothed.setCurrentAndTargetValue(amount);
+            driveAmountPrimed = true;
+        }
+        else
+            driveAmountSmoothed.setTargetValue(amount);
 
-        const float preGain = computeDrivePreGain(parameters.amount);
-        const float normalizer = std::tanh(preGain);
         const auto numChannels = juce::jmin(buffer.getNumChannels(), static_cast<int>(driveUpsamplers.size()));
         const auto numSamples = buffer.getNumSamples();
 
         // Tone: the shaped signal runs through a one-pole low-pass that closes from 20 kHz
         // at zero drive to 8 kHz at full drive, so heavy settings stay thick rather than fizzy.
-        const float toneCutoffHz = 20000.0f - 12000.0f * clampUnit(parameters.amount);
-        const float toneCoefficient = 1.0f - std::exp(-2.0f * juce::MathConstants<float>::pi * toneCutoffHz
-                                                      / static_cast<float>(currentSampleRate * 2.0));
+        const auto toneOf = [this](float a) noexcept
+        {
+            const float toneCutoffHz = 20000.0f - 12000.0f * a;
+            return 1.0f - std::exp(-2.0f * juce::MathConstants<float>::pi * toneCutoffHz / static_cast<float>(currentSampleRate * 2.0));
+        };
+        // The amount moves per sample while a route or a knob moves it (C15): held for a block it stepped the gain.
+        const bool amountMoving = driveAmountSmoothed.isSmoothing();
+        const float preGain = computeDrivePreGain(amount);
+        const float normalizer = std::tanh(preGain);
+        const float toneCoefficient = toneOf(amount);
+        if (amountMoving)
+            for (int i = 0; i < numSamples; ++i)
+            {
+                const float a = driveAmountSmoothed.getNextValue();
+                drivePreGainScratch[static_cast<size_t>(i)] = computeDrivePreGain(a);
+                driveToneScratch[static_cast<size_t>(i)] = toneOf(a);
+            }
 
         // Build the per-sample mix ramp once; apply the same ramp to all channels
         for (int i = 0; i < numSamples; ++i)
@@ -267,9 +307,12 @@ namespace coolsynth::synth
                 float second = 0.0f;
                 upsampler.process(samples[sample], first, second);
 
-                tone += (applyDriveShape(first, preGain, normalizer) - tone) * toneCoefficient;
+                const float gainNow = amountMoving ? drivePreGainScratch[static_cast<size_t>(sample)] : preGain;
+                const float normalizerNow = amountMoving ? std::tanh(gainNow) : normalizer;
+                const float toneNow = amountMoving ? driveToneScratch[static_cast<size_t>(sample)] : toneCoefficient;
+                tone += (applyDriveShape(first, gainNow, normalizerNow) - tone) * toneNow;
                 const float mixedFirst = first + (tone - first) * mix;
-                tone += (applyDriveShape(second, preGain, normalizer) - tone) * toneCoefficient;
+                tone += (applyDriveShape(second, gainNow, normalizerNow) - tone) * toneNow;
                 const float mixedSecond = second + (tone - second) * mix;
 
                 samples[sample] = decimator.process(mixedFirst, mixedSecond);
@@ -281,7 +324,7 @@ namespace coolsynth::synth
                                      const ChorusParametersV2& parameters) noexcept
     {
         // When explicitly disabled, snap immediately (no ramp) so the tail clears in one block
-        if (! parameters.enabled || parameters.depth <= 0.0f)
+        if (! parameters.enabled)
         {
             if (chorusWasAudible)
                 chorus.reset();
@@ -290,6 +333,16 @@ namespace coolsynth::synth
             return;
         }
 
+        // A depth of 0 is the dry sound, as it always was; cut at once, it stepped (C12). The chorus fades out to it over
+        // 20 ms, a raised cosine, as its own depth glides to 0, and back in from it; it runs on underneath, so it comes
+        // back with its line full of the sound as it is. A linear 4 ms fade of the 5 ms delay against the dry sound
+        // was still heard.
+        const float restTarget = parameters.depth > 0.0f ? 1.0f : 0.0f;
+        if (! chorusRestPrimed)
+        {
+            chorusRest = restTarget;
+            chorusRestPrimed = true;
+        }
         chorusMixSmoothed.setTargetValue(clampUnit(parameters.mix));
 
         const bool audible = chorusMixSmoothed.getCurrentValue() > 0.0f || chorusMixSmoothed.isSmoothing();
@@ -299,6 +352,7 @@ namespace coolsynth::synth
             if (chorusWasAudible)
                 chorus.reset();
             chorusWasAudible = false;
+            chorusInputGain = 0.0f; // coming back, its empty line takes the input rising, or the sound's front steps in
             return;
         }
 
@@ -315,17 +369,43 @@ namespace coolsynth::synth
         {
             auto* left = buffer.getWritePointer(0);
             auto* right = numChannels > 1 ? buffer.getWritePointer(1) : left;
+            // Back from a rest, the input rises into the emptied line over 10 ms (C12).
+            if (chorusInputGain < 1.0f)
+            {
+                const float step = static_cast<float>(1.0 / (0.01 * currentSampleRate));
+                for (int i = 0; i < numSamples; ++i)
+                {
+                    chorusInputGain = std::min(1.0f, chorusInputGain + step);
+                    left[i] *= chorusInputGain;
+                    if (right != left)
+                        right[i] *= chorusInputGain;
+                }
+            }
             chorus.process(left, right, numSamples);  // full wet; blended with the smoothed mix below
         }
 
-        // Build per-sample mix ramp once, apply to all channels
+        // Build per-sample mix ramp once, apply to all channels; the depth's rest fade with it.
+        const bool resting = chorusRest <= 0.0f && restTarget <= 0.0f;
+        const float restStep = static_cast<float>(1.0 / (0.02 * currentSampleRate));
         for (int i = 0; i < numSamples; ++i)
-            mixRampScratch[static_cast<size_t>(i)] = chorusMixSmoothed.getNextValue();
+        {
+            float mix = chorusMixSmoothed.getNextValue();
+            if (chorusRest != restTarget)
+                chorusRest = restTarget > chorusRest ? std::min(restTarget, chorusRest + restStep) : std::max(restTarget, chorusRest - restStep);
+            if (chorusRest < 1.0f)
+                mix *= 0.5f - 0.5f * std::cos(juce::MathConstants<float>::pi * chorusRest);
+            mixRampScratch[static_cast<size_t>(i)] = mix;
+        }
 
         for (int ch = 0; ch < numChannels; ++ch)
         {
             auto* wet = buffer.getWritePointer(ch);
             const auto* dry = dryBuffer.getReadPointer(ch);
+            if (resting)
+            {
+                std::copy(dry, dry + numSamples, wet); // the dry sound, as it is
+                continue;
+            }
             for (int i = 0; i < numSamples; ++i)
                 wet[i] = dry[i] + (wet[i] - dry[i]) * mixRampScratch[static_cast<size_t>(i)];
         }
@@ -336,21 +416,37 @@ namespace coolsynth::synth
     void GlobalFxRack::processDelay(juce::AudioBuffer<float>& buffer,
                                     const DelayParametersV2& parameters) noexcept
     {
-        const bool audible = hasAudibleDelayTail(parameters);
-
-        if (! audible)
+        if (! parameters.enabled)
         {
             if (delayWasAudible)
                 delay.clear();
-
             delayWasAudible = false;
+            delayFresh = true;
+            return;
+        }
+
+        // A mix taken to 0 runs until its smoothed mix rests there, then the lines are cleared; coming back, the mix
+        // rises from 0. Cleared on the raw mix while the mix still sounded, and snapped back by rearm, it stepped in
+        // every echo (C12). Only a fresh delay starts at its settings.
+        if (parameters.mix <= 0.0f && (! delayWasAudible || delay.mixAtRest()))
+        {
+            if (delayWasAudible)
+                delay.clear();
+            delayWasAudible = false;
+            delayFresh = false;
             return;
         }
 
         if (! delayWasAudible)
-            delay.rearm(); // switched on: start at the settings, not where the time was left
+        {
+            if (delayFresh)
+                delay.rearm(); // switched on: start at the settings, not where the time was left
+            else
+                delay.rearmFromRest();
+        }
         delay.process(buffer, parameters);
         delayWasAudible = true;
+        delayFresh = false;
     }
 
     void GlobalFxRack::processReverb(juce::AudioBuffer<float>& buffer,

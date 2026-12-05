@@ -22,7 +22,8 @@ namespace coolsynth::synth
      * modulation depth, and Shimmer: the tank's output, band-limited, shifted
      * an octave up by a two-head delay-line shifter and soft-limited, fed back
      * into the tank's input. Inside the loop every pass climbs another octave,
-     * as on Eventide's shimmer; the tank's own decay keeps it from running away.
+     * as on Eventide's shimmer; the tank's own decay, and near the longest
+     * sizes a ceiling on the feed (shimmerCeiling), keep it from running away.
      */
     class PlateReverb final
     {
@@ -51,7 +52,7 @@ namespace coolsynth::synth
             leftModulatedLength = 672.0f * lengthScale;
             rightModulatedLength = 908.0f * lengthScale;
             maxExcursion = static_cast<float>(kMaxExcursion) * lengthScale;
-            excursion = maxExcursion * 2.0f * modulation;
+            excursion = excursionTarget = maxExcursion * 2.0f * modulation;
             modulationIncrement = static_cast<float>(kModulationRateHz / currentSampleRate);
 
             preDelayLine.assign(static_cast<size_t>(std::ceil(kMaxPreDelaySeconds * currentSampleRate)) + 4, 0.0f);
@@ -88,7 +89,7 @@ namespace coolsynth::synth
         void setModulation(float amount) noexcept
         {
             modulation = std::clamp(amount, 0.0f, 1.0f);
-            excursion = maxExcursion * 2.0f * modulation;
+            excursionTarget = maxExcursion * 2.0f * modulation; // glides, as Size does: set at once it stepped the tank (C15)
         }
 
         /** 0 (a plain plate) .. 1: how much octave-up signal returns into the tank. */
@@ -102,10 +103,10 @@ namespace coolsynth::synth
                 line->clear();
 
             std::fill(preDelayLine.begin(), preDelayLine.end(), 0.0f);
-            std::fill(shifterLine.begin(), shifterLine.end(), 0.0f);
-            preDelayWrite = shifterWrite = 0;
-            shifterPhase = 0.0f;
-            shimmerFeed = shimmerLowA = shimmerLowB = shimmerHighState = 0.0f;
+            preDelayWrite = 0;
+            clearShifter();
+            shimmerFeed = 0.0f;
+            shimmerRunning = false;
             lowCutState = lowCutPrevious = 0.0f;
             bandwidthState = 0.0f;
             leftDampingState = 0.0f;
@@ -145,6 +146,7 @@ namespace coolsynth::synth
             {
                 decay = decayTarget;
                 damping = dampingTarget;
+                excursion = excursionTarget;
                 preDelayCurrent = preDelayTarget;
                 snapNext = false;
             }
@@ -153,6 +155,7 @@ namespace coolsynth::synth
                 float input = 0.5f * (left[i] + right[i]);
                 decay += (decayTarget - decay) * glide;
                 damping += (dampingTarget - damping) * glide;
+                excursion += (excursionTarget - excursion) * glide;
 
                 // Pre-delay, then the input high-pass. The line is always written and read between two samples, so the
                 // delay can glide and passes 0 without a jump.
@@ -241,11 +244,48 @@ namespace coolsynth::synth
                 left[i] = outL;
                 right[i] = outR;
 
-                shimmerFeed = shimmer > 0.0f ? shimmer * kShimmerGain * shiftUp(0.5f * (outL + outR)) : 0.0f;
+                if (shimmer > 0.0f)
+                {
+                    // Coming up from 0 the shifter starts empty: it held what it last shifted, and replayed it.
+                    if (! shimmerRunning)
+                        clearShifter();
+                    shimmerRunning = true;
+                    shimmerFeed = std::min(shimmer, shimmerCeiling(decay, damping)) * kShimmerGain * shiftUp(0.5f * (outL + outR));
+                }
+                else
+                {
+                    shimmerFeed = 0.0f;
+                    shimmerRunning = false;
+                }
             }
         }
 
     private:
+        /** The shifter and its band filters silent. */
+        void clearShifter() noexcept
+        {
+            std::fill(shifterLine.begin(), shifterLine.end(), 0.0f);
+            shifterWrite = 0;
+            shifterPhase = 0.0f;
+            shimmerLowA = shimmerLowB = shimmerHighState = 0.0f;
+        }
+
+        /**
+            The most shimmer the tank takes at its smoothed decay and damping coefficient (D432's sweep): shimmer
+            feeds the tail, and near Size 1 with little damping the loop's gain reached one and the tail grew to
+            full scale and stayed. Under the ceiling the tail always falls: on the sweep's two-note sound at least
+            half as fast as the plain plate's at the same Size (its T60 at most about twice as long), on a lone low
+            sine, the hardest case measured, at about 0.4 of it. 1 - decay times a factor from 9 (Damping 0) to 12
+            (Damping 0.25 and over), from a grid of Size 0.9 to 1, Damping 0 to 0.5 and Shimmer 0 to 1
+            (`build/click-fixes/shimgrid.py`). Every bank setting, macros at full included, is under it (Octave
+            Wake's 0.8 at Size 0.95, Damping 0.3 against 1.03), and up to Size 0.9 it is over 1 at any damping.
+        */
+        [[nodiscard]] static float shimmerCeiling(float decayNow, float dampingNow) noexcept
+        {
+            const float factor = 9.0f + 3.0f * std::clamp((dampingNow - 0.05f) / 0.25f, 0.0f, 1.0f);
+            return (1.0f - decayNow) * factor;
+        }
+
         /**
             One sample through the octave-up shifter: band-limited first (so the doubled signal stays
             below Nyquist and the low end does not pile up), then two heads reading a short window at
@@ -386,7 +426,7 @@ namespace coolsynth::synth
         float lengthScale = 1.0f;
         float leftModulatedLength = 672.0f;
         float rightModulatedLength = 908.0f;
-        float excursion = 16.0f;
+        float excursion = 16.0f, excursionTarget = 16.0f;
         float modulationPhase = 0.0f;
         float modulationIncrement = 0.0f;
         float bandwidthState = 0.0f;
@@ -408,6 +448,7 @@ namespace coolsynth::synth
         int preDelayWrite = 0, preDelaySamples = 0, shifterWrite = 0, shifterLength = 2048;
         float preDelayMs = 0.0f, lowCutHz = 20.0f, lowCutCoefficient = 1.0f, lowCutState = 0.0f, lowCutPrevious = 0.0f;
         float shimmer = 0.0f, shimmerFeed = 0.0f, shifterPhase = 0.0f;
+        bool shimmerRunning = false; // shimmer above 0 last sample: its shifter holds what it shifted
         float shimmerLowPassCoefficient = 0.5f, shimmerHighPassCoefficient = 0.02f;
         float shimmerLowA = 0.0f, shimmerLowB = 0.0f, shimmerHighState = 0.0f;
     };

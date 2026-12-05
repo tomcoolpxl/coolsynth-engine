@@ -352,7 +352,6 @@ namespace coolsynth::synth::v3
 
             if (input.signal != nullptr && (params.combine == Combine::ring || params.combine == Combine::am))
             {
-                const float amount = juce::jlimit(0.0f, 1.0f, params.combineAmount);
                 // The amount ramps across the sub-block from the last one's (audit L3, combineAmountRamp).
                 const SubBlockRamp amountRamp = combineAmountRamp(params, blockSamples);
                 const float amountNow = amountRamp.at(s);
@@ -412,8 +411,7 @@ namespace coolsynth::synth::v3
                 loopHeld = { true, newFrom, newTo, newFade };
             double loopFrom = loopHeld.from, loopTo = loopHeld.to, loopFrames = loopTo - loopFrom, fadeFrames = loopHeld.fade;
 
-            const float panAngle = (juce::jlimit(-1.0f, 1.0f, params.pan) + 1.0f) * 0.25f * juce::MathConstants<float>::pi;
-            const float gainLeft = std::cos(panAngle), gainRight = std::sin(panAngle);
+            const PanRamp panRamp(params, numSamples); // the pan moves across the sub-block (M1)
 
             auto read = [&](double at) noexcept
             {
@@ -479,7 +477,7 @@ namespace coolsynth::synth::v3
                             finished = true;
                     }
                 }
-                emit(left, right, s, value * gainLeft, value * gainRight, value, params);
+                emit(left, right, s, value * panRamp.leftAt(s), value * panRamp.rightAt(s), value, params);
             }
             if (! capturing)
                 lastGenerated = which;
@@ -505,8 +503,7 @@ namespace coolsynth::synth::v3
             if (zone != nullptr)
             {
                 const double hz = std::max(1.0, static_cast<double>(params.frequencyHz));
-                const float pan = juce::jlimit(-1.0f, 1.0f, params.pan);
-                const float gainLeft = velocityLevel * (pan > 0.0f ? 1.0f - pan : 1.0f), gainRight = velocityLevel * (pan < 0.0f ? 1.0f + pan : 1.0f);
+                const auto [gainLeft, gainRight] = balanceRamps(params.pan, params.pan, frames);
                 switch (zone->format)
                 {
                     case SampleFormat::int16:
@@ -639,10 +636,8 @@ namespace coolsynth::synth::v3
                 finished = true;
             }
 
-            // A balance, not a pan: the recording is stereo already.
-            const float pan = juce::jlimit(-1.0f, 1.0f, params.pan);
-            // The instrument's own dynamics: its recordings are levelled for a square law of velocity (an organ's for none).
-            const float gainLeft = velocityLevel * (pan > 0.0f ? 1.0f - pan : 1.0f), gainRight = velocityLevel * (pan < 0.0f ? 1.0f + pan : 1.0f);
+            // A balance, not a pan: the recording is stereo already. It moves across the sub-block from the last one's (M1).
+            const auto [gainLeft, gainRight] = balanceRamps(params.pan, params.previous != nullptr ? params.previous->pan : params.pan, numSamples);
 
             if (finished || zone == nullptr)
             {
@@ -703,9 +698,22 @@ namespace coolsynth::synth::v3
                 style->users.fetch_add(1, std::memory_order_acq_rel);
         }
 
+        /** A recording's balance, as its two gains across `numSamples` from the pan `before` to `now`; with the instrument's
+            own dynamics: its recordings are levelled for a square law of velocity (an organ's for none). */
+        [[nodiscard]] std::pair<SubBlockRamp, SubBlockRamp> balanceRamps(float now, float before, int numSamples) const noexcept
+        {
+            const auto gains = [this](float pan)
+            {
+                pan = juce::jlimit(-1.0f, 1.0f, pan);
+                return std::pair<float, float> { velocityLevel * (pan > 0.0f ? 1.0f - pan : 1.0f), velocityLevel * (pan < 0.0f ? 1.0f + pan : 1.0f) };
+            };
+            const auto a = gains(now), b = before == now ? a : gains(before);
+            return { SubBlockRamp(a.first, b.first, numSamples), SubBlockRamp(a.second, b.second, numSamples) };
+        }
+
         template <typename Numbers>
         void renderZone(float* left, float* right, int numSamples, const SlotParams& params, double hz,
-                        float gainLeft, float gainRight, const Numbers& numbers) noexcept
+                        const SubBlockRamp& gainLeft, const SubBlockRamp& gainRight, const Numbers& numbers) noexcept
         {
             // The pitch the recording sounds at: its note, and the cents the manifest says it is off it. A slice sounds at
             // its own speed on every key: only what moves the note's pitch (octave, fine, bend, glide, modulation) moves it.
@@ -797,7 +805,7 @@ namespace coolsynth::synth::v3
                             finished = true;
                     }
                 }
-                emit(left, right, s, valueLeft * gainLeft, valueRight * gainRight, 0.5f * velocityLevel * (valueLeft + valueRight), params);
+                emit(left, right, s, valueLeft * gainLeft.at(s), valueRight * gainRight.at(s), 0.5f * velocityLevel * (valueLeft + valueRight), params);
             }
         }
 

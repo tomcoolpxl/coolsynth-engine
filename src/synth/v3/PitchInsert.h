@@ -446,8 +446,9 @@ namespace coolsynth::synth::v3
                     std::exp2((semitones + (cents - spread) * 0.01f) * (1.0f / 12.0f)),
                     std::exp2((semitones + (cents + spread) * 0.01f) * (1.0f / 12.0f))
                 };
-                if ((s & 31) == 0)
-                    updateFilters(ratio);
+                // Every sample (it does nothing while the ratio rests): every 32nd sample of the block, the anti-alias
+                // filter stepped at the block's rate and at a block of 1 every sample (C15).
+                updateFilters(ratio);
 
                 const std::array<float, 2> dry { left[s], right[s] };
                 if (startPending)

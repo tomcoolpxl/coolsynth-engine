@@ -8,6 +8,8 @@
 
 #include <juce_audio_basics/juce_audio_basics.h>
 
+#include "BlockRamp.h"
+
 /*
     The 5.3 effects (docs/design/IMPLEMENTATION_PLAN_V3.md: pump, EQ, flanger).
 
@@ -70,22 +72,67 @@ namespace coolsynth::synth
             return static_cast<float>(1.0 - std::clamp(static_cast<double>(depth), 0.0, 1.0) * attack * recover * recover);
         }
 
+        /** The next block starts on the designed curve. */
+        void reset() noexcept
+        {
+            primed = false;
+            gain = 1.0f;
+            depthRamp.reset();
+            releaseRamp.reset();
+        }
+
+        /**
+            The gain follows the designed curve, but moves toward it by at most the curve's own steepest step per
+            sample (the attack's depth over its 2 ms, or the recovery's start, twice the depth over the release),
+            a hair above it so the curve passes sample for sample: a host loop or locate, a division or depth change,
+            or the free beat count starting again jumped the curve and stepped the gain (audit C14).
+        */
         void process(juce::AudioBuffer<float>& buffer, const PumpParameters& p) noexcept
         {
-            if (! p.enabled || p.depth <= 0.0f || p.phasePerSample <= 0.0)
+            const bool running = p.enabled && p.depth > 0.0f && p.phasePerSample > 0.0;
+            if (! running && (! primed || gain >= 1.0f))
+            {
+                // Off, or taken to no depth once the gain is back at 1: nothing to do. Off from the start, the next
+                // run starts on its curve.
+                if (! p.enabled)
+                    reset();
                 return;
-            const double period = 1.0 / p.phasePerSample;
+            }
             const double attackSamples = 0.002 * sampleRate;
+            double steepest = lastSteepest;
+            double period = 1.0;
+            // Depth and Release move across the block from the last block's (C15).
+            depthRamp.begin(p.depth, buffer.getNumSamples());
+            releaseRamp.begin(p.release, buffer.getNumSamples());
+            if (running)
+            {
+                period = 1.0 / p.phasePerSample;
+                const double depth = std::clamp(static_cast<double>(std::max(depthRamp.from, depthRamp.last)), 0.0, 1.0);
+                const double release = std::clamp(static_cast<double>(std::min(releaseRamp.from, releaseRamp.last)), 0.02, 1.0);
+                steepest = std::max(depth / std::max(1.0, attackSamples), 2.0 * depth / (release * period));
+                steepest = steepest * 1.0001 + 1.0e-7;
+                lastSteepest = steepest;
+            }
+            const float limit = static_cast<float>(steepest);
             for (int i = 0; i < buffer.getNumSamples(); ++i)
             {
-                const float g = gainAt(p.phaseAtStart + p.phasePerSample * i, p.depth, p.release, period, attackSamples);
+                const float designed = running ? gainAt(p.phaseAtStart + p.phasePerSample * i, depthRamp.at(i), releaseRamp.at(i), period, attackSamples) : 1.0f;
+                if (! primed || std::abs(designed - gain) <= limit)
+                    gain = designed;
+                else
+                    gain += designed > gain ? limit : -limit;
+                primed = true;
                 for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
-                    buffer.setSample(ch, i, buffer.getSample(ch, i) * g);
+                    buffer.setSample(ch, i, buffer.getSample(ch, i) * gain);
             }
         }
 
     private:
         double sampleRate = 48000.0;
+        float gain = 1.0f;
+        double lastSteepest = 1.0e-3;
+        bool primed = false;
+        BlockRamp depthRamp, releaseRamp;
     };
 
     class MasterEq final
@@ -102,22 +149,41 @@ namespace coolsynth::synth
         {
             for (auto& s : states)
                 s = {};
+            lowRamp.reset();
+            tiltRamp.reset();
+            highRamp.reset();
         }
 
         void process(juce::AudioBuffer<float>& buffer, const EqParameters& p) noexcept
         {
             if (! p.enabled)
                 return;
+            const int channels = std::min(buffer.getNumChannels(), static_cast<int>(states.size()));
+            const int numSamples = buffer.getNumSamples();
+            // The gains move across the block from the last block's, the shelves worked out again each sample while
+            // they move (C15): set once a route's piece, they stepped the filters.
+            lowRamp.begin(std::clamp(p.lowDb, -12.0f, 12.0f), numSamples);
+            tiltRamp.begin(std::clamp(p.tiltDb, -6.0f, 6.0f), numSamples);
+            highRamp.begin(std::clamp(p.highDb, -12.0f, 12.0f), numSamples);
+            if (lowRamp.moving() || tiltRamp.moving() || highRamp.moving())
+            {
+                for (int i = 0; i < numSamples; ++i)
+                {
+                    setStages(lowRamp.at(i), tiltRamp.at(i), highRamp.at(i), true);
+                    for (int ch = 0; ch < channels; ++ch)
+                    {
+                        float* x = buffer.getWritePointer(ch);
+                        x[i] = run(states[static_cast<std::size_t>(ch)], x[i]);
+                    }
+                }
+                applied = { true, 99.0f, 99.0f, 99.0f }; // worked out again at the next still block
+                return;
+            }
             if (p.lowDb != applied.lowDb || p.tiltDb != applied.tiltDb || p.highDb != applied.highDb)
             {
-                const float tilt = std::clamp(p.tiltDb, -6.0f, 6.0f);
-                stages[0] = shelf(false, 150.0, std::clamp(p.lowDb, -12.0f, 12.0f));
-                stages[1] = shelf(false, 1000.0, -0.5f * tilt);
-                stages[2] = shelf(true, 1000.0, 0.5f * tilt);
-                stages[3] = shelf(true, 6000.0, std::clamp(p.highDb, -12.0f, 12.0f));
+                setStages(std::clamp(p.lowDb, -12.0f, 12.0f), std::clamp(p.tiltDb, -6.0f, 6.0f), std::clamp(p.highDb, -12.0f, 12.0f));
                 applied = p;
             }
-            const int channels = std::min(buffer.getNumChannels(), static_cast<int>(states.size()));
             for (int ch = 0; ch < channels; ++ch)
             {
                 auto& st = states[static_cast<std::size_t>(ch)];
@@ -165,11 +231,37 @@ namespace coolsynth::synth
             float z1 = 0.0f, z2 = 0.0f;
         };
 
+        /** moving: the gains pass near 0 dB on their way, where a still EQ takes a plain wire. A moving one keeps its
+            shelves: a wire for one sample drops what the shelves hold and puts it back the next (EQ Low stepped 10 dB
+            over a block of 1 that way). */
+        void setStages(float lowDb, float tiltDb, float highDb, bool moving = false) noexcept
+        {
+            stages[0] = shelf(false, 150.0, lowDb, moving);
+            stages[1] = shelf(false, 1000.0, -0.5f * tiltDb, moving);
+            stages[2] = shelf(true, 1000.0, 0.5f * tiltDb, moving);
+            stages[3] = shelf(true, 6000.0, highDb, moving);
+        }
+
+        /** One sample through the four shelves. */
+        float run(std::array<Memory, 4>& st, float v) const noexcept
+        {
+            for (std::size_t k = 0; k < stages.size(); ++k)
+            {
+                const auto& c = stages[k];
+                auto& z = st[k];
+                const float y = c.b0 * v + z.z1;
+                z.z1 = c.b1 * v - c.a1 * y + z.z2;
+                z.z2 = c.b2 * v - c.a2 * y;
+                v = y;
+            }
+            return v;
+        }
+
         /** RBJ shelf, slope 1. */
-        Coefficients shelf(bool high, double hz, float gainDb) const noexcept
+        Coefficients shelf(bool high, double hz, float gainDb, bool moving = false) const noexcept
         {
             Coefficients c;
-            if (std::abs(gainDb) < 1.0e-3f)
+            if (! moving && std::abs(gainDb) < 1.0e-3f)
                 return c;
             const double a = std::pow(10.0, gainDb / 40.0);
             const double w0 = 2.0 * juce::MathConstants<double>::pi * std::min(hz, 0.45 * sampleRate) / sampleRate;
@@ -207,6 +299,7 @@ namespace coolsynth::synth
         std::array<Coefficients, 4> stages {};
         std::vector<std::array<Memory, 4>> states;
         EqParameters applied {};
+        BlockRamp lowRamp, tiltRamp, highRamp;
     };
 
     class Flanger final
@@ -226,6 +319,9 @@ namespace coolsynth::synth
                 std::fill(l.begin(), l.end(), 0.0f);
             write = 0;
             phase = 0.0;
+            depthRamp.reset();
+            feedbackRamp.reset();
+            mixRamp.reset();
         }
 
         void process(juce::AudioBuffer<float>& buffer, const FlangerParameters& p) noexcept
@@ -235,11 +331,16 @@ namespace coolsynth::synth
             const int channels = std::min(buffer.getNumChannels(), static_cast<int>(lines.size()));
             const double step = std::clamp(static_cast<double>(p.rateHz), 0.01, 20.0) / sampleRate;
             const double minDelay = 0.0003 * sampleRate;
-            const double sweep = (0.005 - 0.0003) * sampleRate * std::clamp(static_cast<double>(p.depth), 0.0, 1.0);
-            const float fb = std::clamp(p.feedback, -0.95f, 0.95f);
-            const float wet = std::clamp(p.mix, 0.0f, 1.0f);
+            // Depth, Feedback and Mix move across the block from the last block's (C15): held for a route's piece,
+            // they stepped.
+            depthRamp.begin(std::clamp(p.depth, 0.0f, 1.0f), buffer.getNumSamples());
+            feedbackRamp.begin(std::clamp(p.feedback, -0.95f, 0.95f), buffer.getNumSamples());
+            mixRamp.begin(std::clamp(p.mix, 0.0f, 1.0f), buffer.getNumSamples());
             for (int i = 0; i < buffer.getNumSamples(); ++i)
             {
+                const double sweep = (0.005 - 0.0003) * sampleRate * static_cast<double>(depthRamp.at(i));
+                const float fb = feedbackRamp.at(i);
+                const float wet = mixRamp.at(i);
                 phase += step;
                 if (phase >= 1.0)
                     phase -= 1.0;
@@ -286,5 +387,6 @@ namespace coolsynth::synth
         int write = 0;
         double phase = 0.0;
         std::vector<std::vector<float>> lines;
+        BlockRamp depthRamp, feedbackRamp, mixRamp;
     };
 }

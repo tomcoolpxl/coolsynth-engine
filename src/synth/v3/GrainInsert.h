@@ -9,6 +9,7 @@
 #include <juce_audio_basics/juce_audio_basics.h>
 
 #include "SincKernels.h"
+#include "synth/BlockRamp.h"
 
 /*
     The granular effect on a part (decision D82): an insert that remembers the last four seconds
@@ -65,6 +66,7 @@ namespace coolsynth::synth::v3
             duckFall = static_cast<float>(1.0 - std::exp(-1.0 / (0.002 * rate)));
             duckRise = static_cast<float>(1.0 - std::exp(-1.0 / (0.060 * rate)));
             duckAhead = 0.004 * rate;
+            levelFall = static_cast<float>(1.0 - std::exp(-1.0 / (0.005 * rate)));
             clear();
         }
 
@@ -85,6 +87,10 @@ namespace coolsynth::synth::v3
             recorded = 0;
             untilNext = 0.0;
             level = 1.0f;
+            levelPrimed = false;
+            wasFrozen = false;
+            seamToMark = false;
+            mixRamp.reset();
         }
 
         [[nodiscard]] int activeGrainsForTesting() const noexcept
@@ -118,6 +124,16 @@ namespace coolsynth::synth::v3
             const float rise = static_cast<float>(1.0 - std::exp(-3.0 / sizeSamples));
             const float wetMix = static_cast<float>(mix);
             const float dry = static_cast<float>(1.0 - mix);
+            mixRamp.begin(wetMix, stereo.getNumSamples()); // Mix moves across the block from the last block's (C15)
+
+            // Frozen, the write head stops and the grains move on toward it, where the oldest sound begins: a grain
+            // that would reach it fades out first (C15). Unfrozen, the recording starts again over the oldest sound
+            // and the seam between is marked as an attack, so a grain crossing it is turned down (D106's duck).
+            if (settings.freeze && ! wasFrozen)
+                fadeGrainsReachingTheHead();
+            if (! settings.freeze && wasFrozen)
+                seamToMark = true;
+            wasFrozen = settings.freeze;
 
             float* left = stereo.getWritePointer(0);
             float* right = stereo.getWritePointer(1);
@@ -134,6 +150,11 @@ namespace coolsynth::synth::v3
                     const float jump = peak > 1.0e-3f ? std::clamp((peak / (smoothed + 1.0e-4f) - 1.2f) / 0.5f, 0.0f, 1.0f) : 0.0f;
                     auto& mark = marks[static_cast<std::size_t>(write / markHop)];
                     mark = write % markHop == 0 ? jump : std::max(mark, jump);
+                    if (seamToMark)
+                    {
+                        mark = 1.0f;
+                        seamToMark = false;
+                    }
                     write = write + 1 == length ? 0 : write + 1;
                     recorded = std::min(recorded + 1, length);
                 }
@@ -160,16 +181,32 @@ namespace coolsynth::synth::v3
                     // Down quickly as an attack comes up (it is looked for a little ahead), back slowly after it.
                     const float wanted = 1.0f - attackDuck * std::max(markAt(grain.position), markAt(grain.position + duckAhead * grain.step));
                     grain.duck += (wanted - grain.duck) * (wanted < grain.duck ? duckFall : duckRise);
-                    sumLeft += valueLeft * window * grain.duck * grain.gainLeft;
-                    sumRight += valueRight * window * grain.duck * grain.gainRight;
+                    sumLeft += valueLeft * window * grain.duck * grain.gainLeft * grain.fade;
+                    sumRight += valueRight * window * grain.duck * grain.gainRight * grain.fade;
                     grain.position += grain.step;
                     if (grain.position >= static_cast<double>(length))
                         grain.position -= static_cast<double>(length);
                     --grain.remaining;
+                    if (grain.fadeStep > 0.0f)
+                    {
+                        // a raised cosine: a straight fade's corners are heard on a bright cloud
+                        grain.fadeDone += grain.fadeStep;
+                        grain.fade = 0.5f + 0.5f * std::cos(juce::MathConstants<float>::pi * std::min(1.0f, grain.fadeDone));
+                        if (grain.fadeDone >= 1.0f)
+                            grain.remaining = 0;
+                    }
                 }
-                level = cloudLevel < level ? cloudLevel : level + (cloudLevel - level) * rise;
-                left[s] = dry * left[s] + wetMix * level * sumLeft;
-                right[s] = dry * right[s] + wetMix * level * sumRight;
+                // Down over 5 ms (at once, it stepped: C15), up only as slowly as thick grains end; a fresh cloud at once.
+                if (! levelPrimed)
+                {
+                    level = cloudLevel;
+                    levelPrimed = true;
+                }
+                else
+                    level = cloudLevel < level ? level + (cloudLevel - level) * levelFall : level + (cloudLevel - level) * rise;
+                const float wetNow = mixRamp.at(s), dryNow = mixRamp.moving() ? 1.0f - wetNow : dry;
+                left[s] = dryNow * left[s] + wetNow * level * sumLeft;
+                right[s] = dryNow * right[s] + wetNow * level * sumRight;
             }
         }
 
@@ -183,7 +220,29 @@ namespace coolsynth::synth::v3
             float windowCos = 1.0f, windowSin = 0.0f; // where the window's cosine stands
             float turnCos = 1.0f, turnSin = 0.0f;     // one sample's turn of it
             float duck = 1.0f;                        // turned down while it passes over an attack
+            float fade = 1.0f, fadeStep = 0.0f;       // a grain ended early fades out (a freeze, toward the write head)
+            float fadeDone = 0.0f;                    // how far that fade has gone, 0..1
         };
+
+        /** At a freeze: each grain that would reach the stopped write head before its end fades out over 5 ms, or
+            over the time it has left before it gets there. */
+        void fadeGrainsReachingTheHead() noexcept
+        {
+            constexpr double margin = static_cast<double>(SincKernels::points / 2 + 2);
+            const double longest = 0.005 * rate;
+            for (auto& grain : grains)
+            {
+                if (grain.remaining <= 0 || grain.fadeStep > 0.0f)
+                    continue;
+                double ahead = static_cast<double>(write) - grain.position;
+                if (ahead < 0.0)
+                    ahead += static_cast<double>(length);
+                const double reach = (ahead - margin) / std::max(1.0e-6, grain.step); // samples before it gets there
+                if (reach >= static_cast<double>(grain.remaining))
+                    continue;
+                grain.fadeStep = static_cast<float>(1.0 / std::clamp(reach, 1.0, longest));
+            }
+        }
 
         /** How much of an attack the recording holds at a frame, 0..1. */
         [[nodiscard]] float markAt(double position) const noexcept
@@ -225,6 +284,9 @@ namespace coolsynth::synth::v3
             free->total = std::max(8, static_cast<int>(sizeSamples));
             free->remaining = free->total;
             free->duck = 1.0f - attackDuck * markAt(position);
+            free->fade = 1.0f;
+            free->fadeStep = 0.0f;
+            free->fadeDone = 0.0f;
             const double turn = 2.0 * juce::MathConstants<double>::pi / static_cast<double>(free->total);
             free->windowCos = 1.0f;
             free->windowSin = 0.0f;
@@ -289,7 +351,12 @@ namespace coolsynth::synth::v3
         int write = 0;     // where the next frame is recorded
         int recorded = 0;  // how many frames back from there hold sound
         double untilNext = 0.0;
-        float level = 1.0f; // the cloud's level as it is now: down at once, up slowly
+        float level = 1.0f; // the cloud's level as it is now: down over 5 ms, up slowly
+        float levelFall = 0.004f; // the 5 ms fall's one-pole coefficient
+        bool levelPrimed = false; // a fresh cloud takes its level at once
+        bool wasFrozen = false;   // the last sample's freeze
+        bool seamToMark = false;  // the recording has just started again after a freeze: mark its first frame
+        coolsynth::synth::BlockRamp mixRamp;
         std::uint32_t seed = 0x9E3779B9u, seedStart = 0x9E3779B9u;
     };
 }

@@ -152,8 +152,7 @@ namespace coolsynth::synth::v3
             primed = true;
             setFilters();
 
-            const float panAngle = (juce::jlimit(-1.0f, 1.0f, params.pan) + 1.0f) * 0.25f * juce::MathConstants<float>::pi;
-            const float gainLeft = std::cos(panAngle), gainRight = std::sin(panAngle);
+            const PanRamp panRamp(params, numSamples); // the pan moves across the sub-block (M1)
             const float amount = juce::jlimit(0.0f, 1.0f, params.combineAmount);
             const bool useSync = params.combine == Combine::sync && input.wraps != nullptr;
             // The amount ramps across the sub-block from the last one's (audit L3, combineAmountRamp).
@@ -244,8 +243,8 @@ namespace coolsynth::synth::v3
                     const float m = input.signal[s];
                     value *= useRing ? 1.0f - amountNow + amountNow * m : 1.0f - 0.5f * amountNow * (1.0f - m);
                 }
-                left[s] = value * gainLeft;
-                right[s] = value * gainRight;
+                left[s] = value * panRamp.leftAt(s);
+                right[s] = value * panRamp.rightAt(s);
                 signalTrack[static_cast<std::size_t>(s)] = value;
                 wrapTrack[static_cast<std::size_t>(s)] = outWrap;
             }

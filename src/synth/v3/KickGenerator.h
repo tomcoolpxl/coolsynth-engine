@@ -183,7 +183,6 @@ namespace coolsynth::synth::v3
             const float driveMixStep = (driveMixTarget - driveMixNow) * rampScale;
             const bool driven = driveMixTarget > 0.0f || driveMixNow > 0.0f;
 
-            const float amount = juce::jlimit(0.0f, 1.0f, params.combineAmount);
             // The amount ramps across the sub-block from the last one's (audit L3, combineAmountRamp).
             const SubBlockRamp amountRamp = combineAmountRamp(params, numSamples);
             const bool useRing = params.combine == Combine::ring && input.signal != nullptr;
@@ -198,8 +197,26 @@ namespace coolsynth::synth::v3
             const double follow = std::exp(-1.0 / (0.02 * fs)); // the circuits' level follower, for their end
             const double block909 = std::exp(-juce::MathConstants<double>::twoPi * 10.0 / fs); // the 909's DC block
 
+            // Tone moves across the sub-block from the last one's (M1): held, a route stepped it at 3 kHz. The 808's VR5
+            // every 8 samples (each change makes its output filter analyse again), the others' low-pass every sample.
+            const float toneBefore = params.previous != nullptr ? juce::jlimit(0.0f, 1.0f, params.previous->p[tone]) : toneAmount;
+            const bool toneMoving = toneBefore != toneAmount;
+            const auto toneAt = [&](int s) { return toneBefore + (toneAmount - toneBefore) * std::min(1.0f, static_cast<float>(s + 1) / static_cast<float>(numSamples)); };
+
             for (int s = 0; s < numSamples; ++s)
             {
+                float toneCoefficientNow = toneCoefficient;
+                if (toneMoving)
+                {
+                    if (circuit808 && (s & 7) == 0)
+                        circuit.setTone(Tr808BassDrum::toneForKnob(static_cast<double>(toneAt(std::min(numSamples - 1, s + 7)))));
+                    else if (! circuit808)
+                    {
+                        const double hz = std::min(0.45 * fs, 80.0 * std::pow(250.0, static_cast<double>(toneAt(s))));
+                        const float g = static_cast<float>(std::tan(juce::MathConstants<double>::pi * hz / fs));
+                        toneCoefficientNow = g / (1.0f + g);
+                    }
+                }
                 if (hitPending)
                 {
                     hitPending = false;
@@ -294,7 +311,7 @@ namespace coolsynth::synth::v3
                     toneShare = toneTarget > toneShare ? std::min(toneTarget, toneShare + toneFadeStep) : std::max(toneTarget, toneShare - toneFadeStep);
                 if (toneShare > 0.0f)
                 {
-                    const float low = onePole(toneState, value, toneCoefficient);
+                    const float low = onePole(toneState, value, toneCoefficientNow);
                     value = toneShare >= 1.0f ? low : value + (low - value) * toneShare;
                 }
                 else
@@ -333,12 +350,11 @@ namespace coolsynth::synth::v3
                 signalTrack[static_cast<std::size_t>(s)] = out;
             }
 
-            const float panAngle = (juce::jlimit(-1.0f, 1.0f, params.pan) + 1.0f) * 0.25f * juce::MathConstants<float>::pi;
-            const float gainLeft = std::cos(panAngle), gainRight = std::sin(panAngle);
+            const PanRamp panRamp(params, numSamples); // the pan moves across the sub-block (M1)
             for (int s = 0; s < numSamples; ++s)
             {
-                left[s] *= gainLeft;
-                right[s] *= gainRight;
+                left[s] *= panRamp.leftAt(s);
+                right[s] *= panRamp.rightAt(s);
             }
         }
 

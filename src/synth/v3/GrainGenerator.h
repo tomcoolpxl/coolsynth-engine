@@ -348,7 +348,6 @@ namespace coolsynth::synth::v3
         /** The block's sums out, two samples late, with the previous generator's ring or AM on them. */
         void finish(float* left, float* right, int numSamples, int n, const SlotParams& params) noexcept
         {
-            const float amount = juce::jlimit(0.0f, 1.0f, params.combineAmount);
             // The amount ramps across the sub-block from the last one's (audit L3, combineAmountRamp).
             const SubBlockRamp amountRamp = combineAmountRamp(params, numSamples);
             const bool useRing = params.combine == Combine::ring && input.signal != nullptr;

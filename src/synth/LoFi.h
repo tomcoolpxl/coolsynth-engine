@@ -8,6 +8,8 @@
 
 #include <juce_audio_basics/juce_audio_basics.h>
 
+#include "BlockRamp.h"
+
 /*
     Tape and vinyl lo-fi stage (docs/design/SOUND_BANK_V3.md LOFI; docs/design/IMPLEMENTATION_PLAN_V3.md 5.2: wow,
     flutter, hiss, crackle, bandwidth, bit depth, sample rate).
@@ -116,6 +118,8 @@ namespace coolsynth::synth
             holdPhase = 1.0;
             depthsPrimed = false; // the next block starts at its own depths
             bandPrimed = false;
+            bandwidthRamp.reset();
+            mixRamp.reset();
         }
 
         void process(juce::AudioBuffer<float>& buffer, const LoFiParameters& p) noexcept
@@ -139,14 +143,18 @@ namespace coolsynth::synth
             const double wowStep = 0.45 / sampleRate, flutterStep = 6.5 / sampleRate;
 
             const float bandwidth = juce::jlimit(0.0f, 1.0f, p.bandwidth);
-            const bool filtering = bandwidth < 0.999f;
-            const float cutoff = 1500.0f * std::pow(20000.0f / 1500.0f, bandwidth);
-            const float g = std::tan(juce::MathConstants<float>::pi * std::min(cutoff, 0.45f * static_cast<float>(sampleRate)) / static_cast<float>(sampleRate));
+            bandwidthRamp.begin(bandwidth, numSamples);
+            const auto gOf = [this](float b) noexcept
+            {
+                const float cutoff = 1500.0f * std::pow(20000.0f / 1500.0f, b);
+                return std::tan(juce::MathConstants<float>::pi * std::min(cutoff, 0.45f * static_cast<float>(sampleRate)) / static_cast<float>(sampleRate));
+            };
             const float k = 1.41421356f;
-            const float a1 = 1.0f / (1.0f + g * (g + k));
-            const float a2 = g * a1;
+            float g = gOf(bandwidth);
+            float a1 = 1.0f / (1.0f + g * (g + k));
+            float a2 = g * a1;
             // Bandwidth passes the signal by at its top: the low-pass fades out and in over 2 ms there (audit L5).
-            const float bandTarget = filtering ? 1.0f : 0.0f;
+            float bandTarget = bandwidth < 0.999f ? 1.0f : 0.0f;
             const float bandFadeStep = static_cast<float>(1.0 / (0.002 * sampleRate));
             if (! bandPrimed)
             {
@@ -167,10 +175,20 @@ namespace coolsynth::synth
             const float asperityLevel = asperityScale * hiss * rateScale;
             const float crackle = juce::jlimit(0.0f, 1.0f, p.crackle);
             const bool noisy = hiss > 0.0f || crackle > 0.0f;
-            const float wet = juce::jlimit(0.0f, 1.0f, p.mix);
+            mixRamp.begin(juce::jlimit(0.0f, 1.0f, p.mix), numSamples);
 
             for (int i = 0; i < numSamples; ++i)
             {
+                // Bandwidth and Mix move across the block from the last block's (C15); still, exactly as given.
+                const float wet = mixRamp.at(i);
+                if (bandwidthRamp.moving())
+                {
+                    const float b = bandwidthRamp.at(i);
+                    g = gOf(b);
+                    a1 = 1.0f / (1.0f + g * (g + k));
+                    a2 = g * a1;
+                    bandTarget = b < 0.999f ? 1.0f : 0.0f;
+                }
                 // Anything playing keeps the noise at its level; a second of silence fades it out (D221).
                 if (noisy)
                 {
@@ -474,6 +492,7 @@ namespace coolsynth::synth
         bool depthsPrimed = false;
         float bandShare = 1.0f; // how much of Bandwidth's low-pass is heard; it fades at the top
         bool bandPrimed = false;
+        BlockRamp bandwidthRamp, mixRamp; // Bandwidth and Mix moved across each block (C15)
         float shelfLow = 0.1f, shelfHigh = 0.2f, hissTop = 0.8f;
         int quietHold = 48000, quietFor = 48000;
         float noiseGain = 0.0f, gainUp = 0.002f, gainDown = 2.0e-5f;

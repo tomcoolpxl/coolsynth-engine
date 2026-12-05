@@ -270,8 +270,7 @@ namespace coolsynth::synth::v3
                 needed[i] = sounds || drives;
             }
 
-            const float panAngle = (juce::jlimit(-1.0f, 1.0f, params.pan) + 1.0f) * 0.25f * juce::MathConstants<float>::pi;
-            const float gainLeft = std::cos(panAngle), gainRight = std::sin(panAngle);
+            const PanRamp panRamp(params, numSamples); // the pan moves across the sub-block (M1)
             const float amount = juce::jlimit(0.0f, 1.0f, params.combineAmount);
             // The amount ramps across the sub-block from the last one's (audit L3, combineAmountRamp).
             const SubBlockRamp amountRamp = combineAmountRamp(params, numSamples);
@@ -334,8 +333,8 @@ namespace coolsynth::synth::v3
                 }
 
                 const unsigned int now = cursor & 3u;
-                ringLeft[now] = sample * gainLeft;
-                ringRight[now] = sample * gainRight;
+                ringLeft[now] = sample * panRamp.leftAt(s);
+                ringRight[now] = sample * panRamp.rightAt(s);
                 ringMono[now] = sample;
                 ringWrap[now] = wrapTau;
                 const unsigned int delayed = (cursor + 2u) & 3u;

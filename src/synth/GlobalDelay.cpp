@@ -24,6 +24,7 @@ namespace coolsynth::synth
 
         feedbackSmoother.reset(currentSampleRate, parameterSmoothingSeconds);
         mixSmoother.reset(currentSampleRate, parameterSmoothingSeconds);
+        modeStep = static_cast<float>(1.0 / std::max(1.0, modeFadeSeconds * currentSampleRate));
 
         reset();
         prepared = true;
@@ -37,6 +38,10 @@ namespace coolsynth::synth
         feedbackSmoother.setCurrentAndTargetValue(0.25f);
         mixSmoother.setCurrentAndTargetValue(0.0f);
         primed = false;
+        mixFromRest = false;
+        modeFade = ModeFade::none;
+        modeGain = 1.0f;
+        inputGain = 1.0f;
     }
 
     void GlobalDelay::clear() noexcept
@@ -49,6 +54,8 @@ namespace coolsynth::synth
             channel.highPassState = 0.0f;
             channel.highPassPreviousInput = 0.0f;
         }
+        modeFade = ModeFade::none;
+        modeGain = 1.0f;
     }
 
     void GlobalDelay::process(juce::AudioBuffer<float>& buffer,
@@ -58,28 +65,53 @@ namespace coolsynth::synth
             return;
 
         updateTargets(parameters);
+        const int numChannels = juce::jmin(buffer.getNumChannels(), static_cast<int>(channels.size()));
+        const int numSamples = buffer.getNumSamples();
+        const bool pingPong = parameters.pingPong && numChannels >= 2;
+
         if (! primed)
         {
             // The first block after a reset starts at the settings: gliding from the default time
             // would bend the first echoes of a freshly loaded patch, and ramping the mix would let
-            // its dry signal through.
+            // its dry signal through. Back from a rest at a mix of 0, the mix rises from there.
             currentDelaySamples = targetDelaySamples;
             feedbackSmoother.setCurrentAndTargetValue(feedbackSmoother.getTargetValue());
-            mixSmoother.setCurrentAndTargetValue(mixSmoother.getTargetValue());
+            const float mixTarget = mixSmoother.getTargetValue();
+            mixSmoother.setCurrentAndTargetValue(mixFromRest ? 0.0f : mixTarget);
+            mixSmoother.setTargetValue(mixTarget);
+            mixFromRest = false;
             primed = true;
+            if (pingPong != pingPongActive)
+            {
+                clear(); // nothing is echoing yet: the mode switches at once
+                pingPongActive = pingPong;
+            }
         }
 
-        const int numChannels = juce::jmin(buffer.getNumChannels(), static_cast<int>(channels.size()));
-        const int numSamples = buffer.getNumSamples();
-
-        const bool pingPong = parameters.pingPong && numChannels >= 2;
-        if (pingPong != pingPongActive)
+        // The two modes leave very different echoes in the lines: the echoes fade out, the lines clear and the mode
+        // switches, and the echoes fade back in.
+        if (modeFade == ModeFade::none && pingPong != pingPongActive)
+            modeFade = ModeFade::out;
+        if (modeFade == ModeFade::out && modeGain <= 0.0f)
         {
-            clear(); // the two modes leave very different echoes in the lines
+            clear();
             pingPongActive = pingPong;
+            modeFade = ModeFade::in;
+            modeGain = 0.0f;
+            inputGain = 0.0f;
         }
+        const auto nextMix = [this]() noexcept
+        {
+            const float mix = mixSmoother.getNextValue();
+            if (modeFade == ModeFade::none)
+                return mix;
+            modeGain = modeFade == ModeFade::out ? std::max(0.0f, modeGain - modeStep) : std::min(1.0f, modeGain + modeStep);
+            if (modeFade == ModeFade::in && modeGain >= 1.0f)
+                modeFade = ModeFade::none;
+            return mix * raisedCosine(modeGain);
+        };
 
-        if (pingPong)
+        if (pingPongActive) // the mode playing: the old one until its echoes have faded
         {
             auto& left = channels[0];
             auto& right = channels[1];
@@ -87,7 +119,7 @@ namespace coolsynth::synth
             {
                 currentDelaySamples += (targetDelaySamples - currentDelaySamples) * (1.0f - timeSlewCoefficient);
                 const float feedback = feedbackSmoother.getNextValue();
-                const float mix = mixSmoother.getNextValue();
+                const float mix = nextMix();
 
                 const float dryL = buffer.getSample(0, sample);
                 const float dryR = buffer.getSample(1, sample);
@@ -96,7 +128,7 @@ namespace coolsynth::synth
 
                 // Each line's echo, darkened, feeds the other line: left, right, left, ...
                 const float toRight = std::tanh(feedbackFilter(left, wetL) * feedback);
-                float toLeft = 0.5f * (dryL + dryR) + std::tanh(feedbackFilter(right, wetR) * feedback);
+                float toLeft = 0.5f * (dryL + dryR) * nextInputGain() + std::tanh(feedbackFilter(right, wetR) * feedback);
                 if (std::abs(toLeft) < 1.0e-7f)
                     toLeft = 0.0f;
 
@@ -116,7 +148,8 @@ namespace coolsynth::synth
             // Slew the delay time so knob moves glide the repeats like a tape head moving.
             currentDelaySamples += (targetDelaySamples - currentDelaySamples) * (1.0f - timeSlewCoefficient);
             const float feedback = feedbackSmoother.getNextValue();
-            const float mix = mixSmoother.getNextValue();
+            const float mix = nextMix();
+            const float inGain = nextInputGain();
 
             for (int ch = 0; ch < numChannels; ++ch)
             {
@@ -125,7 +158,7 @@ namespace coolsynth::synth
                 const float wet = readHermite(channel, currentDelaySamples);
 
                 // Feedback path: darken, thin out, then soft-clip so runaway settings stay musical.
-                float feedbackInput = dry + std::tanh(feedbackFilter(channel, wet) * feedback);
+                float feedbackInput = dry * inGain + std::tanh(feedbackFilter(channel, wet) * feedback);
 
                 if (std::abs(feedbackInput) < 1.0e-7f)
                     feedbackInput = 0.0f;

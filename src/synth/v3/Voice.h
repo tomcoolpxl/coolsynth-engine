@@ -250,6 +250,9 @@ namespace coolsynth::synth::v3
         // (CoolSynth's D432, D433: legato and mono restarts alike).
         static constexpr float pitchSlideSeconds = 0.002f;
         static constexpr int pitchSlideSubBlock = 4;
+        // A glide set in the sound cuts the sub-block so the pitch moves at most this far in one (TODO 48): read once a
+        // 32-sample sub-block, a 2 ms glide over two octaves stepped 2 semitones at a time.
+        static constexpr float glideStepSemitones = 0.02f;
         // A combine mode switched under a note: the old mode's amount out and the new one's in over this each (audit L3).
         static constexpr float combineFadeSeconds = 0.005f;
 
@@ -357,6 +360,8 @@ namespace coolsynth::synth::v3
         void renderSubBlock(float* left, float* right, int offset, int n, const VoiceSettings& settings, const VoiceGlobals& globals,
                             float* const* taps) noexcept;
         void advancePitch(int n, const VoiceSettings& settings) noexcept;
+        /** While a glide set in the sound moves the pitch: the sub-block that moves it glideStepSemitones at most. */
+        [[nodiscard]] int glideSubBlock(const VoiceSettings& settings) const noexcept;
         void advanceDrift(int n) noexcept;
         float nextRandom() noexcept; // -1..1
 

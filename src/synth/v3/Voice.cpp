@@ -518,6 +518,8 @@ namespace coolsynth::synth::v3
                 n = std::min(n, stealRemaining);
             if (pitchSliding)
                 n = std::min(n, pitchSlideSubBlock); // the pitch is read once a sub-block: short ones while it slides
+            else if (currentPitch != targetPitch)
+                n = std::min(n, glideSubBlock(settings)); // and while it glides
 
             renderSubBlock(left + done, right + done, done, n, settings, globals, taps);
             done += n;
@@ -922,6 +924,19 @@ namespace coolsynth::synth::v3
         const float seconds = settings.glideSeconds * (remaining < 0.0f ? std::clamp(settings.glideDownFactor, 0.25f, 4.0f) : 1.0f);
         const float step = (settings.glideByRate ? 12.0f : glideSpan) * static_cast<float>(n) / (seconds * sampleRate);
         currentPitch = std::abs(remaining) <= step ? targetPitch : currentPitch + std::copysign(step, remaining);
+    }
+
+    int Voice::glideSubBlock(const VoiceSettings& settings) const noexcept
+    {
+        if (settings.glideSeconds <= 0.0f || glideSpan <= 0.0f)
+            return maxSubBlock;
+        // The step advancePitch takes, per voice sample.
+        const float remaining = targetPitch - currentPitch;
+        const float seconds = settings.glideSeconds * (remaining < 0.0f ? std::clamp(settings.glideDownFactor, 0.25f, 4.0f) : 1.0f);
+        const float perSample = (settings.glideByRate ? 12.0f : glideSpan) / (seconds * sampleRate);
+        if (perSample <= 0.0f)
+            return maxSubBlock;
+        return std::clamp(static_cast<int>(glideStepSemitones / perSample), pitchSlideSubBlock, maxSubBlock);
     }
 
     void Voice::advanceDrift(int n) noexcept

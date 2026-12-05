@@ -140,9 +140,19 @@ namespace coolsynth::synth::v3
                 morphPrimed = true;
             }
             const float driveDb = juce::jlimit(0.0f, 24.0f, params.p[drive]);
-            const bool driven = driveDb > 0.0f;
-            const float driveGain = kDriveHeadroom * std::pow(10.0f, driveDb * 0.05f);
-            const float driveNormalise = 1.0f / dsp::fastTanh(driveGain);
+            float driveGain = kDriveHeadroom * std::pow(10.0f, driveDb * 0.05f);
+            float driveNormalise = 1.0f / dsp::fastTanh(driveGain);
+            // Drive moves across the sub-block from the last one's (M1): held, a route stepped it at 3 kHz.
+            const SubBlockRamp driveRamp = valueRamp(params, drive, numSamples);
+            const bool driveMoving = driveRamp.step != 0.0f;
+            const bool driven = driveDb > 0.0f || (driveMoving && driveRamp.from > 0.0f);
+            const auto driveAt = [&](int i)
+            {
+                if (! driveMoving)
+                    return;
+                driveGain = kDriveHeadroom * std::pow(10.0f, juce::jlimit(0.0f, 24.0f, driveRamp.at(i)) * 0.05f);
+                driveNormalise = 1.0f / dsp::fastTanh(driveGain);
+            };
 
             if (! primed)
             {
@@ -167,6 +177,7 @@ namespace coolsynth::synth::v3
                     float inL = leftSamples[i], inR = rightSamples[i];
                     if (driven)
                     {
+                        driveAt(i);
                         inL = dsp::fastTanh(inL * driveGain) * driveNormalise;
                         inR = dsp::fastTanh(inR * driveGain) * driveNormalise;
                     }
@@ -187,6 +198,7 @@ namespace coolsynth::synth::v3
                 float inL = leftSamples[i], inR = rightSamples[i];
                 if (driven)
                 {
+                    driveAt(i);
                     inL = dsp::fastTanh(inL * driveGain) * driveNormalise;
                     inR = dsp::fastTanh(inR * driveGain) * driveNormalise;
                 }

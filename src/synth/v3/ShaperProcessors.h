@@ -118,14 +118,22 @@ namespace coolsynth::synth::v3
         void process(float* left, float* right, int numSamples, const SlotParams& params) noexcept
         {
             const float levels = std::exp2(juce::jlimit(1.0f, 16.0f, params.p[bits]));
-            const float step = 2.0f / levels;
-            const float inverseStep = 1.0f / step;
+            float step = 2.0f / levels;
+            float inverseStep = 1.0f / step;
             const double holdStep = juce::jlimit(1000.0, sampleRate, static_cast<double>(params.p[rate])) / sampleRate;
             const bool holding = params.p[rate] < 47900.0f; // the top of the knob is no reduction
-            const float wet = juce::jlimit(0.0f, 1.0f, params.p[mix]);
+            // Bits and Mix move across the sub-block from the last one's (M1): held, a route stepped them at 3 kHz.
+            const SubBlockRamp bitsRamp = valueRamp(params, bits, numSamples), mixRamp = valueRamp(params, mix, numSamples);
+            const bool bitsMoving = bitsRamp.step != 0.0f;
 
             for (int i = 0; i < numSamples; ++i)
             {
+                const float wet = juce::jlimit(0.0f, 1.0f, mixRamp.at(i));
+                if (bitsMoving)
+                {
+                    step = 2.0f / std::exp2(juce::jlimit(1.0f, 16.0f, bitsRamp.at(i)));
+                    inverseStep = 1.0f / step;
+                }
                 if (holding)
                 {
                     holdPhase += holdStep;
@@ -193,7 +201,7 @@ namespace coolsynth::synth::v3
         {
             const float targetGain = std::pow(10.0f, juce::jlimit(0.0f, 30.0f, params.p[drive]) * 0.05f);
             const float targetBias = juce::jlimit(-1.0f, 1.0f, params.p[symmetry]);
-            const float wet = juce::jlimit(0.0f, 1.0f, params.p[mix]);
+            const SubBlockRamp mixRamp = valueRamp(params, mix, numSamples); // Mix across the sub-block (M1)
             if (! primed)
             {
                 gain = targetGain;
@@ -220,6 +228,7 @@ namespace coolsynth::synth::v3
             {
                 gain += gainStep;
                 bias += biasStep;
+                const float wet = juce::jlimit(0.0f, 1.0f, mixRamp.at(i));
                 const bool settling = settle.settling();
                 const float blocker = settle.next();
                 leftSamples[i] = foldChannel(left, leftSamples[i], wet, settling, blocker);
@@ -353,12 +362,18 @@ namespace coolsynth::synth::v3
             const auto c = static_cast<Curve>(juce::jlimit(0, 2, static_cast<int>(std::lround(params.p[curve]))));
             // As on the ladder: at 0 dB a full-scale input bends by a few percent at most.
             const double targetGain = kHeadroom * std::pow(10.0, juce::jlimit(0.0, 36.0, static_cast<double>(params.p[drive])) / 20.0);
-            const float wet = juce::jlimit(0.0f, 1.0f, params.p[mix]);
             const float toneAmount = juce::jlimit(0.0f, 1.0f, params.p[tone]);
             const bool toneOn = toneAmount < 0.999f;
-            const double toneHz = std::min(0.45 * sampleRate, 1000.0 * std::pow(20.0, static_cast<double>(toneAmount)));
-            const float toneG = static_cast<float>(std::tan(juce::MathConstants<double>::pi * toneHz / sampleRate));
-            const float toneCoefficient = toneG / (1.0f + toneG);
+            const auto coefficientOf = [this](float amount)
+            {
+                const double hz = std::min(0.45 * sampleRate, 1000.0 * std::pow(20.0, static_cast<double>(amount)));
+                const float g = static_cast<float>(std::tan(juce::MathConstants<double>::pi * hz / sampleRate));
+                return g / (1.0f + g);
+            };
+            const float toneCoefficient = coefficientOf(toneAmount);
+            // Tone and Mix move across the sub-block from the last one's (M1): held, a route stepped them at 3 kHz.
+            const SubBlockRamp toneRamp = valueRamp(params, tone, numSamples), mixRamp = valueRamp(params, mix, numSamples);
+            const bool toneMoving = toneRamp.step != 0.0f;
 
             if (! primed)
             {
@@ -384,8 +399,10 @@ namespace coolsynth::synth::v3
                 // Tone passes the signal by at its top: the low-pass fades out and in over 2 ms there (audit L5).
                 if (toneShare != toneTarget)
                     toneShare = toneTarget > toneShare ? std::min(toneTarget, toneShare + toneFadeStep) : std::max(toneTarget, toneShare - toneFadeStep);
-                leftSamples[i] = driveChannel(left, leftSamples[i], c, normalise, wet, toneShare, toneCoefficient, blocker, settling);
-                rightSamples[i] = driveChannel(right, rightSamples[i], c, normalise, wet, toneShare, toneCoefficient, blocker, settling);
+                const float wet = juce::jlimit(0.0f, 1.0f, mixRamp.at(i));
+                const float coefficient = toneMoving ? coefficientOf(juce::jlimit(0.0f, 1.0f, toneRamp.at(i))) : toneCoefficient;
+                leftSamples[i] = driveChannel(left, leftSamples[i], c, normalise, wet, toneShare, coefficient, blocker, settling);
+                rightSamples[i] = driveChannel(right, rightSamples[i], c, normalise, wet, toneShare, coefficient, blocker, settling);
             }
         }
 

@@ -133,6 +133,41 @@ namespace coolsynth::synth::v3
         return SubBlockRamp(now, sameMode ? std::clamp(params.previous->combineAmount, 0.0f, 1.0f) : now, numSamples);
     }
 
+    /** One of a module's values ramped across the sub-block from what it was given the sub-block before (audit M1):
+        held for the sub-block, a fast route stepped it at 3 kHz. Exactly the value at every sample when it did not
+        move. */
+    [[nodiscard]] inline SubBlockRamp valueRamp(const SlotParams& params, int index, int numSamples) noexcept
+    {
+        const float now = params.p[static_cast<std::size_t>(index)];
+        return SubBlockRamp(now, params.previous != nullptr ? params.previous->p[static_cast<std::size_t>(index)] : now, numSamples);
+    }
+
+    /** A generator's equal-power pan: the left and right gains of a pan of -1..1. */
+    [[nodiscard]] inline std::pair<float, float> panGainsOf(float pan) noexcept
+    {
+        const float angle = (juce::jlimit(-1.0f, 1.0f, pan) + 1.0f) * 0.25f * juce::MathConstants<float>::pi;
+        return { std::cos(angle), std::sin(angle) };
+    }
+
+    /** The pan's two gains ramped across the sub-block from the last one's pan (audit M1, TODO 48: a pan route stepped
+        once a sub-block). Exactly the pan's gains at every sample when it did not move. */
+    struct PanRamp
+    {
+        SubBlockRamp left, right;
+
+        PanRamp(const SlotParams& params, int numSamples) noexcept : PanRamp(params.pan, params.previous != nullptr ? params.previous->pan : params.pan, numSamples) {}
+
+        PanRamp(float now, float before, int numSamples) noexcept
+            : PanRamp(panGainsOf(now), before == now ? panGainsOf(now) : panGainsOf(before), numSamples) {}
+
+        [[nodiscard]] float leftAt(int s) const noexcept { return left.at(s); }
+        [[nodiscard]] float rightAt(int s) const noexcept { return right.at(s); }
+
+    private:
+        PanRamp(std::pair<float, float> now, std::pair<float, float> before, int numSamples) noexcept
+            : left(now.first, before.first, numSamples), right(now.second, before.second, numSamples) {}
+    };
+
     /** Arena of floats, sized once off the audio thread; modules take spans from it in prepare(). */
     class SlotMemory final
     {

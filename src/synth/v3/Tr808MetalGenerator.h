@@ -192,7 +192,6 @@ namespace coolsynth::synth::v3
             const double follow = std::exp(-1.0 / (0.02 * sampleRate)); // each instrument's level follower, for its end
             const double settleSamples = 0.05 * sampleRate;             // a hit runs at least this long
             const double shedStep = 1.0 / (shedFadeSeconds * sampleRate); // a shed instrument's fade a sample
-            const float amount = juce::jlimit(0.0f, 1.0f, params.combineAmount);
             // The amount ramps across the sub-block from the last one's (audit L3, combineAmountRamp).
             const SubBlockRamp amountRamp = combineAmountRamp(params, numSamples);
             const bool useRing = params.combine == Combine::ring && input.signal != nullptr;
@@ -203,9 +202,7 @@ namespace coolsynth::synth::v3
             const std::uint32_t heard = params.watch != nullptr ? params.watch->heardMask() : CircuitWatch::allHeard;
             // Those on their own outputs (CoolSynth's D343), out of the sum; mono, at the pan's two gains' mean.
             const std::uint32_t separate = ownOutputs.begin(params.taps, lights, ring, cursor);
-            const float panAngle = (juce::jlimit(-1.0f, 1.0f, params.pan) + 1.0f) * 0.25f * juce::MathConstants<float>::pi;
-            const float gainLeft = std::cos(panAngle), gainRight = std::sin(panAngle);
-            const float gainMono = 0.5f * (gainLeft + gainRight);
+            const PanRamp panRamp(params, numSamples); // the pan moves across the sub-block (M1)
             // The Lighter accuracy (CoolSynth's D339): the looser Newton, and the VCAs only while their drum sounds.
             if (const bool lighter = params.watch != nullptr && params.watch->lighter(); lighter != lighterNow)
             {
@@ -358,14 +355,14 @@ namespace coolsynth::synth::v3
                 {
                     // the next slot's link is the whole generator, the separated instruments too
                     signalTrack[static_cast<std::size_t>(s)] = out + apart * shape;
-                    ownOutputs.write(params.taps, lights, s, shape * gainMono);
+                    ownOutputs.write(params.taps, lights, s, shape * 0.5f * (panRamp.leftAt(s) + panRamp.rightAt(s)));
                 }
             }
 
             for (int s = 0; s < numSamples; ++s)
             {
-                left[s] *= gainLeft;
-                right[s] *= gainRight;
+                left[s] *= panRamp.leftAt(s);
+                right[s] *= panRamp.rightAt(s);
             }
             // Each instrument's level, for a panel to show as it plays (CoolSynth's D313); nothing without a watch.
             if (params.watch != nullptr)

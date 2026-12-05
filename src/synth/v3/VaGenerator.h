@@ -125,7 +125,61 @@ namespace coolsynth::synth::v3
             const float referenceIncrement = juce::jlimit(0.0f, 0.45f, params.frequencyHz / sampleRate);
             const float subIncrement = 0.5f * referenceIncrement;
             const float subLevel = juce::jlimit(0.0f, 1.0f, params.p[sub]);
-            const CopyGains subGains = panGains(params.pan, subLevel);
+            CopyGains subGains = panGains(params.pan, subLevel);
+
+            // The copies' and the sub's gains move across the sub-block from the last one's (M1): held, a pan, Sub,
+            // Mix or Spread route stepped them at 3 kHz. Exactly the gains while they rest.
+            std::array<CopyGains, maxUnison> gainsTo = gains, gainsStep {};
+            CopyGains subFrom = subGains, subStep {};
+            bool gainsMoving = false;
+            float subLevelBefore = subLevel;
+            if (params.previous != nullptr)
+            {
+                const auto& before = *params.previous;
+                subLevelBefore = juce::jlimit(0.0f, 1.0f, before.p[sub]);
+                if (juce::jlimit(1, maxUnison, static_cast<int>(std::lround(before.p[unison]))) == count)
+                {
+                    std::array<float, maxUnison> unusedIncrements {};
+                    std::array<CopyGains, maxUnison> gainsFrom {};
+                    configureCopies(count, before, unusedIncrements, gainsFrom);
+                    subFrom = panGains(before.pan, subLevelBefore);
+                    const auto differs = [](const CopyGains& a, const CopyGains& b) { return a.left != b.left || a.right != b.right || a.mono != b.mono; };
+                    gainsMoving = differs(subFrom, subGains);
+                    for (int i = 0; i < count; ++i)
+                        gainsMoving = gainsMoving || differs(gainsFrom[static_cast<std::size_t>(i)], gains[static_cast<std::size_t>(i)]);
+                    if (gainsMoving)
+                    {
+                        const float per = 1.0f / static_cast<float>(std::max(1, numSamples));
+                        const auto stepOf = [per](const CopyGains& from, const CopyGains& to)
+                        { return CopyGains { (to.left - from.left) * per, (to.right - from.right) * per, (to.mono - from.mono) * per }; };
+                        for (int i = 0; i < count; ++i)
+                        {
+                            const auto index = static_cast<std::size_t>(i);
+                            gainsStep[index] = stepOf(gainsFrom[index], gains[index]);
+                            gains[index] = gainsFrom[index];
+                        }
+                        subStep = stepOf(subFrom, subGains);
+                    }
+                }
+            }
+            const bool subSounds = subLevel > 0.0f || subLevelBefore > 0.0f;
+            const auto gainsAt = [&](int s) noexcept
+            {
+                // the gains at sample s: from where they were, toward the sub-block's, exact at its end
+                const auto k = static_cast<float>(s + 1);
+                for (int i = 0; i < count; ++i)
+                {
+                    const auto index = static_cast<std::size_t>(i);
+                    const CopyGains& to = gainsTo[index];
+                    const CopyGains& st = gainsStep[index];
+                    gains[index] = s + 1 >= numSamples ? to : CopyGains { to.left - st.left * (static_cast<float>(numSamples) - k),
+                                                                          to.right - st.right * (static_cast<float>(numSamples) - k),
+                                                                          to.mono - st.mono * (static_cast<float>(numSamples) - k) };
+                }
+                subGains = { subFrom.left + subStep.left * k, subFrom.right + subStep.right * k, subFrom.mono + subStep.mono * k };
+                if (s + 1 >= numSamples)
+                    subGains = panGains(params.pan, subLevel);
+            };
 
             const float amount = juce::jlimit(0.0f, 1.0f, params.combineAmount);
             // The amount ramps across the sub-block from the last one's (audit L3): held, a moving amount stepped at
@@ -164,6 +218,15 @@ namespace coolsynth::synth::v3
                     const float fmNow = kMaxFmCycles * amountNow * amountNow * modulator;
                     fmDelta = fmNow - fmPrevious;
                     fmPrevious = fmNow;
+                }
+
+                if (gainsMoving)
+                {
+                    gainsAt(s);
+#if COOLSYNTH_VA_SSE
+                    if (vectorCopies)
+                        setLaneGains(lanes, count, gains);
+#endif
                 }
 
                 const unsigned int now = cursor & 3u;
@@ -220,7 +283,7 @@ namespace coolsynth::synth::v3
                 }
 
                 subPhase = wrapForward(subPhase + subIncrement);
-                if (subLevel > 0.0f)
+                if (subSounds)
                 {
                     const float v = std::sin(subPhase * kTwoPi);
                     here.left += v * subGains.left;
@@ -411,6 +474,25 @@ namespace coolsynth::synth::v3
             lanes.pulseHigh = _mm_set1_ps(2.0f * (1.0f - w.width));
             lanes.pulseLow = _mm_set1_ps(-2.0f * w.width);
             return lanes;
+        }
+
+        /** The lanes' gains anew, while they move across a sub-block (M1). */
+        static void setLaneGains(CopyLanes& lanes, int count, const std::array<CopyGains, maxUnison>& gains) noexcept
+        {
+            alignas(16) float l[8] {}, r[8] {}, m[8] {};
+            for (int i = 0; i < count; ++i)
+            {
+                const auto index = static_cast<std::size_t>(i);
+                l[i] = gains[index].left;
+                r[i] = gains[index].right;
+                m[i] = gains[index].mono;
+            }
+            for (std::size_t h = 0; h < 2; ++h)
+            {
+                lanes.gainLeft[h] = _mm_load_ps(l + 4 * h);
+                lanes.gainRight[h] = _mm_load_ps(r + 4 * h);
+                lanes.gainMono[h] = _mm_load_ps(m + 4 * h);
+            }
         }
 
         static __m128 select(__m128 mask, __m128 whenTrue, __m128 whenFalse) noexcept
