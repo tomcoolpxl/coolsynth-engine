@@ -356,6 +356,7 @@ namespace coolsynth::synth::v3
         targetPitch = static_cast<float>(start.note) + start.detuneCents * 0.01f;
         currentPitch = start.glideFrom >= 0 ? static_cast<float>(start.glideFrom) + start.detuneCents * 0.01f : targetPitch;
         glideSpan = std::abs(targetPitch - currentPitch);
+        glideClock = 0;
         pitchSliding = false; // a note from silence starts at its pitch
         noteRandom = nextRandom();
         lfoRestartPending = true;
@@ -385,6 +386,7 @@ namespace coolsynth::synth::v3
         // keep their phase and turn a corner (audit M3; CoolSynth's D432, D433).
         pitchSliding = ! glide && targetPitch != currentPitch;
         glideSpan = std::abs(targetPitch - currentPitch);
+        glideClock = 0; // the glide's cells start here
     }
 
     void Voice::applySettings(const VoiceSettings& settings) noexcept
@@ -516,12 +518,22 @@ namespace coolsynth::synth::v3
             int n = std::min(maxSubBlock, numSamples - done);
             if (stealRemaining > 0)
                 n = std::min(n, stealRemaining);
-            if (pitchSliding)
-                n = std::min(n, pitchSlideSubBlock); // the pitch is read once a sub-block: short ones while it slides
-            else if (currentPitch != targetPitch)
-                n = std::min(n, glideSubBlock(settings)); // and while it glides
+            // The pitch is read once a sub-block: short ones while it slides or glides. Their grid starts where the
+            // glide began, not at the host's block, and the pitch moves a whole cell at the cell's start; a cell the
+            // block cuts in two plays both halves at that pitch, so the glide is the same at any host block (TODO 49).
+            pitchAdvance = n;
+            const bool gliding = pitchSliding || currentPitch != targetPitch;
+            if (gliding)
+            {
+                const int cell = pitchSliding ? pitchSlideSubBlock : glideSubBlock(settings);
+                const int into = glideClock % cell;
+                n = std::min(n, cell - into);
+                pitchAdvance = into == 0 ? cell : 0;
+            }
 
             renderSubBlock(left + done, right + done, done, n, settings, globals, taps);
+            if (gliding)
+                glideClock += n;
             done += n;
 
             if (releaseWaiting && std::none_of(generators.begin(), generators.end(), [](const auto& g) { return g.slot.holdsRelease(); }))
@@ -592,7 +604,7 @@ namespace coolsynth::synth::v3
             lfoRestartPending = false;
         }
 
-        advancePitch(n, settings);
+        advancePitch(pitchAdvance, settings);
         advanceDrift(n);
 
         // At a fresh note the envelopes wait while the generators' first samples are still on their way.
@@ -936,7 +948,13 @@ namespace coolsynth::synth::v3
         const float perSample = (settings.glideByRate ? 12.0f : glideSpan) / (seconds * sampleRate);
         if (perSample <= 0.0f)
             return maxSubBlock;
-        return std::clamp(static_cast<int>(glideStepSemitones / perSample), pitchSlideSubBlock, maxSubBlock);
+        // A power of two, so the cells divide the 32-sample grid: a host block of 16 samples or any power of two above
+        // (32 voice samples and up) then never cuts a cell that began on that grid, and such hosts play a glide alike.
+        const int most = std::clamp(static_cast<int>(glideStepSemitones / perSample), pitchSlideSubBlock, maxSubBlock);
+        int cell = pitchSlideSubBlock;
+        while (cell * 2 <= most)
+            cell *= 2;
+        return cell;
     }
 
     void Voice::advanceDrift(int n) noexcept

@@ -29,7 +29,8 @@ namespace coolsynth::synth::v3
 {
     /**
         The corner of a curve's DC blocker over a fresh note (audit C4, M11, the click fixes' chunk "Note-start DC").
-        A curve with an even part (the Tube, a Folder with Symmetry) puts DC into the note from its first sample, and
+        A curve with an even part (the Tube; a Folder with Symmetry has its own start, a running mean, TODO 49) puts DC
+        into the note from its first sample, and
         a 10 Hz blocker takes 16 ms to take it out: a low thump. So at a fresh note the blocker's corner starts at
         100 Hz, holds for 10 ms and glides down to 10 Hz over 40 ms (a glide, not a switch, as Knowles' AN19 warns a
         switch can glitch). While it is above 10 Hz the fast corner follows only the curve's even part (estimate()):
@@ -183,7 +184,7 @@ namespace coolsynth::synth::v3
         void prepare(double newSampleRate, int, SlotMemory&) noexcept
         {
             sampleRate = std::max(1000.0, newSampleRate);
-            settle.prepare(sampleRate); // the blocker: 10 Hz, 15.9 ms, faster at a fresh note with Symmetry
+            settle.prepare(sampleRate); // the blocker: 10 Hz, 15.9 ms; a running mean at a fresh note with Symmetry
             reset();
         }
 
@@ -206,18 +207,23 @@ namespace coolsynth::synth::v3
             {
                 gain = targetGain;
                 bias = targetBias;
-                // The blocker starts settled on the bias's own fold, and with Symmetry it settles fast on the folded
-                // wave's DC (NoteStartSettle), so a fresh note does not begin with a thump. At Symmetry 0 the fold is
-                // odd and leaves no DC: the plain blocker, as before.
+                // With Symmetry the folded wave carries DC from its first sample, and how much depends on the drive and
+                // the wave: the bias's own fold at a low drive, near none at a high one. So over a fresh note's first
+                // startMeanSeconds the blocker takes out a running mean of the fold's even part, each sample weighted by
+                // the cube of its age so the start counts least, then carries on from it as the plain 10 Hz blocker
+                // (TODO 49: primed on the bias's fold, a hard-driven Folder began with a pulse up to 14 times a
+                // perfect start's). At Symmetry 0 the fold is odd and leaves no DC: the plain blocker, as before.
                 for (auto* c : { &left, &right })
                 {
                     c->previousU = bias;
-                    c->dcIn = static_cast<float>(fold(bias));
+                    c->dcIn = 0.0f;
                     c->dcOut = 0.0f;
-                    c->evenPrevious = c->dcIn;
+                    c->oddEstimate = 0.0f;
+                    c->evenSum = 0.0;
+                    c->weightSum = 0.0;
                 }
-                if (bias != 0.0f)
-                    settle.start();
+                meanAge = 0;
+                meanLength = bias != 0.0f ? static_cast<int>(startMeanSeconds * sampleRate) : 0;
                 primed = true;
             }
             const float inverse = 1.0f / static_cast<float>(std::max(1, numSamples));
@@ -229,10 +235,11 @@ namespace coolsynth::synth::v3
                 gain += gainStep;
                 bias += biasStep;
                 const float wet = juce::jlimit(0.0f, 1.0f, mixRamp.at(i));
-                const bool settling = settle.settling();
-                const float blocker = settle.next();
-                leftSamples[i] = foldChannel(left, leftSamples[i], wet, settling, blocker);
-                rightSamples[i] = foldChannel(right, rightSamples[i], wet, settling, blocker);
+                const double weight = meanAge < meanLength ? cube(static_cast<double>(meanAge + 1)) : 0.0;
+                leftSamples[i] = foldChannel(left, leftSamples[i], wet, weight);
+                rightSamples[i] = foldChannel(right, rightSamples[i], wet, weight);
+                if (meanAge < meanLength)
+                    ++meanAge;
             }
         }
 
@@ -243,14 +250,19 @@ namespace coolsynth::synth::v3
     private:
         static constexpr double kHalfPi = 1.57079632679489661923;
 
+        static constexpr double startMeanSeconds = 0.02; // the running mean's length at a fresh note (TODO 49)
+        static constexpr double cube(double v) noexcept { return v * v * v; }
+
         struct Channel
         {
             double previousU = 0.0;
             float previousDry = 0.0f;
-            float dcIn = 0.0f, dcOut = 0.0f, evenPrevious = 0.0f, oddEstimate = 0.0f;
+            float dcIn = 0.0f, dcOut = 0.0f, oddEstimate = 0.0f;
+            double evenSum = 0.0, weightSum = 0.0; // the running mean of the even part at a fresh note
         };
 
-        float foldChannel(Channel& c, float x, float wet, bool settling, float blocker) noexcept
+        /** `weight` above 0: this sample is in the fresh note's running mean, with that weight. */
+        float foldChannel(Channel& c, float x, float wet, double weight) noexcept
         {
             const double u = static_cast<double>(gain) * x + bias;
             const double du = u - c.previousU;
@@ -263,12 +275,17 @@ namespace coolsynth::synth::v3
             c.previousDry = x;
 
             const float folded = static_cast<float>(y);
+            const float blocker = settle.endCoefficient;
             float blocked;
-            if (settling)
+            if (weight > 0.0)
             {
-                // The input mirrored is 2 bias - u: the even part of the fold, about the input's zero.
-                blocked = folded - settle.estimate(c.dcIn, c.dcOut, c.evenPrevious, c.oddEstimate, blocker);
-                c.evenPrevious = static_cast<float>(0.5 * (fold(middle) + fold(2.0 * bias - middle)));
+                // The input mirrored is 2 bias - u: the even part of the fold, about the input's zero. Its DC is the
+                // weighted mean; the odd part's (a pulse's or a saw's) follows at 10 Hz as the plain blocker would.
+                const double even = 0.5 * (fold(middle) + fold(2.0 * bias - middle));
+                c.evenSum += weight * even;
+                c.weightSum += weight;
+                c.oddEstimate = blocker * c.oddEstimate + (1.0f - blocker) * static_cast<float>(y - even);
+                blocked = folded - (static_cast<float>(c.evenSum / c.weightSum) + c.oddEstimate);
             }
             else
                 blocked = folded - c.dcIn + blocker * c.dcOut;
@@ -277,11 +294,12 @@ namespace coolsynth::synth::v3
             return dry + (blocked - dry) * wet;
         }
 
-        NoteStartSettle settle;
+        NoteStartSettle settle; // only its 10 Hz coefficient: the Folder's start is the running mean
 
         double sampleRate = 96000.0;
         float gain = 1.0f, bias = 0.0f;
         bool primed = false;
+        int meanAge = 0, meanLength = 0; // samples into the fresh note's running mean, and its length
         Channel left, right;
     };
 

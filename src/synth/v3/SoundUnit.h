@@ -88,6 +88,7 @@ namespace coolsynth::synth::v3
     public:
         static constexpr double masterGainRampSeconds = 0.02;
         static constexpr double layerMixRampSeconds = 0.02; // a layer's level, pan and effects share move over this
+        static constexpr double effectValueGlideSeconds = 0.02; // an effect slot's value and Space move over this (measured: TODO 49)
         static constexpr int sharedVoices = Part::maxVoices;
         static constexpr int guaranteedVoices = sharedVoices / partCount;
         static constexpr float silentLevelDb = -60.0f; // a part level at or below this is off
@@ -155,6 +156,8 @@ namespace coolsynth::synth::v3
             return inserts[static_cast<std::size_t>(partIndex)][static_cast<std::size_t>(slot)];
         }
         [[nodiscard]] const InsertSlot& masterSlot(int slot) const noexcept { return (*masterSlots)[static_cast<std::size_t>(slot)]; }
+        /** For a test that measures other lengths of the effect values' glide; prepare sets effectValueGlideSeconds. */
+        void setEffectValueGlideForTesting(double seconds) noexcept { glideSamples = std::max(0, static_cast<int>(std::lround(seconds * hostRate))); }
 
         /** The voices a part's patch asks for: its polyphony, one for mono, legato and kit, its unison count. */
         [[nodiscard]] static int voicesWanted(const PartSettings& settings) noexcept
@@ -213,6 +216,58 @@ namespace coolsynth::synth::v3
         };
         std::array<MixRamps, partCount> mixRamps;
         bool mixPrimed = false;
+
+        // The effect slots' values as played (TODO 49, "Effect values bound to the host's block"): each moves to a new
+        // value in a straight line over effectValueGlideSeconds of the host's samples, carried from block to block, as
+        // JUCE's SmoothedValue does. Before, an effect ramped a new value across the call it came in (BlockRamp), one
+        // sample long at a block of 1. A choice snaps; a new type, the first block after a prepare or a panic, and a
+        // layer that did not play take every value at once. The routes come after it, so a fast route keeps its depth.
+        struct ValueGlide
+        {
+            float now = 0.0f, target = 0.0f, step = 0.0f;
+            int left = 0;
+            void snap(float v) noexcept { now = target = v; step = 0.0f; left = 0; }
+            [[nodiscard]] bool moving() const noexcept { return left > 0; }
+            void follow(float v, int length) noexcept
+            {
+                if (v == target)
+                    return;
+                if (length <= 0)
+                {
+                    snap(v);
+                    return;
+                }
+                target = v;
+                step = (target - now) / static_cast<float>(length);
+                left = length;
+            }
+            /** Its value `offset` samples into the block. */
+            [[nodiscard]] float at(int offset) const noexcept { return offset >= left ? target : now + step * static_cast<float>(offset); }
+            void skip(int n) noexcept
+            {
+                if (n >= left)
+                    snap(target);
+                else
+                {
+                    now += step * static_cast<float>(n);
+                    left -= n;
+                }
+            }
+        };
+        struct SlotGlide
+        {
+            std::array<ValueGlide, maxSlotParameters> values;
+            int type = -1;
+            void follow(const InsertSettings& s, int length, bool snapAll) noexcept;
+            [[nodiscard]] bool moving() const noexcept;
+            /** `s` with its values as they stand `offset` samples into the block. */
+            [[nodiscard]] InsertSettings at(const InsertSettings& s, int offset) const noexcept;
+            void skip(int n) noexcept;
+        };
+        std::array<std::array<SlotGlide, insertSlotCount>, partCount> insertGlides;
+        std::array<SlotGlide, masterSlotCount> masterGlides;
+        ValueGlide spaceGlide;
+        int glideSamples = 480;
         // A layer whose slots were all switched Off: its inserts ring on until quiet (the click fixes' "Layer tails",
         // C8), as a voice ends early (Voice.cpp).
         static constexpr float tailQuietLevel = 1.0e-5f; // -100 dB

@@ -408,6 +408,8 @@ namespace coolsynth::synth::v3
         float targetPitch = 60.0f;
         float glideSpan = 0.0f;
         bool pitchSliding = false; // a sounding voice's jump with no glide, sliding over pitchSlideSeconds
+        int glideClock = 0;        // voice samples since the glide or slide began: its cells' grid (TODO 49)
+        int pitchAdvance = 0;      // the samples the pitch moves at this sub-block's start
         float releaseVelocity = 0.0f;
         float noteRandom = 0.0f;
         float polyPressure = 0.0f;     // the key's own pressure, as last sent

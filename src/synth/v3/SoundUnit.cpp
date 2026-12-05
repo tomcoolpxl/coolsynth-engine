@@ -20,8 +20,9 @@ namespace coolsynth::synth::v3
             return mixed;
         }
 
-        /** Runs `step(piece, t, beat)` over the block in pieces of effectRouteStep samples, t the fraction of the
-            block done at each piece's end, so a slot's settings move with the routes as the block goes (D179). */
+        /** Runs `step(piece, t, beat, end)` over the block in pieces of effectRouteStep samples, t the fraction of the
+            block done at each piece's end and `end` that sample, so a slot's settings move with the routes and its own
+            glide as the block goes (D179). */
         template <typename Step>
         void runInSteps(juce::AudioBuffer<float>& audio, int n, const InsertContext& beat, Step&& step) noexcept
         {
@@ -32,7 +33,7 @@ namespace coolsynth::synth::v3
                 juce::AudioBuffer<float> piece(channels, 2, length);
                 InsertContext at = beat;
                 at.beatsAtStart += beat.beatsPerSample * offset;
-                step(piece, static_cast<float>(offset + length) / static_cast<float>(n), at);
+                step(piece, static_cast<float>(offset + length) / static_cast<float>(n), at, offset + length);
             }
         }
 
@@ -146,6 +147,7 @@ namespace coolsynth::synth::v3
             buffer.setSize(2, block, false, true, true);
         dryBus.setSize(2, block, false, true, true);
         masterGain.reset(sampleRate, masterGainRampSeconds);
+        glideSamples = static_cast<int>(std::lround(effectValueGlideSeconds * hostRate));
         for (auto& ramps : mixRamps)
             for (auto* ramp : { &ramps.wetLeft, &ramps.wetRight, &ramps.dryLeft, &ramps.dryRight })
                 ramp->reset(sampleRate, layerMixRampSeconds);
@@ -173,6 +175,40 @@ namespace coolsynth::synth::v3
                 slot.clear();
         for (auto& slot : *masterSlots)
             slot.clear();
+    }
+
+    void SoundUnit::SlotGlide::follow(const InsertSettings& s, int length, bool snapAll) noexcept
+    {
+        const bool fresh = snapAll || s.type != type;
+        type = s.type;
+        const auto& d = insertDescriptor(s.type);
+        for (std::size_t i = 0; i < values.size(); ++i)
+        {
+            const bool glides = static_cast<int>(i) < d.usedParams && d.params[i].unit != Unit::choice;
+            if (fresh || ! glides)
+                values[i].snap(s.p[i]);
+            else
+                values[i].follow(s.p[i], length);
+        }
+    }
+
+    bool SoundUnit::SlotGlide::moving() const noexcept
+    {
+        return std::any_of(values.begin(), values.end(), [](const ValueGlide& v) { return v.left > 0; });
+    }
+
+    InsertSettings SoundUnit::SlotGlide::at(const InsertSettings& s, int offset) const noexcept
+    {
+        auto moved = s;
+        for (std::size_t i = 0; i < values.size(); ++i)
+            moved.p[i] = values[i].at(offset);
+        return moved;
+    }
+
+    void SoundUnit::SlotGlide::skip(int n) noexcept
+    {
+        for (auto& v : values)
+            v.skip(n);
     }
 
     void SoundUnit::panic() noexcept
@@ -493,6 +529,10 @@ namespace coolsynth::synth::v3
         float* dryLeft = dryBus.getWritePointer(0);
         float* dryRight = dryBus.getWritePointer(1);
         bool dryUsed = false;
+        if (mixPrimed)
+            spaceGlide.follow(settings.space, glideSamples);
+        else
+            spaceGlide.snap(settings.space);
         for (std::size_t p = 0; p < held; ++p)
         {
             // A layer left with every slot Off has no voices to render, but its inserts ring on, on silence, until their
@@ -518,6 +558,8 @@ namespace coolsynth::synth::v3
             {
                 for (auto& ring : insertTraces[p])
                     ring.restart();
+                for (auto& glide : insertGlides[p])
+                    glide.type = -1; // played again, it takes its values at once
                 continue;
             }
 
@@ -530,25 +572,30 @@ namespace coolsynth::synth::v3
             const bool routesMove = effectRoutesMove(routes, sourcesBefore[p], after);
             for (std::size_t slot = 0; unitShape.effects && slot < inserts[p].size(); ++slot)
             {
-                // The record keeps the values the effect is processed with: after the routes and Space (D382).
-                // A slot switched off is played as Off, its settings kept (WP10, D415).
-                if (! routesMove)
+                // The record keeps the values the effect is processed with: after the glide, the routes and Space
+                // (D382). A slot switched off is played as Off, its settings kept (WP10, D415).
+                const auto& set = settings.inserts[p][slot];
+                auto& glide = insertGlides[p][slot];
+                glide.follow(set, glideSamples, ! mixPrimed);
+                if (! routesMove && ! glide.moving() && ! spaceGlide.moving())
                 {
-                    const auto spaced = withSpace(settings.inserts[p][slot], settings.space);
+                    const auto spaced = withSpace(set, settings.space);
                     inserts[p][slot].process(partAudio, spaced.played(), beat);
                     if (live != nullptr)
                         live->layers[p].inserts[slot] = spaced.p;
                 }
                 else
-                    runInSteps(partAudio, n, beat, [&](juce::AudioBuffer<float>& piece, float t, const InsertContext& at)
+                    runInSteps(partAudio, n, beat, [&](juce::AudioBuffer<float>& piece, float t, const InsertContext& at, int end)
                     {
-                        auto moved = settings.inserts[p][slot];
-                        applyEffectRoutes(moved, false, static_cast<int>(slot), routes, between(sourcesBefore[p], after, t));
-                        const auto spaced = withSpace(moved, settings.space);
+                        auto moved = glide.at(set, end);
+                        if (routesMove)
+                            applyEffectRoutes(moved, false, static_cast<int>(slot), routes, between(sourcesBefore[p], after, t));
+                        const auto spaced = withSpace(moved, spaceGlide.at(end));
                         if (live != nullptr)
                             live->layers[p].inserts[slot] = spaced.p; // the block's last step is the one kept
                         inserts[p][slot].process(piece, spaced.played(), at);
                     });
+                glide.skip(n);
                 if (const int broken = scrubBroken(partAudio.getWritePointer(0), partAudio.getWritePointer(1), n); broken > 0)
                 {
                     inserts[p][slot].clear();
@@ -634,6 +681,7 @@ namespace coolsynth::synth::v3
                 ramps.dryRight.skip(n);
             }
         }
+        const bool firstBlock = ! mixPrimed;
         mixPrimed = true;
 
         // The master slots, F1 to F6 in turn; both parts' routes may move them.
@@ -643,25 +691,29 @@ namespace coolsynth::synth::v3
         for (std::size_t slot = 0; unitShape.effects && slot < masterSlots->size(); ++slot)
         {
             const StageClock masterClock { slowest, 10 + static_cast<int>(slot) };
-            if (! masterRoutesMove)
+            const auto& set = settings.master[slot];
+            auto& glide = masterGlides[slot];
+            glide.follow(set, glideSamples, firstBlock);
+            if (! masterRoutesMove && ! glide.moving() && ! spaceGlide.moving())
             {
-                const auto spaced = withSpace(settings.master[slot], settings.space);
+                const auto spaced = withSpace(set, settings.space);
                 (*masterSlots)[slot].process(stereo, spaced.played(), beat);
                 if (live != nullptr)
                     live->master[slot] = spaced.p;
             }
             else
-                runInSteps(stereo, n, beat, [&](juce::AudioBuffer<float>& piece, float t, const InsertContext& at)
+                runInSteps(stereo, n, beat, [&](juce::AudioBuffer<float>& piece, float t, const InsertContext& at, int end)
                 {
-                    auto moved = settings.master[slot];
-                    for (std::size_t p = 0; p < held; ++p)
+                    auto moved = glide.at(set, end);
+                    for (std::size_t p = 0; masterRoutesMove && p < held; ++p)
                         applyEffectRoutes(moved, true, static_cast<int>(slot), settings.parts[p].effectRoutes,
                                           between(sourcesBefore[p], parts[p]->effectSources(), t));
-                    const auto spaced = withSpace(moved, settings.space);
+                    const auto spaced = withSpace(moved, spaceGlide.at(end));
                     if (live != nullptr)
                         live->master[slot] = spaced.p; // the block's last step is the one kept
                     (*masterSlots)[slot].process(piece, spaced.played(), at);
                 });
+            glide.skip(n);
             if (const int broken = scrubBroken(l, r, n); broken > 0)
             {
                 (*masterSlots)[slot].clear();
@@ -670,6 +722,7 @@ namespace coolsynth::synth::v3
             if (live != nullptr)
                 pushTrace(masterTraces[slot], settings.master[slot].type != insertType::off, stereo, n);
         }
+        spaceGlide.skip(n);
 
         // The traces (WP10), 60 times a second: a layer's own over its lowest note, the master's over both layers'; an
         // empty slot's, and a layer's that did not play, zero. They go into the record only then; the tap keeps the
