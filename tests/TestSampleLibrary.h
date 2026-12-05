@@ -23,12 +23,17 @@
     Keys above 96 belong to no recording: the nearest one plays. Sustaining styles carry a loop
     over the middle of each recording. The manifest's gain is 1 and loudness does not follow
     velocity (veltrack 0), so levels in tests are the recordings' own.
+
+    Each recording rises over its first 2 ms (a raised cosine), as a trimmed recording starts: a sine
+    at full level from its first frame was the roughest start in the app's click detector under the
+    Time macro's shortest attack, rougher than any installed recording (the click fixes, TODO 48).
 */
 namespace coolsynth::testing
 {
     inline constexpr int testSampleRate = 44100;
     inline constexpr int testSampleFrames = 11025;
     inline constexpr int testLoopStart = 4410, testLoopEnd = 8820, testLoopFade = 1102;
+    inline constexpr int testRiseFrames = 88; // 2 ms: each recording's start, from silence
     inline constexpr const char* testManifestColumns =
         "# file | root | low key | high key | low velocity | high velocity | take | frames | rate | channels | loop start | loop end | loop fade | cents | gain dB\n";
 
@@ -52,7 +57,8 @@ namespace coolsynth::testing
         put32(dataBytes);
         for (int i = 0; i < testSampleFrames; ++i)
         {
-            const double v = amplitude * std::sin(2.0 * 3.14159265358979323846 * hz * i / testSampleRate);
+            const double rise = i < testRiseFrames ? 0.5 - 0.5 * std::cos(3.14159265358979323846 * i / testRiseFrames) : 1.0;
+            const double v = rise * amplitude * std::sin(2.0 * 3.14159265358979323846 * hz * i / testSampleRate);
             put16(static_cast<std::uint32_t>(static_cast<std::int16_t>(std::lround(v * 32767.0))) & 0xFFFFu);
         }
     }
