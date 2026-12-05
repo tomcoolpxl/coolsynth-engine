@@ -296,6 +296,8 @@ namespace coolsynth::synth::v3
         CircuitWatch* watch = nullptr; // the app's watch on the 808's circuits (D313)
         std::array<Lfo, globalLfoCount> globalLfos;
         std::vector<GlobalFrame> frames;
+        GlobalFrame currentFrame {}; // the grid's frame now playing (TODO 50): its sources as worked out at its start
+        int frameDone = Voice::maxSubBlock; // voice samples of it played; a whole frame means the next span begins one
         LfoClock chunkClock {};
         double ppqPerHostSample = 0.0;
         Envelope globalEnvelope;

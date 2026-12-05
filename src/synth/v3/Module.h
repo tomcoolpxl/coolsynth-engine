@@ -109,7 +109,18 @@ namespace coolsynth::synth::v3
         // can ramp a value across the sub-block instead of stepping it (the click fixes). Null (a module driven on its
         // own): no ramp.
         const SlotParams* previous = nullptr;
+        // A voice's cell (TODO 50): the values hold for cellSamples voice samples, which the host's blocks may cut into
+        // pieces; cellDone of them were played before this call. 0: the call is its own sub-block. The slot then hands
+        // a piece the values the cell's ramps had reached (`previous`), and the ramps run to the cell's end.
+        int cellSamples = 0;
+        int cellDone = 0;
     };
+
+    /** How many samples a value ramps over from this call's first: the rest of the voice's cell (TODO 50), or the call. */
+    [[nodiscard]] inline int rampLength(const SlotParams& params, int numSamples) noexcept
+    {
+        return params.cellSamples > 0 ? std::max(numSamples, params.cellSamples - params.cellDone) : numSamples;
+    }
 
     /** A value given once a sub-block, ramped across it from what the module was given the sub-block before: the value
         at sample s of n. Exactly `now` at every sample when it did not move. */
@@ -130,7 +141,7 @@ namespace coolsynth::synth::v3
     {
         const float now = std::clamp(params.combineAmount, 0.0f, 1.0f);
         const bool sameMode = params.previous != nullptr && params.previous->combine == params.combine;
-        return SubBlockRamp(now, sameMode ? std::clamp(params.previous->combineAmount, 0.0f, 1.0f) : now, numSamples);
+        return SubBlockRamp(now, sameMode ? std::clamp(params.previous->combineAmount, 0.0f, 1.0f) : now, rampLength(params, numSamples));
     }
 
     /** One of a module's values ramped across the sub-block from what it was given the sub-block before (audit M1):
@@ -139,7 +150,7 @@ namespace coolsynth::synth::v3
     [[nodiscard]] inline SubBlockRamp valueRamp(const SlotParams& params, int index, int numSamples) noexcept
     {
         const float now = params.p[static_cast<std::size_t>(index)];
-        return SubBlockRamp(now, params.previous != nullptr ? params.previous->p[static_cast<std::size_t>(index)] : now, numSamples);
+        return SubBlockRamp(now, params.previous != nullptr ? params.previous->p[static_cast<std::size_t>(index)] : now, rampLength(params, numSamples));
     }
 
     /** A generator's equal-power pan: the left and right gains of a pan of -1..1. */
@@ -155,7 +166,8 @@ namespace coolsynth::synth::v3
     {
         SubBlockRamp left, right;
 
-        PanRamp(const SlotParams& params, int numSamples) noexcept : PanRamp(params.pan, params.previous != nullptr ? params.previous->pan : params.pan, numSamples) {}
+        PanRamp(const SlotParams& params, int numSamples) noexcept
+            : PanRamp(params.pan, params.previous != nullptr ? params.previous->pan : params.pan, rampLength(params, numSamples)) {}
 
         PanRamp(float now, float before, int numSamples) noexcept
             : PanRamp(panGainsOf(now), before == now ? panGainsOf(now) : panGainsOf(before), numSamples) {}
@@ -542,7 +554,8 @@ namespace coolsynth::synth::v3
         void process(float* left, float* right, int numSamples, const SlotParams& params) noexcept
         {
             jassert(prepared && numSamples <= maxSubBlock);
-            applyPendingType();
+            if (params.cellDone == 0) // a type waits for a cell's start: a piece's values are its cell's type's (TODO 50)
+                applyPendingType();
             blendedLink = false;
 
             if (fadeRemaining <= 0)
@@ -617,6 +630,7 @@ namespace coolsynth::synth::v3
             Variant module;
             SlotMemory memory;
             SlotParams last {};   // what the module was given in its last sub-block
+            SlotParams cellBefore {}; // what it was given before its current cell began (TODO 50)
             bool hasLast = false;
         };
 
@@ -703,7 +717,23 @@ namespace coolsynth::synth::v3
                     clamped.p[static_cast<std::size_t>(i)] = std::clamp(params.p[static_cast<std::size_t>(i)], range.min, range.max);
                 }
 
-            const SlotParams previous = instance.hasLast ? instance.last : clamped;
+            SlotParams previous = instance.hasLast ? instance.last : clamped;
+            if (params.cellDone > 0 && params.cellSamples > 0 && instance.hasLast)
+            {
+                // A piece of a cell the host's block cut (TODO 50): its ramps go on from where they stood when the cell's
+                // first piece ended, so the two pieces play as one sub-block would.
+                const float t = static_cast<float>(params.cellDone) / static_cast<float>(params.cellSamples);
+                const auto along = [t](float before, float now) { return before + (now - before) * t; };
+                const SlotParams& before = instance.cellBefore;
+                previous = clamped;
+                for (std::size_t i = 0; i < previous.p.size(); ++i)
+                    previous.p[i] = along(before.p[i], clamped.p[i]);
+                previous.level = along(before.level, clamped.level);
+                previous.pan = along(before.pan, clamped.pan);
+                previous.combineAmount = before.combine == clamped.combine ? along(before.combineAmount, clamped.combineAmount) : clamped.combineAmount;
+            }
+            else
+                instance.cellBefore = previous;
             clamped.previous = &previous;
             std::visit([&](auto& module)
             {

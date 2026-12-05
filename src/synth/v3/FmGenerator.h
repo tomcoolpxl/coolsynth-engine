@@ -113,7 +113,7 @@ namespace coolsynth::synth::v3
                 primed = true;
             }
 
-            const double steps = static_cast<double>(std::max(1, numSamples));
+            const double steps = static_cast<double>(std::max(1, rampLength(params, numSamples)));
             const double indexStep = (targetIndex - currentIndex) / steps;
             const double feedbackStep = (targetFeedback - currentFeedback) / steps;
             const double carrierStepStep = (targetCarrierStep - currentCarrierStep) / steps;

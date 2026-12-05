@@ -105,7 +105,7 @@ namespace coolsynth::synth::v3
                 gains = level;
                 primed = true;
             }
-            const float inverse = 1.0f / static_cast<float>(std::max(1, numSamples));
+            const float inverse = 1.0f / static_cast<float>(std::max(1, rampLength(params, numSamples)));
             std::array<float, formants> gStep {}, levelStep {};
             for (std::size_t i = 0; i < gStep.size(); ++i)
             {
@@ -227,7 +227,7 @@ namespace coolsynth::synth::v3
                 polarityNow = sign;
                 primed = true;
             }
-            const float delayStep = (targetDelay - delay) / static_cast<float>(std::max(1, numSamples));
+            const float delayStep = (targetDelay - delay) / static_cast<float>(std::max(1, rampLength(params, numSamples)));
             // The polarity changed under a note glides through 0 over polarityGlideSeconds (audit L5): flipped at
             // once, the loop's sign change comes back out of the line a period later as a step.
             const float polarityStep = 2.0f / (polarityGlideSeconds * sampleRate);

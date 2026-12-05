@@ -134,7 +134,7 @@ namespace coolsynth::synth::v3
                 primed = true;
             }
 
-            const float inverse = 1.0f / static_cast<float>(std::max(1, numSamples));
+            const float inverse = 1.0f / static_cast<float>(std::max(1, rampLength(params, numSamples)));
             const float gStep = (gTarget - g) * inverse;
             const float kStep = (kTarget - k) * inverse;
 
@@ -190,8 +190,14 @@ namespace coolsynth::synth::v3
             }
 #endif
 
-            g = gTarget;
-            k = kTarget;
+            // A piece that ends inside the voice's cell leaves the ramp where it is; the cell's end arrives (TODO 50).
+            if (numSamples >= rampLength(params, numSamples))
+            {
+                g = gTarget;
+                k = kTarget;
+            }
+            else
+                g = gRamp;
         }
 
     private:

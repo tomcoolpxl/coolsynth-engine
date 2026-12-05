@@ -160,7 +160,7 @@ namespace coolsynth::synth::v3
                 k = kTarget;
                 primed = true;
             }
-            const float inverse = 1.0f / static_cast<float>(std::max(1, numSamples));
+            const float inverse = 1.0f / static_cast<float>(std::max(1, rampLength(params, numSamples)));
             const float gStep = (gTarget - g) * inverse;
             const float kStep = (kTarget - k) * inverse;
             const float morphStep = (morphTarget - morphValue) * inverse;
@@ -184,9 +184,12 @@ namespace coolsynth::synth::v3
                     leftSamples[i] = tick(left, inL, g, a1, a2, k, tap);
                     rightSamples[i] = tick(right, inR, g, a1, a2, k, tap);
                 }
-                g = gTarget;
-                k = kTarget;
-                morphValue = morphTarget;
+                if (numSamples >= rampLength(params, numSamples)) // else the ramp goes on in the cell's next piece (TODO 50)
+                {
+                    g = gTarget;
+                    k = kTarget;
+                    morphValue = morphTarget;
+                }
                 return;
             }
 
@@ -212,9 +215,12 @@ namespace coolsynth::synth::v3
                     rightSamples[i] += sid6581Leak * inR;
                 }
             }
-            g = gTarget;
-            k = kTarget;
-            morphValue = morphTarget;
+            if (numSamples >= rampLength(params, numSamples)) // else the ramp goes on in the cell's next piece (TODO 50)
+            {
+                g = gTarget;
+                k = kTarget;
+                morphValue = morphTarget;
+            }
         }
 
     private:

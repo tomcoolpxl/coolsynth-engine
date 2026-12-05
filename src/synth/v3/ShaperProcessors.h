@@ -226,7 +226,7 @@ namespace coolsynth::synth::v3
                 meanLength = bias != 0.0f ? static_cast<int>(startMeanSeconds * sampleRate) : 0;
                 primed = true;
             }
-            const float inverse = 1.0f / static_cast<float>(std::max(1, numSamples));
+            const float inverse = 1.0f / static_cast<float>(std::max(1, rampLength(params, numSamples)));
             const float gainStep = (targetGain - gain) * inverse;
             const float biasStep = (targetBias - bias) * inverse;
 
@@ -399,7 +399,7 @@ namespace coolsynth::synth::v3
                 toneShare = toneOn ? 1.0f : 0.0f;
                 primed = true;
             }
-            const double gainStep = (targetGain - gain) / static_cast<double>(std::max(1, numSamples));
+            const double gainStep = (targetGain - gain) / static_cast<double>(std::max(1, rampLength(params, numSamples)));
             const float toneTarget = toneOn ? 1.0f : 0.0f;
 
             // The larger of the two peaks: the tube's bias saturates its negative side harder. It changes only while

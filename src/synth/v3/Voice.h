@@ -162,6 +162,9 @@ namespace coolsynth::synth::v3
         Combine combine = Combine::off;
         float combineAmount = 0.5f;
         int userSound = -1; // the user's own sound this slot plays (a UserLibrary handle), or -1 for the slot's own choice
+        // The levelling gain of that file (CoolSynth's D235, D425, WP10 chunk 11), in dB on the slot's level: measured on
+        // the form the slot plays when the slot takes the file; the file itself is never changed. 0 with no file.
+        float userGainDb = 0.0f;
         // Switched off (CoolSynth's WP10, D390, D415): silent, its settings kept; it plays as the Off type, through the
         // slot's type crossfade, so off and on never click. Its link to the next slot goes with it.
         bool on = true;
@@ -202,8 +205,9 @@ namespace coolsynth::synth::v3
         ModSources sources {}; // global sources; the voice adds its local ones on top
         LfoClock clock {};     // tempo, and song position at the start of the render call
         double ppqPerSample = 0.0;           // song position per voice sample
-        const GlobalFrame* frames = nullptr; // one per sub-block of the render call, or none
+        const GlobalFrame* frames = nullptr; // the part's frames over the render call, on its grid (frames[0] the one it starts in), or none
         int frameCount = 0;
+        int frameCarried = 0; // voice samples of frames[0] played before the render call: a sample at offset o is in frame (frameCarried + o) / maxSubBlock
         std::uint32_t* takeTurn = nullptr;   // the part's count of takes played: each part its own, no global (D162)
         CircuitWatch* watch = nullptr;       // the app's watch on the 808's circuits, or none (CoolSynth's D313)
         bool live = false;                   // a window wants this block's live record: keep what each slot is given (LiveTap.h)
@@ -357,8 +361,12 @@ namespace coolsynth::synth::v3
         [[nodiscard]] std::array<float, envelopeCount> envelopeTimeFactors(const ModSources& base, const NoteStart& start, float random) const noexcept;
         void startEnvelopes(const std::array<float, envelopeCount>& timeFactors, bool overSound = false) noexcept; // overSound: a sounding voice restarted
         void retarget(int noteNumber, float detuneCents, bool glide) noexcept;
-        void renderSubBlock(float* left, float* right, int offset, int n, const VoiceSettings& settings, const VoiceGlobals& globals,
-                            float* const* taps) noexcept;
+        /** A cell's start (TODO 50): the modulation, the pitch and every slot's values for its `length` voice samples,
+            read once, as one sub-block of that length would read them, whatever host blocks it is played in. */
+        void beginCell(int offset, int length, const VoiceSettings& settings, const VoiceGlobals& globals) noexcept;
+        /** `n` samples of the cell from `cellDone` on, with the values beginCell read. */
+        void renderPiece(float* left, float* right, int offset, int n, const VoiceSettings& settings, const VoiceGlobals& globals,
+                         float* const* taps) noexcept;
         void advancePitch(int n, const VoiceSettings& settings) noexcept;
         /** While a glide set in the sound moves the pitch: the sub-block that moves it glideStepSemitones at most. */
         [[nodiscard]] int glideSubBlock(const VoiceSettings& settings) const noexcept;
@@ -408,8 +416,18 @@ namespace coolsynth::synth::v3
         float targetPitch = 60.0f;
         float glideSpan = 0.0f;
         bool pitchSliding = false; // a sounding voice's jump with no glide, sliding over pitchSlideSeconds
-        int glideClock = 0;        // voice samples since the glide or slide began: its cells' grid (TODO 49)
-        int pitchAdvance = 0;      // the samples the pitch moves at this sub-block's start
+        // The cells (TODO 49, 50): the voice reads its modulation, pitch and slot values once a cell of up to
+        // maxSubBlock voice samples (shorter while the pitch glides or slides). A cell carries on across the host's
+        // blocks, so a block that cuts one in two plays both pieces with the same values: the grid starts at the note,
+        // a glide or a steal, never at a host block, and a sound is the same at any block the host sends.
+        int cellLength = 0;        // the cell's length in voice samples
+        int cellDone = 0;          // of it already played; 0: the next sample starts a cell
+        std::array<SlotParams, generatorSlotCount> cellGenerators {};
+        std::array<SlotParams, processorSlotCount> cellProcessors {};
+        std::array<float, generatorSlotCount> cellLevelFrom {};
+        float cellVcaFrom = 1.0f, cellVcaStep = 0.0f;
+        std::array<float, localLfoCount> cellLfoRateScale { 1.0f, 1.0f };
+        std::size_t cellLiveSlot = generatorSlotCount;
         float releaseVelocity = 0.0f;
         float noteRandom = 0.0f;
         float polyPressure = 0.0f;     // the key's own pressure, as last sent

@@ -178,7 +178,7 @@ namespace coolsynth::synth::v3
                 toneShare = toneTarget;
                 rampsPrimed = true;
             }
-            const float rampScale = 1.0f / static_cast<float>(std::max(1, numSamples));
+            const float rampScale = 1.0f / static_cast<float>(std::max(1, rampLength(params, numSamples)));
             const float driveStep = (driveTarget - driveNow) * rampScale;
             const float driveMixStep = (driveMixTarget - driveMixNow) * rampScale;
             const bool driven = driveMixTarget > 0.0f || driveMixNow > 0.0f;
@@ -201,7 +201,7 @@ namespace coolsynth::synth::v3
             // every 8 samples (each change makes its output filter analyse again), the others' low-pass every sample.
             const float toneBefore = params.previous != nullptr ? juce::jlimit(0.0f, 1.0f, params.previous->p[tone]) : toneAmount;
             const bool toneMoving = toneBefore != toneAmount;
-            const auto toneAt = [&](int s) { return toneBefore + (toneAmount - toneBefore) * std::min(1.0f, static_cast<float>(s + 1) / static_cast<float>(numSamples)); };
+            const auto toneAt = [&](int s) { return toneBefore + (toneAmount - toneBefore) * std::min(1.0f, static_cast<float>(s + 1) / static_cast<float>(rampLength(params, numSamples))); };
 
             for (int s = 0; s < numSamples; ++s)
             {

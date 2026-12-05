@@ -247,7 +247,7 @@ namespace coolsynth::synth::v3
                 primed = true;
             }
 
-            const double inverse = 1.0 / static_cast<double>(std::max(1, numSamples));
+            const double inverse = 1.0 / static_cast<double>(std::max(1, rampLength(params, numSamples)));
             std::array<double, 4> indexDelta {}, levelDelta {}, stepDelta {};
             for (std::size_t i = 0; i < 4; ++i)
             {

@@ -135,6 +135,7 @@ namespace coolsynth::synth::v3
 
             // The copies' and the sub's gains move across the sub-block from the last one's (M1): held, a pan, Sub,
             // Mix or Spread route stepped them at 3 kHz. Exactly the gains while they rest.
+            const int ramp = rampLength(params, numSamples); // to the end of the voice's cell (TODO 50)
             std::array<CopyGains, maxUnison> gainsTo = gains, gainsStep {};
             CopyGains subFrom = subGains, subStep {};
             bool gainsMoving = false;
@@ -155,7 +156,7 @@ namespace coolsynth::synth::v3
                         gainsMoving = gainsMoving || differs(gainsFrom[static_cast<std::size_t>(i)], gains[static_cast<std::size_t>(i)]);
                     if (gainsMoving)
                     {
-                        const float per = 1.0f / static_cast<float>(std::max(1, numSamples));
+                        const float per = 1.0f / static_cast<float>(std::max(1, ramp));
                         const auto stepOf = [per](const CopyGains& from, const CopyGains& to)
                         { return CopyGains { (to.left - from.left) * per, (to.right - from.right) * per, (to.mono - from.mono) * per }; };
                         for (int i = 0; i < count; ++i)
@@ -178,12 +179,12 @@ namespace coolsynth::synth::v3
                     const auto index = static_cast<std::size_t>(i);
                     const CopyGains& to = gainsTo[index];
                     const CopyGains& st = gainsStep[index];
-                    gains[index] = s + 1 >= numSamples ? to : CopyGains { to.left - st.left * (static_cast<float>(numSamples) - k),
-                                                                          to.right - st.right * (static_cast<float>(numSamples) - k),
-                                                                          to.mono - st.mono * (static_cast<float>(numSamples) - k) };
+                    gains[index] = s + 1 >= ramp ? to : CopyGains { to.left - st.left * (static_cast<float>(ramp) - k),
+                                                                          to.right - st.right * (static_cast<float>(ramp) - k),
+                                                                          to.mono - st.mono * (static_cast<float>(ramp) - k) };
                 }
                 subGains = { subFrom.left + subStep.left * k, subFrom.right + subStep.right * k, subFrom.mono + subStep.mono * k };
-                if (s + 1 >= numSamples)
+                if (s + 1 >= ramp)
                     subGains = panGains(params.pan, subLevel);
             };
 

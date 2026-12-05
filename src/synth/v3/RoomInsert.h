@@ -30,8 +30,9 @@
     Size sets the decay time, 0.1 s to 1.2 s (0.1 * 12^Size), the room's dimensions (growing
     with the root of the decay time) and its walls' loss (from Sabine's formula for that volume
     and decay time), so reflections spread out and last longer together. The wet sound is
-    brought to the same level at every Size. A change of Size fades the room out, rebuilds it and
-    fades it in (30 ms): its delay lines cannot change length while they sound.
+    brought to the same level at every Size. A change of Size builds the room at the new Size in a
+    second set of delay lines (they cannot change length while they sound) and crossfades it in over
+    20 ms, its reflections rising from nothing so its late field fills without a step (TODO 50).
 */
 namespace coolsynth::synth::v3
 {
@@ -48,6 +49,8 @@ namespace coolsynth::synth::v3
 
         static constexpr int lineCount = 16;
         static constexpr int tapCount = 24;
+        /** A change of Size: the room at the new Size comes in over this while the old one goes (TODO 50). */
+        static constexpr double sizeCrossfadeSeconds = 0.02;
 
         /** The decay time (60 dB) a Size asks for. */
         [[nodiscard]] static double reverbSeconds(float size) noexcept
@@ -59,9 +62,10 @@ namespace coolsynth::synth::v3
         {
             sampleRate = std::max(8000.0, newSampleRate);
             earlyLine.assign(static_cast<std::size_t>(std::ceil(0.1 * sampleRate)) + 8, 0.0f);
-            for (int j = 0; j < lineCount; ++j)
-                lines[static_cast<std::size_t>(j)].assign(static_cast<std::size_t>(std::ceil(lineMs[static_cast<std::size_t>(j)] * 0.001 * 2.01 * sampleRate)) + 8, 0.0f);
-            fadeStep = static_cast<float>(1.0 / (0.015 * sampleRate));
+            for (auto& room : rooms)
+                for (int j = 0; j < lineCount; ++j)
+                    room.lines[static_cast<std::size_t>(j)].assign(static_cast<std::size_t>(std::ceil(lineMs[static_cast<std::size_t>(j)] * 0.001 * 2.01 * sampleRate)) + 8, 0.0f);
+            crossfadeTotal = std::max(1, static_cast<int>(std::lround(sizeCrossfadeSeconds * sampleRate)));
             configured = false;
             clear();
         }
@@ -70,14 +74,10 @@ namespace coolsynth::synth::v3
         void clear() noexcept
         {
             std::fill(earlyLine.begin(), earlyLine.end(), 0.0f);
-            for (auto& line : lines)
-                std::fill(line.begin(), line.end(), 0.0f);
-            lowPassed.fill(0.0f);
-            heads.fill(0);
             earlyWrite = 0;
-            tapState = { 0.0f, 0.0f };
-            fade = 1.0f;
-            fadingOut = false;
+            for (auto& room : rooms)
+                room.empty();
+            crossfadeLeft = 0;
             firstBlock = true;
         }
 
@@ -91,23 +91,32 @@ namespace coolsynth::synth::v3
             const float damping = std::clamp(settings.damping, 0.0f, 1.0f);
             if (! configured)
             {
-                configure(size, damping);
+                configure(rooms[current], size, damping);
                 configured = true;
             }
-            else if (std::abs(size - activeSize) > 0.004f)
+            else if (crossfadeLeft == 0 && std::abs(size - rooms[current].activeSize) > 0.004f)
             {
-                fadingOut = true; // the room is rebuilt at this size once it has faded out
+                // A room's delay lines cannot change length while they sound: the room at the new Size is built in the
+                // other set of lines and crossfaded in (raised cosine) while the old one goes; the new one's reflections
+                // rise from nothing with it, so its late field fills without a step (TODO 50). A further change waits for
+                // the crossfade's end.
+                current = 1 - current;
+                rooms[current].empty();
+                configure(rooms[current], size, damping);
+                crossfadeLeft = crossfadeTotal;
             }
+            Room& room = rooms[current];
+            Room& old = rooms[1 - current];
             // A change of Damping moves the filters and the level across the block from the last block's values: set
             // at once, the wet level and the reflections' filter stepped (C15).
             bool dampingMoving = false;
-            if (std::abs(damping - activeDamping) > 1.0e-4f)
+            if (std::abs(damping - room.activeDamping) > 1.0e-4f)
             {
-                gainFrom = lineGain;
-                dampFrom = lineDamp;
-                tapFrom = tapCoefficient;
-                wetFrom = wetGain;
-                setDamping(damping);
+                room.gainFrom = room.lineGain;
+                room.dampFrom = room.lineDamp;
+                room.tapFrom = room.tapCoefficient;
+                room.wetFrom = room.wetGain;
+                setDamping(room, damping);
                 dampingMoving = true;
             }
 
@@ -125,6 +134,7 @@ namespace coolsynth::synth::v3
             auto* left = stereo.getWritePointer(0);
             auto* right = stereo.getWritePointer(1);
             const int earlyLength = static_cast<int>(earlyLine.size());
+            const float crossfadeScale = 1.0f / static_cast<float>(crossfadeTotal);
 
             for (int s = 0; s < numSamples; ++s)
             {
@@ -134,82 +144,24 @@ namespace coolsynth::synth::v3
 
                 earlyLine[static_cast<std::size_t>(earlyWrite)] = 0.5f * (dryLeft + dryRight);
 
-                // Early reflections: each microphone's 24 paths.
-                float earlyLeft = 0.0f, earlyRight = 0.0f;
-                for (int t = 0; t < tapCount; ++t)
-                {
-                    int at = earlyWrite - tapDelay[0][static_cast<std::size_t>(t)];
-                    if (at < 0)
-                        at += earlyLength;
-                    earlyLeft += tapGain[0][static_cast<std::size_t>(t)] * earlyLine[static_cast<std::size_t>(at)];
-                    at = earlyWrite - tapDelay[1][static_cast<std::size_t>(t)];
-                    if (at < 0)
-                        at += earlyLength;
-                    earlyRight += tapGain[1][static_cast<std::size_t>(t)] * earlyLine[static_cast<std::size_t>(at)];
-                }
-                earlyWrite = (earlyWrite + 1) % earlyLength;
                 const float t = dampingMoving ? static_cast<float>(s + 1) / static_cast<float>(numSamples) : 1.0f;
-                const float tap = dampingMoving ? tapFrom + (tapCoefficient - tapFrom) * t : tapCoefficient;
-                tapState[0] = (1.0f - tap) * earlyLeft + tap * tapState[0];
-                tapState[1] = (1.0f - tap) * earlyRight + tap * tapState[1];
-                earlyLeft = tapState[0];
-                earlyRight = tapState[1];
-
-                // Late field: read the lines, take each one's loss, mix them, feed them again.
-                std::array<float, lineCount> mixed;
-                float lateLeft = 0.0f, lateRight = 0.0f;
-                for (int j = 0; j < lineCount; ++j)
+                float rise = 1.0f, fall = 0.0f;
+                if (crossfadeLeft > 0)
                 {
-                    const auto index = static_cast<std::size_t>(j);
-                    const float g = dampingMoving ? gainFrom[index] + (lineGain[index] - gainFrom[index]) * t : lineGain[index];
-                    const float d = dampingMoving ? dampFrom[index] + (lineDamp[index] - dampFrom[index]) * t : lineDamp[index];
-                    float v = g * lines[index][static_cast<std::size_t>(heads[index])] + d * lowPassed[index];
-                    if (std::abs(v) < 1.0e-18f)
-                        v = 0.0f;
-                    lowPassed[index] = v;
-                    mixed[index] = v;
-                    lateLeft += sign(3, j) * v;
-                    lateRight += sign(5, j) * v;
+                    --crossfadeLeft;
+                    const float done = 1.0f - static_cast<float>(crossfadeLeft) * crossfadeScale;
+                    rise = 0.5f - 0.5f * std::cos(juce::MathConstants<float>::pi * done);
+                    fall = 1.0f - rise;
                 }
-                hadamard(mixed);
-                const float feed = lateSend * 0.5f * (earlyLeft + earlyRight);
-                for (int j = 0; j < lineCount; ++j)
-                {
-                    const auto index = static_cast<std::size_t>(j);
-                    lines[index][static_cast<std::size_t>(heads[index])] = 0.25f * (mixed[index] + sign(15, j) * feed);
-                    heads[index] = (heads[index] + 1) % lineLength[index];
-                }
+                float wetLeft = 0.0f, wetRight = 0.0f;
+                room.run(earlyLine, earlyWrite, earlyLength, rise, 1.0f, dampingMoving, t, wetLeft, wetRight);
+                if (fall > 0.0f)
+                    old.run(earlyLine, earlyWrite, earlyLength, 1.0f, fall, false, 1.0f, wetLeft, wetRight);
+                earlyWrite = (earlyWrite + 1) % earlyLength;
 
-                const float wet = dampingMoving ? wetFrom + (wetGain - wetFrom) * t : wetGain;
-                float wetLeft = wet * (earlyLeft + 0.25f * lateLeft);
-                float wetRight = wet * (earlyRight + 0.25f * lateRight);
                 const float mid = 0.5f * (wetLeft + wetRight), side = 0.5f * (wetLeft - wetRight) * width;
-                wetLeft = (mid + side) * fade;
-                wetRight = (mid - side) * fade;
-
-                left[s] = dryLeft * (1.0f - mix) + wetLeft * mix;
-                right[s] = dryRight * (1.0f - mix) + wetRight * mix;
-
-                if (fadingOut)
-                {
-                    fade -= fadeStep;
-                    if (fade <= 0.0f)
-                    {
-                        fade = 0.0f;
-                        fadingOut = false;
-                        for (auto& line : lines)
-                            std::fill(line.begin(), line.end(), 0.0f);
-                        lowPassed.fill(0.0f);
-                        heads.fill(0);
-                        tapState = { 0.0f, 0.0f };
-                        configure(size, damping); // the reflections' line keeps the part's sound: the new room has something to answer
-                        dampingMoving = false;    // silent here: the rebuilt room takes its own values
-                    }
-                }
-                else if (fade < 1.0f)
-                {
-                    fade = std::min(1.0f, fade + fadeStep);
-                }
+                left[s] = dryLeft * (1.0f - mix) + (mid + side) * mix;
+                right[s] = dryRight * (1.0f - mix) + (mid - side) * mix;
             }
         }
 
@@ -239,31 +191,115 @@ namespace coolsynth::synth::v3
                     }
         }
 
-        void setDamping(float damping) noexcept
+        static constexpr float lateSend = 5.0f; // the late field's share: with it the decay runs straight from the first reflection on
+
+        /** One room at one Size: its reflections' taps on the shared line of the part's sound, and its late field. */
+        struct Room
         {
-            activeDamping = damping;
-            tapCoefficient = static_cast<float>(std::exp(-2.0 * juce::MathConstants<double>::pi * (12000.0 - 8000.0 * damping) / sampleRate));
+            std::array<std::vector<float>, lineCount> lines;
+            std::array<int, lineCount> lineLength {};
+            std::array<int, lineCount> heads {};
+            std::array<float, lineCount> lineGain {};
+            std::array<float, lineCount> lineDamp {};
+            std::array<float, lineCount> lowPassed {};
+            std::array<std::array<int, tapCount>, 2> tapDelay {};
+            std::array<std::array<float, tapCount>, 2> tapGain {};
+            std::array<float, 2> tapState { 0.0f, 0.0f };
+            float tapCoefficient = 0.0f;
+            std::array<float, lineCount> gainFrom {}, dampFrom {};
+            float tapFrom = 0.0f, wetFrom = 1.0f;
+            float activeSize = 0.4f, activeDamping = 0.5f;
+            double activeSeconds = 0.3;
+            float wetGain = 1.0f;
+
+            void empty() noexcept
+            {
+                for (auto& line : lines)
+                    std::fill(line.begin(), line.end(), 0.0f);
+                lowPassed.fill(0.0f);
+                heads.fill(0);
+                tapState = { 0.0f, 0.0f };
+            }
+
+            /** One sample: the reflections at `rise` (what feeds the late field too), the wet sound at `out`, added in. */
+            void run(const std::vector<float>& early, int write, int earlyLength, float rise, float out, bool dampingMoving, float t,
+                     float& wetLeft, float& wetRight) noexcept
+            {
+                // Early reflections: each microphone's 24 paths.
+                float earlyLeft = 0.0f, earlyRight = 0.0f;
+                for (int k = 0; k < tapCount; ++k)
+                {
+                    int at = write - tapDelay[0][static_cast<std::size_t>(k)];
+                    if (at < 0)
+                        at += earlyLength;
+                    earlyLeft += tapGain[0][static_cast<std::size_t>(k)] * early[static_cast<std::size_t>(at)];
+                    at = write - tapDelay[1][static_cast<std::size_t>(k)];
+                    if (at < 0)
+                        at += earlyLength;
+                    earlyRight += tapGain[1][static_cast<std::size_t>(k)] * early[static_cast<std::size_t>(at)];
+                }
+                const float tap = dampingMoving ? tapFrom + (tapCoefficient - tapFrom) * t : tapCoefficient;
+                tapState[0] = (1.0f - tap) * earlyLeft * rise + tap * tapState[0];
+                tapState[1] = (1.0f - tap) * earlyRight * rise + tap * tapState[1];
+                earlyLeft = tapState[0];
+                earlyRight = tapState[1];
+
+                // Late field: read the lines, take each one's loss, mix them, feed them again.
+                std::array<float, lineCount> mixed;
+                float lateLeft = 0.0f, lateRight = 0.0f;
+                for (int j = 0; j < lineCount; ++j)
+                {
+                    const auto index = static_cast<std::size_t>(j);
+                    const float g = dampingMoving ? gainFrom[index] + (lineGain[index] - gainFrom[index]) * t : lineGain[index];
+                    const float d = dampingMoving ? dampFrom[index] + (lineDamp[index] - dampFrom[index]) * t : lineDamp[index];
+                    float v = g * lines[index][static_cast<std::size_t>(heads[index])] + d * lowPassed[index];
+                    if (std::abs(v) < 1.0e-18f)
+                        v = 0.0f;
+                    lowPassed[index] = v;
+                    mixed[index] = v;
+                    lateLeft += sign(3, j) * v;
+                    lateRight += sign(5, j) * v;
+                }
+                hadamard(mixed);
+                const float feed = lateSend * 0.5f * (earlyLeft + earlyRight);
+                for (int j = 0; j < lineCount; ++j)
+                {
+                    const auto index = static_cast<std::size_t>(j);
+                    lines[index][static_cast<std::size_t>(heads[index])] = 0.25f * (mixed[index] + sign(15, j) * feed);
+                    heads[index] = (heads[index] + 1) % lineLength[index];
+                }
+
+                const float wet = (dampingMoving ? wetFrom + (wetGain - wetFrom) * t : wetGain) * out;
+                wetLeft += wet * (earlyLeft + 0.25f * lateLeft);
+                wetRight += wet * (earlyRight + 0.25f * lateRight);
+            }
+        };
+
+        void setDamping(Room& room, float damping) const noexcept
+        {
+            room.activeDamping = damping;
+            room.tapCoefficient = static_cast<float>(std::exp(-2.0 * juce::MathConstants<double>::pi * (12000.0 - 8000.0 * damping) / sampleRate));
             // Jot's absorbent filter: the decay time at the top of the band is `ratio` times the one at the bottom.
             const double ratio = 0.85 - 0.6 * static_cast<double>(damping);
             for (int j = 0; j < lineCount; ++j)
             {
                 const auto index = static_cast<std::size_t>(j);
-                const double gain = std::pow(10.0, -3.0 * static_cast<double>(lineLength[index]) / sampleRate / activeSeconds);
+                const double gain = std::pow(10.0, -3.0 * static_cast<double>(room.lineLength[index]) / sampleRate / room.activeSeconds);
                 const double pole = 1.0 - 2.0 / (1.0 + std::pow(gain, 1.0 - 1.0 / ratio));
-                lineGain[index] = static_cast<float>(gain * (1.0 - pole));
-                lineDamp[index] = static_cast<float>(pole);
+                room.lineGain[index] = static_cast<float>(gain * (1.0 - pole));
+                room.lineDamp[index] = static_cast<float>(pole);
             }
             // The wet sound's level for a steady input, measured on the prototype over Size and Damping, taken out.
-            const double s = static_cast<double>(activeSize);
+            const double s = static_cast<double>(room.activeSize);
             const double levelDb = -1.87 * s * s + 7.78 * s - 5.11 - 3.9 * (static_cast<double>(damping) - 0.5);
-            wetGain = static_cast<float>(std::pow(10.0, -levelDb / 20.0));
+            room.wetGain = static_cast<float>(std::pow(10.0, -levelDb / 20.0));
         }
 
-        void configure(float size, float damping) noexcept
+        void configure(Room& room, float size, float damping) const noexcept
         {
-            activeSize = size;
-            activeSeconds = reverbSeconds(size);
-            const double scale = std::sqrt(activeSeconds / 0.3);
+            room.activeSize = size;
+            room.activeSeconds = reverbSeconds(size);
+            const double scale = std::sqrt(room.activeSeconds / 0.3);
             const std::array<double, 3> box { 5.0 * scale, 3.9 * scale, 2.7 * scale };
             const std::array<double, 3> source { 0.31 * box[0], 0.42 * box[1], 0.40 * box[2] };
             const std::array<std::array<double, 3>, 2> microphones {{ { 0.55 * box[0], 0.33 * box[1], 0.50 * box[2] },
@@ -271,7 +307,7 @@ namespace coolsynth::synth::v3
             // Sabine: decay time = 0.161 V / (S a). The walls' loss a for this volume and decay time; a reflection keeps sqrt(1 - a).
             const double volume = box[0] * box[1] * box[2];
             const double surface = 2.0 * (box[0] * box[1] + box[0] * box[2] + box[1] * box[2]);
-            const double reflection = std::sqrt(1.0 - std::min(0.95, 0.161 * volume / (surface * activeSeconds)));
+            const double reflection = std::sqrt(1.0 - std::min(0.95, 0.161 * volume / (surface * room.activeSeconds)));
             const int longest = static_cast<int>(earlyLine.size()) - 2;
 
             for (int m = 0; m < 2; ++m)
@@ -296,9 +332,9 @@ namespace coolsynth::synth::v3
                             for (std::size_t axis = 0; axis < 3; ++axis) // an odd count of reflections along an axis mirrors the source in it
                                 image[axis] = n[axis] * box[axis] + (n[axis] % 2 == 0 ? source[axis] : box[axis] - source[axis]);
                             const double distance = distanceTo(image);
-                            tapDelay[static_cast<std::size_t>(m)][static_cast<std::size_t>(tap)]
+                            room.tapDelay[static_cast<std::size_t>(m)][static_cast<std::size_t>(tap)]
                                 = std::clamp(static_cast<int>(std::lround((distance - direct) / 343.0 * sampleRate)), 1, longest);
-                            tapGain[static_cast<std::size_t>(m)][static_cast<std::size_t>(tap)]
+                            room.tapGain[static_cast<std::size_t>(m)][static_cast<std::size_t>(tap)]
                                 = static_cast<float>(direct / distance * std::pow(reflection, order));
                             ++tap;
                         }
@@ -307,36 +343,20 @@ namespace coolsynth::synth::v3
             for (int j = 0; j < lineCount; ++j)
             {
                 const auto index = static_cast<std::size_t>(j);
-                lineLength[index] = std::clamp(static_cast<int>(std::lround(lineMs[index] * 0.001 * scale * sampleRate)), 8,
-                                               static_cast<int>(lines[index].size()) - 1);
-                heads[index] = 0;
+                room.lineLength[index] = std::clamp(static_cast<int>(std::lround(lineMs[index] * 0.001 * scale * sampleRate)), 8,
+                                                    static_cast<int>(room.lines[index].size()) - 1);
+                room.heads[index] = 0;
             }
-            setDamping(damping);
+            setDamping(room, damping);
         }
 
-        static constexpr float lateSend = 5.0f; // the late field's share: with it the decay runs straight from the first reflection on
-
         double sampleRate = 48000.0;
-        std::vector<float> earlyLine;
-        std::array<std::vector<float>, lineCount> lines;
-        std::array<int, lineCount> lineLength {};
-        std::array<int, lineCount> heads {};
-        std::array<float, lineCount> lineGain {};
-        std::array<float, lineCount> lineDamp {};
-        std::array<float, lineCount> lowPassed {};
-        std::array<std::array<int, tapCount>, 2> tapDelay {};
-        std::array<std::array<float, tapCount>, 2> tapGain {};
-        std::array<float, 2> tapState { 0.0f, 0.0f };
-        float tapCoefficient = 0.0f;
-        std::array<float, lineCount> gainFrom {}, dampFrom {};
-        float tapFrom = 0.0f, wetFrom = 1.0f;
+        std::vector<float> earlyLine; // the part's sound, shared by both rooms' reflections
         int earlyWrite = 0;
-        float activeSize = 0.4f, activeDamping = 0.5f;
-        double activeSeconds = 0.3;
-        float wetGain = 1.0f;
+        std::array<Room, 2> rooms;
+        int current = 0;
+        int crossfadeLeft = 0, crossfadeTotal = 1;
         float mix = 0.3f, width = 1.0f;
-        float fade = 1.0f, fadeStep = 0.001f;
-        bool fadingOut = false;
         bool configured = false;
         bool firstBlock = true;
     };

@@ -113,6 +113,7 @@ namespace coolsynth::synth::v3
         stepModulator.reset();
         chaos.reset();
         macrosPrimed = false;
+        frameDone = Voice::maxSubBlock; // the next span begins a frame
         keyIsDown.fill(false);
         keysDown = 0;
         effectSourceValues = {}; // the effect routes' starting point, as a fresh part's (D222)
@@ -613,14 +614,17 @@ namespace coolsynth::synth::v3
         LfoClock clock = chunkClock;
         clock.ppq += static_cast<double>(start) * ppqPerHostSample;
         const double ppqPerVoiceSample = ppqPerHostSample / oversampleFactor;
-        const int frameCount = std::min(static_cast<int>(frames.size()), (length + Voice::maxSubBlock - 1) / Voice::maxSubBlock);
-        for (int f = 0; f < frameCount; ++f)
+        // The part's frames lie on one grid of maxSubBlock voice samples that carries on across host blocks and events,
+        // as the voices' cells do (TODO 50): each frame's sources are worked out once, at its start, for its whole length,
+        // so a host block cut through it changes nothing (the chaos source's steps and its two smoothing stages, which do
+        // not add up when split, sounded 60 dB apart between blocks of 17 and 256 in Pressure Reese). frames[0] is the
+        // frame this span starts in, perhaps begun in an earlier one; a voice finds its frame by globals.frameCarried.
+        const auto beginFrame = [&](int at)
         {
-            const int samples = std::min(Voice::maxSubBlock, length - f * Voice::maxSubBlock);
+            constexpr int samples = Voice::maxSubBlock;
             LfoClock frameClock = clock;
-            frameClock.ppq += static_cast<double>(f * Voice::maxSubBlock) * ppqPerVoiceSample;
-            auto& frame = frames[static_cast<std::size_t>(f)];
-            // Each frame's own length: a short one (a small host block) moves the smoothing less (audit C19).
+            frameClock.ppq += static_cast<double>(at) * ppqPerVoiceSample;
+            auto& frame = currentFrame;
             const float macroCoefficient = 1.0f - std::exp(-static_cast<float>(samples) / smoothingSamples);
             // Order as in trackedGlobalSources: GLFO1, GLFO2, GENV, STEP, CHAOS, MACRO1..8.
             frame.values[0] = globalLfos[0].advance(samples, settings.globalLfos[0], frameClock);
@@ -644,6 +648,25 @@ namespace coolsynth::synth::v3
             const std::array<float, 3> played { wheel, channelPressure, expressionPedal };
             for (std::size_t k = 0; k < played.size(); ++k)
                 playedValues[k] += (played[k] - playedValues[k]) * macroCoefficient;
+        };
+        if (frameDone >= Voice::maxSubBlock)
+        {
+            beginFrame(0);
+            frameDone = 0;
+        }
+        const int carried = frameDone;
+        int frameCount = 0;
+        for (int at = 0; at < length && frameCount < static_cast<int>(frames.size());)
+        {
+            if (frameDone >= Voice::maxSubBlock)
+            {
+                beginFrame(at);
+                frameDone = 0;
+            }
+            frames[static_cast<std::size_t>(frameCount++)] = currentFrame;
+            const int n = std::min(Voice::maxSubBlock - frameDone, length - at);
+            frameDone += n;
+            at += n;
         }
         // Where the part-wide sources stand at the end of this chunk: the effect routes read them (D179).
         if (frameCount > 0)
@@ -661,6 +684,7 @@ namespace coolsynth::synth::v3
         globals.ppqPerSample = ppqPerVoiceSample;
         globals.frames = frames.data();
         globals.frameCount = frameCount;
+        globals.frameCarried = carried;
         globals.takeTurn = &takeTurn;
         globals.watch = watch;
 

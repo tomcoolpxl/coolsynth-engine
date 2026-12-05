@@ -141,7 +141,7 @@ namespace coolsynth::synth::v3
                 currentPosition = targetPosition;
                 positionPrimed = true;
             }
-            const float positionStep = (targetPosition - currentPosition) / static_cast<float>(std::max(1, numSamples));
+            const float positionStep = (targetPosition - currentPosition) / static_cast<float>(std::max(1, rampLength(params, numSamples)));
 
             std::array<double, maxUnison> steps {};
             std::array<float, maxUnison> gainsLeft {}, gainsRight {};
@@ -172,8 +172,8 @@ namespace coolsynth::synth::v3
                     const float angle = (pan + 1.0f) * 0.25f * juce::MathConstants<float>::pi;
                     fromLeft[ui] = std::cos(angle) * norm;
                     fromRight[ui] = std::sin(angle) * norm;
-                    stepLeft[ui] = (gainsLeft[ui] - fromLeft[ui]) / static_cast<float>(std::max(1, numSamples));
-                    stepRight[ui] = (gainsRight[ui] - fromRight[ui]) / static_cast<float>(std::max(1, numSamples));
+                    stepLeft[ui] = (gainsLeft[ui] - fromLeft[ui]) / static_cast<float>(std::max(1, rampLength(params, numSamples)));
+                    stepRight[ui] = (gainsRight[ui] - fromRight[ui]) / static_cast<float>(std::max(1, rampLength(params, numSamples)));
                 }
             const double referenceStep = std::min(0.45 * sampleRate, note) / sampleRate;
 

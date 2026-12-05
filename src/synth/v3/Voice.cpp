@@ -123,6 +123,7 @@ namespace coolsynth::synth::v3
         polyPressure = 0.0f;
         pressurePrimed = false;
         silentSamples = 0;
+        cellDone = 0;
     }
 
     bool Voice::isActive() const noexcept
@@ -153,7 +154,10 @@ namespace coolsynth::synth::v3
         // voice first fades its old note out; a start during that fade replaces the waiting note.
         const bool sounding = stealRemaining > 0 || (envelopes[0].isActive() && envelopes[0].getValue() > kSilentLevel);
         if (sounding && stealRemaining == 0)
+        {
             stealRemaining = stealTotal;
+            cellDone = 0; // the fade's cells start here
+        }
         pendingNote = start;
         pending = true;
         queuedStrikeCount = 0;
@@ -291,6 +295,7 @@ namespace coolsynth::synth::v3
             return;
         stealRemaining = stealTotal;
         fadingOut = true;
+        cellDone = 0; // the fade's cells start here
     }
 
     float Voice::quietestInstrumentLevel() const noexcept
@@ -356,7 +361,7 @@ namespace coolsynth::synth::v3
         targetPitch = static_cast<float>(start.note) + start.detuneCents * 0.01f;
         currentPitch = start.glideFrom >= 0 ? static_cast<float>(start.glideFrom) + start.detuneCents * 0.01f : targetPitch;
         glideSpan = std::abs(targetPitch - currentPitch);
-        glideClock = 0;
+        cellDone = 0; // the note's cells start here
         pitchSliding = false; // a note from silence starts at its pitch
         noteRandom = nextRandom();
         lfoRestartPending = true;
@@ -386,7 +391,7 @@ namespace coolsynth::synth::v3
         // keep their phase and turn a corner (audit M3; CoolSynth's D432, D433).
         pitchSliding = ! glide && targetPitch != currentPitch;
         glideSpan = std::abs(targetPitch - currentPitch);
-        glideClock = 0; // the glide's cells start here
+        cellDone = 0; // the glide's cells start here
     }
 
     void Voice::applySettings(const VoiceSettings& settings) noexcept
@@ -515,25 +520,23 @@ namespace coolsynth::synth::v3
         int done = 0;
         while (done < numSamples && isActive())
         {
-            int n = std::min(maxSubBlock, numSamples - done);
-            if (stealRemaining > 0)
-                n = std::min(n, stealRemaining);
-            // The pitch is read once a sub-block: short ones while it slides or glides. Their grid starts where the
-            // glide began, not at the host's block, and the pitch moves a whole cell at the cell's start; a cell the
-            // block cuts in two plays both halves at that pitch, so the glide is the same at any host block (TODO 49).
-            pitchAdvance = n;
-            const bool gliding = pitchSliding || currentPitch != targetPitch;
-            if (gliding)
+            // A cell starts where the last one ended, at the note, a glide or a steal; never at the host's block. Short
+            // ones while the pitch slides or glides, so it moves glideStepSemitones at most at a time (TODO 48).
+            if (cellDone == 0 || cellDone >= cellLength)
             {
-                const int cell = pitchSliding ? pitchSlideSubBlock : glideSubBlock(settings);
-                const int into = glideClock % cell;
-                n = std::min(n, cell - into);
-                pitchAdvance = into == 0 ? cell : 0;
+                int length = maxSubBlock;
+                if (stealRemaining > 0)
+                    length = std::min(length, stealRemaining);
+                if (pitchSliding || currentPitch != targetPitch)
+                    length = std::min(length, pitchSliding ? pitchSlideSubBlock : glideSubBlock(settings));
+                cellLength = length;
+                cellDone = 0;
+                beginCell(done, length, settings, globals);
             }
+            const int n = std::min(cellLength - cellDone, numSamples - done);
 
-            renderSubBlock(left + done, right + done, done, n, settings, globals, taps);
-            if (gliding)
-                glideClock += n;
+            renderPiece(left + done, right + done, done, n, settings, globals, taps);
+            cellDone += n;
             done += n;
 
             if (releaseWaiting && std::none_of(generators.begin(), generators.end(), [](const auto& g) { return g.slot.holdsRelease(); }))
@@ -594,8 +597,7 @@ namespace coolsynth::synth::v3
         return true;
     }
 
-    void Voice::renderSubBlock(float* left, float* right, int offset, int n, const VoiceSettings& settings, const VoiceGlobals& globals,
-                               float* const* taps) noexcept
+    void Voice::beginCell(int offset, int length, const VoiceSettings& settings, const VoiceGlobals& globals) noexcept
     {
         if (lfoRestartPending)
         {
@@ -604,24 +606,23 @@ namespace coolsynth::synth::v3
             lfoRestartPending = false;
         }
 
-        advancePitch(pitchAdvance, settings);
-        advanceDrift(n);
+        advancePitch(length, settings);
+        advanceDrift(length);
 
-        // At a fresh note the envelopes wait while the generators' first samples are still on their way.
-        const int held = std::min(envelopeHold, n);
-        envelopeHold -= held;
-        float* amp = ampBuffer.data();
-        for (int s = 0; s < n; ++s)
-            amp[s] = s < held ? 0.0f : envelopes[0].getNextSample();
-        const float env2 = envelopes[1].advance(n - held);
-        const float env3 = envelopes[2].advance(n - held);
+        // The envelopes and the LFOs as one sub-block of the cell's length reads them, from copies: the voice's own move
+        // sample by sample with the pieces (renderPiece), so a key let go inside a cell releases at its own sample.
+        const int held = std::min(envelopeHold, length);
+        Envelope ampAhead = envelopes[0], env2Ahead = envelopes[1], env3Ahead = envelopes[2];
+        const float ampAtEnd = held < length ? ampAhead.advance(length - held) : 0.0f;
+        const float env2 = env2Ahead.advance(length - held);
+        const float env3 = env3Ahead.advance(length - held);
 
         // Sources: the part's, its per-sub-block frame, then this voice's own.
         sources = globals.sources;
         float brightness = settings.brightness;
         if (globals.frames != nullptr && globals.frameCount > 0)
         {
-            const auto& frame = globals.frames[std::min(offset / maxSubBlock, globals.frameCount - 1)];
+            const auto& frame = globals.frames[std::min((globals.frameCarried + offset) / maxSubBlock, globals.frameCount - 1)];
             for (std::size_t k = 0; k < trackedGlobalSources.size(); ++k)
                 sources.set(trackedGlobalSources[k], frame.values[k]);
             brightness = frame.brightness; // smoothed by the part, so a jump of the knob cannot click (D261)
@@ -642,7 +643,7 @@ namespace coolsynth::synth::v3
         }
         else
         {
-            const float follow = 1.0f - std::exp(-static_cast<float>(n) / (pressureSmoothingSeconds * sampleRate));
+            const float follow = 1.0f - std::exp(-static_cast<float>(length) / (pressureSmoothingSeconds * sampleRate));
             pressureValue += (pressureTarget - pressureValue) * follow;
             expressionValue += (expressionTarget - expressionValue) * follow;
             wheelValue += (wheelTarget - wheelValue) * follow;
@@ -653,8 +654,10 @@ namespace coolsynth::synth::v3
         clock.ppq += static_cast<double>(offset) * globals.ppqPerSample;
         const float wheelAmount = std::clamp(settings.wheelToLfo1, 0.0f, 1.0f);
         const float lfo1Depth = 1.0f - wheelAmount + wheelAmount * wheelValue;
-        sources.set(ModSource::lfo1, lfo1Depth * lfos[0].advance(n, settings.lfos[0], clock, lfoRateScale[0]));
-        sources.set(ModSource::lfo2, lfos[1].advance(n, settings.lfos[1], clock, lfoRateScale[1]));
+        cellLfoRateScale = lfoRateScale;
+        Lfo lfo1Ahead = lfos[0], lfo2Ahead = lfos[1];
+        sources.set(ModSource::lfo1, lfo1Depth * lfo1Ahead.advance(length, settings.lfos[0], clock, lfoRateScale[0]));
+        sources.set(ModSource::lfo2, lfo2Ahead.advance(length, settings.lfos[1], clock, lfoRateScale[1]));
 
         sources.set(ModSource::velocity, note.velocity);
         sources.set(ModSource::releaseVelocity, releaseVelocity);
@@ -664,7 +667,7 @@ namespace coolsynth::synth::v3
 
         sources.set(ModSource::aftertouch, pressureValue);
         sources.set(ModSource::expression, expressionValue);
-        sources.set(ModSource::env1, amp[n - 1]);
+        sources.set(ModSource::env1, ampAtEnd);
         sources.set(ModSource::env2, env2);
         sources.set(ModSource::env3, env3);
 
@@ -676,22 +679,119 @@ namespace coolsynth::synth::v3
                             + std::clamp(matrixOffsets.pitchSemitones, -SlotBase::pitchSpanSemitones, SlotBase::pitchSpanSemitones);
         const float noteHz = dsp::pitchToHz(pitch);
 
+        // The VCA ramps across the cell from the previous cell's gain, so a gating LFO does not click.
+        const float vcaTarget = std::clamp(1.0f + matrixOffsets.vca, 0.0f, 1.0f);
+        cellVcaFrom = vcaSnap ? vcaTarget : vcaGain;
+        vcaSnap = false;
+        vcaGain = vcaTarget;
+        cellVcaStep = (vcaTarget - cellVcaFrom) / static_cast<float>(length);
+
+        // The first Grain slot set to Live gets the voice's recording of the generator before it.
+        cellLiveSlot = generators.size();
+        for (std::size_t i = 1; i < generators.size() && cellLiveSlot == generators.size(); ++i)
+            if (settings.generators[i].type == generatorType::grain && settings.generators[i].combine == Combine::live)
+                cellLiveSlot = i;
+
+        for (std::size_t i = 0; i < generators.size(); ++i)
+        {
+            auto& g = generators[i];
+            const auto& gs = settings.generators[i];
+
+            g.base.step(length);
+            g.slot.beginSubBlock(); // a type coming in is given its own values from its first sub-block (audit C2)
+            SlotOffsets offsets = matrixOffsets.generators[i];
+            offsets.pan += note.pan + matrixOffsets.pan;
+            SlotParams params = buildSlotParams(g.slot.descriptor(), g.base, offsets);
+            if (globals.live)
+            {
+                keepLiveSlot(liveSlots[i], gs.on ? params
+                                                 : buildSlotParams(GeneratorSlot::descriptorFor(std::clamp(gs.type, 0, GeneratorSlot::typeCount - 1)),
+                                                                   g.base, offsets)); // switched off: its own type's values
+                // Its own pan in use, for its knob (WP10): without the voice's place and the layer's pan route.
+                liveSlots[i].pan = std::clamp(g.base.panValue() + matrixOffsets.generators[i].pan, -1.0f, 1.0f);
+            }
+            params.frequencyHz = dsp::pitchToHz((gs.keyTrack ? pitch : 60.0f) + params.pitchSemitones);
+            // A combine mode switched under the note (audit L3): ring, AM and FM go out and come in through their
+            // amount over combineFadeSeconds each, ramped per sample by the generator; sync and live switch at once.
+            if (g.combineWanted != g.combinePlayed)
+            {
+                if (combineFades(g.combinePlayed) && g.combineWet > 0.0f)
+                    g.combineWet = std::max(0.0f, g.combineWet - static_cast<float>(length) / (combineFadeSeconds * sampleRate));
+                else
+                {
+                    g.combinePlayed = g.combineWanted;
+                    g.combineWet = combineFades(g.combinePlayed) ? 0.0f : 1.0f;
+                }
+            }
+            else if (g.combineWet < 1.0f)
+                g.combineWet = std::min(1.0f, g.combineWet + static_cast<float>(length) / (combineFadeSeconds * sampleRate));
+            params.combine = g.combinePlayed;
+            if (g.combineWet < 1.0f)
+                params.combineAmount *= g.combineWet;
+            params.userSound = gs.userSound;
+            if (gs.userSound >= 0 && gs.userGainDb != 0.0f) // a user's file at its levelling gain (WP10 chunk 11)
+                params.level *= std::pow(10.0f, std::clamp(gs.userGainDb, -48.0f, 48.0f) / 20.0f);
+            params.cellSamples = length;
+            cellGenerators[i] = params;
+            cellLevelFrom[i] = g.mixedLevel;
+            g.mixedLevel = params.level;
+        }
+
+        for (std::size_t j = 0; j < processors.size(); ++j)
+        {
+            auto& p = processors[j];
+            p.base.step(length);
+            p.slot.beginSubBlock();
+            SlotOffsets offsets = matrixOffsets.processors[j];
+            if (j == 0)
+                offsets.p[0] += settings.env2ToP1 * env2 + settings.velocityToP1 * note.velocity;
+            // Brightness opens or closes every filter of the sound together (D176); both filters' cutoff is their
+            // first parameter, and they ramp it per sample.
+            if (const int type = settings.processors[j].type; type == processorType::ladder || type == processorType::svf)
+                offsets.p[0] += brightness;
+            const auto& ps = settings.processors[j];
+            SlotParams params = buildSlotParams(p.slot.descriptor(), p.base, offsets);
+            if (globals.live)
+                keepLiveSlot(liveSlots[generators.size() + j],
+                             ps.on ? params
+                                   : buildSlotParams(ProcessorSlot::descriptorFor(std::clamp(ps.type, 0, ProcessorSlot::typeCount - 1)), p.base,
+                                                     offsets)); // switched off: its own type's values
+            params.frequencyHz = noteHz;
+            params.cellSamples = length;
+            cellProcessors[j] = params;
+        }
+    }
+
+    void Voice::renderPiece(float* left, float* right, int offset, int n, const VoiceSettings& settings, const VoiceGlobals& globals,
+                            float* const* taps) noexcept
+    {
+        const int at = cellDone; // where in the cell this piece starts
+
+        // The voice's envelopes and LFOs move with the samples played; beginCell read their cell's values from copies.
+        // At a fresh note the envelopes wait while the generators' first samples are still on their way.
+        const int held = std::min(envelopeHold, n);
+        envelopeHold -= held;
+        float* amp = ampBuffer.data();
+        for (int s = 0; s < n; ++s)
+            amp[s] = s < held ? 0.0f : envelopes[0].getNextSample();
+        envelopes[1].advance(n - held);
+        envelopes[2].advance(n - held);
+        {
+            LfoClock clock = globals.clock;
+            clock.ppq += static_cast<double>(offset) * globals.ppqPerSample;
+            lfos[0].advance(n, settings.lfos[0], clock, cellLfoRateScale[0]);
+            lfos[1].advance(n, settings.lfos[1], clock, cellLfoRateScale[1]);
+        }
+
         float* mixL = mixLeft.data();
         float* mixR = mixRight.data();
         std::fill_n(mixL, n, 0.0f);
         std::fill_n(mixR, n, 0.0f);
 
-        // The VCA ramps from the previous sub-block's gain, so a gating LFO does not click.
-        const float vcaTarget = std::clamp(1.0f + matrixOffsets.vca, 0.0f, 1.0f);
-        const float vcaFrom = vcaSnap ? vcaTarget : vcaGain;
-        vcaSnap = false;
-        vcaGain = vcaTarget;
-        const float vcaStep = (vcaTarget - vcaFrom) / static_cast<float>(n);
-
         const float fadeScale = 1.0f / static_cast<float>(stealTotal);
         const auto gainAt = [&](int s)
         {
-            float gain = amp[s] * note.gain * (vcaFrom + vcaStep * static_cast<float>(s + 1));
+            float gain = amp[s] * note.gain * (cellVcaFrom + cellVcaStep * static_cast<float>(at + s + 1));
             if (stealRemaining > 0)
                 gain *= static_cast<float>(stealRemaining - 1 - s) * fadeScale;
             return gain;
@@ -732,51 +832,15 @@ namespace coolsynth::synth::v3
                 taps = nullptr;
         }
 
-        // The first Grain slot set to Live gets the voice's recording of the generator before it.
-        std::size_t liveSlot = generators.size();
-        for (std::size_t i = 1; i < generators.size() && liveSlot == generators.size(); ++i)
-            if (settings.generators[i].type == generatorType::grain && settings.generators[i].combine == Combine::live)
-                liveSlot = i;
-
         GeneratorLink previous {};
         for (std::size_t i = 0; i < generators.size(); ++i)
         {
             auto& g = generators[i];
             const auto& gs = settings.generators[i];
 
-            g.base.step(n);
-            g.slot.beginSubBlock(); // a type coming in is given its own values from its first sub-block (audit C2)
-            SlotOffsets offsets = matrixOffsets.generators[i];
-            offsets.pan += note.pan + matrixOffsets.pan;
-            SlotParams params = buildSlotParams(g.slot.descriptor(), g.base, offsets);
-            if (globals.live)
-            {
-                keepLiveSlot(liveSlots[i], gs.on ? params
-                                                 : buildSlotParams(GeneratorSlot::descriptorFor(std::clamp(gs.type, 0, GeneratorSlot::typeCount - 1)),
-                                                                   g.base, offsets)); // switched off: its own type's values
-                // Its own pan in use, for its knob (WP10): without the voice's place and the layer's pan route.
-                liveSlots[i].pan = std::clamp(g.base.panValue() + matrixOffsets.generators[i].pan, -1.0f, 1.0f);
-            }
-            params.frequencyHz = dsp::pitchToHz((gs.keyTrack ? pitch : 60.0f) + params.pitchSemitones);
-            // A combine mode switched under the note (audit L3): ring, AM and FM go out and come in through their
-            // amount over combineFadeSeconds each, ramped per sample by the generator; sync and live switch at once.
-            if (g.combineWanted != g.combinePlayed)
-            {
-                if (combineFades(g.combinePlayed) && g.combineWet > 0.0f)
-                    g.combineWet = std::max(0.0f, g.combineWet - static_cast<float>(n) / (combineFadeSeconds * sampleRate));
-                else
-                {
-                    g.combinePlayed = g.combineWanted;
-                    g.combineWet = combineFades(g.combinePlayed) ? 0.0f : 1.0f;
-                }
-            }
-            else if (g.combineWet < 1.0f)
-                g.combineWet = std::min(1.0f, g.combineWet + static_cast<float>(n) / (combineFadeSeconds * sampleRate));
-            params.combine = g.combinePlayed;
-            if (g.combineWet < 1.0f)
-                params.combineAmount *= g.combineWet;
-            params.userSound = gs.userSound;
-            params.live = i == liveSlot ? liveBuffer.get() : nullptr;
+            SlotParams params = cellGenerators[i];
+            params.cellDone = at;
+            params.live = i == cellLiveSlot ? liveBuffer.get() : nullptr;
             params.takeTurn = globals.takeTurn;
             params.watch = globals.watch;
             if (taps != nullptr)
@@ -792,14 +856,15 @@ namespace coolsynth::synth::v3
             g.slot.process(g.left.data(), g.right.data(), n, params);
             previous = g.slot.link();
 
-            const float from = g.mixedLevel;
+            // The level ramps across the whole cell, from the last cell's.
+            const float from = cellLevelFrom[i];
             const float to = params.level;
-            g.mixedLevel = to;
             if (from <= 0.0f && to <= 0.0f)
                 continue;
 
-            const float step = (to - from) / static_cast<float>(n);
-            float level = from;
+            const float step = (to - from) / static_cast<float>(cellLength);
+            const float start = from + step * static_cast<float>(at);
+            float level = start;
             const float* gl = g.left.data();
             const float* gr = g.right.data();
             for (int s = 0; s < n; ++s)
@@ -812,7 +877,7 @@ namespace coolsynth::synth::v3
             {
                 float* trace = traces[i] + traceAt;
                 for (int s = traceFirst; s < n; s += traceStride)
-                    *trace++ += (gl[s] + gr[s]) * (from + step * static_cast<float>(s + 1)) * traceGain[s];
+                    *trace++ += (gl[s] + gr[s]) * (start + step * static_cast<float>(s + 1)) * traceGain[s];
             }
             // Each tap at the same level, sample for sample.
             for (int l = 0; taps != nullptr && l < lightCount; ++l)
@@ -821,7 +886,7 @@ namespace coolsynth::synth::v3
                     continue;
                 const float* in = scratch[static_cast<std::size_t>(l)];
                 float* out = voiceTaps[static_cast<std::size_t>(l)];
-                float tapLevel = from;
+                float tapLevel = start;
                 for (int s = 0; s < n; ++s)
                 {
                     tapLevel += step;
@@ -836,23 +901,9 @@ namespace coolsynth::synth::v3
         for (std::size_t j = 0; j < processors.size(); ++j)
         {
             auto& p = processors[j];
-            p.base.step(n);
-            p.slot.beginSubBlock();
-            SlotOffsets offsets = matrixOffsets.processors[j];
-            if (j == 0)
-                offsets.p[0] += settings.env2ToP1 * env2 + settings.velocityToP1 * note.velocity;
-            // Brightness opens or closes every filter of the sound together (D176); both filters' cutoff is their
-            // first parameter, and they ramp it per sample.
-            if (const int type = settings.processors[j].type; type == processorType::ladder || type == processorType::svf)
-                offsets.p[0] += brightness;
             const auto& ps = settings.processors[j];
-            SlotParams params = buildSlotParams(p.slot.descriptor(), p.base, offsets);
-            if (globals.live)
-                keepLiveSlot(liveSlots[generators.size() + j],
-                             ps.on ? params
-                                   : buildSlotParams(ProcessorSlot::descriptorFor(std::clamp(ps.type, 0, ProcessorSlot::typeCount - 1)), p.base,
-                                                     offsets)); // switched off: its own type's values
-            params.frequencyHz = noteHz;
+            SlotParams params = cellProcessors[j];
+            params.cellDone = at;
             params.modulator = generators.back().slot.link().signal; // generator 3, for a filter that it shakes
             p.slot.process(mixL, mixR, n, params);
             if (traces != nullptr && ps.type != processorType::off)

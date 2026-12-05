@@ -637,7 +637,7 @@ namespace coolsynth::synth::v3
             }
 
             // A balance, not a pan: the recording is stereo already. It moves across the sub-block from the last one's (M1).
-            const auto [gainLeft, gainRight] = balanceRamps(params.pan, params.previous != nullptr ? params.previous->pan : params.pan, numSamples);
+            const auto [gainLeft, gainRight] = balanceRamps(params.pan, params.previous != nullptr ? params.previous->pan : params.pan, rampLength(params, numSamples));
 
             if (finished || zone == nullptr)
             {

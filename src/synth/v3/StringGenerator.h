@@ -168,9 +168,9 @@ namespace coolsynth::synth::v3
                 tapOffset = targetTap;
                 primed = true;
             }
-            const double delayStep = (targetDelay - delay) / static_cast<double>(std::max(1, numSamples));
+            const double delayStep = (targetDelay - delay) / static_cast<double>(std::max(1, rampLength(params, numSamples)));
             // The pick tap moves with the delay, a step every sample, not once a sub-block (audit C11).
-            const double tapStep = (targetTap - tapOffset) / static_cast<double>(std::max(1, numSamples));
+            const double tapStep = (targetTap - tapOffset) / static_cast<double>(std::max(1, rampLength(params, numSamples)));
             // Filtered noise loses level as the filter closes: bring it back, so Pick changes colour, not loudness.
             const float exciteMakeup = std::sqrt((2.0f - exciteCoefficient) / exciteCoefficient);
 

@@ -207,17 +207,18 @@ namespace coolsynth::synth::v3
             const float levelFrom = before(bdLevel), toneFrom = before(bdTone);
             const float levelTo = params.p[static_cast<std::size_t>(bdLevel)], toneTo = params.p[static_cast<std::size_t>(bdTone)];
             const bool levelMoving = levelFrom != levelTo, toneMoving = toneFrom != toneTo;
+            const int rampSamples = rampLength(params, numSamples); // to the end of the voice's cell (TODO 50)
 
             for (int s = 0; s < numSamples; ++s)
             {
                 if (levelMoving && (s & 1) == 0)
                 {
-                    const float t = static_cast<float>(std::min(numSamples, s + 2)) / static_cast<float>(numSamples);
+                    const float t = static_cast<float>(std::min(rampSamples, s + 2)) / static_cast<float>(rampSamples);
                     bass.setLevel(audioTaper(juce::jlimit(0.0, 1.0, static_cast<double>(levelFrom + (levelTo - levelFrom) * t))));
                 }
                 if (toneMoving && (s & 7) == 0)
                 {
-                    const float t = static_cast<float>(std::min(numSamples, s + 8)) / static_cast<float>(numSamples);
+                    const float t = static_cast<float>(std::min(rampSamples, s + 8)) / static_cast<float>(rampSamples);
                     bass.setTone(Tr808BassDrum::toneForKnob(juce::jlimit(0.0, 1.0, static_cast<double>(toneFrom + (toneTo - toneFrom) * t))));
                 }
                 for (int k = 0; k < instrumentCount; ++k)

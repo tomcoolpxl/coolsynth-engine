@@ -2948,7 +2948,7 @@ private:
                     setUnits(base.p, insertDescriptor(c.type), index, units);
                 const float from = c.moved >= 0 ? base.p[static_cast<std::size_t>(c.moved)] : 0.0f;
                 const float to = c.moved >= 0 ? (from < 0.5f ? 1.0f : 0.0f) : 1.0f;
-                const auto band = [&](const Blocks& blocks)
+                const auto band = [&](const Blocks& blocks, const juce::String& pattern)
                 {
                     auto engine = std::make_unique<EngineV3>();
                     engine->prepare(kRate, 512, 1);
@@ -2967,6 +2967,23 @@ private:
                             s.space = v;
                         return s;
                     }, blocks, samples, { { at(0.02), on(57) }, { at(1.38), off(57) } }, stepBack);
+                    // COOLSYNTH_DUMP_DIR: each render written there as the renderer's raw float, both sides alike, to look
+                    // at with the click detector (TODO 50: Room Size moved).
+                    if (const auto dump = juce::SystemStats::getEnvironmentVariable("COOLSYNTH_DUMP_DIR", {}); dump.isNotEmpty())
+                    {
+                        juce::FileOutputStream raw(juce::File(dump).getChildFile(juce::String(c.name).replaceCharacter(' ', '-').removeCharacters(",")
+                                                                                 + "-" + pattern + ".raw"));
+                        if (raw.openedOk())
+                        {
+                            raw.setPosition(0);
+                            raw.truncate();
+                            for (const float v : x)
+                            {
+                                raw.writeFloat(v);
+                                raw.writeFloat(v);
+                            }
+                        }
+                    }
                     const auto h = highBand(x);
                     const auto back = static_cast<std::size_t>(stepBack);
                     return std::pair { loudestMs(h, ix(0.15), ix(1.4)), loudestMs(h, back - ix(0.002), back + ix(0.07)) };
@@ -2974,17 +2991,22 @@ private:
                 // The host moves the ramp once a block, so the ramp itself differs from block to block; the step back
                 // is the same move at every block (the uneven host's block that holds it ends there). Pump Release
                 // answers the ramp's own steps with its gain limit, louder at 512 and at 1 than at 256 by chance, not
-                // by the block's size: its ramp is logged, its step held. Room Size's delay lengths jump as it moves,
-                // -55 to -66 dBFS above 3 kHz at every block and loudest at 256: logged only (TODO 50). A band is
-                // held not to be louder than at 256 (the guard's rule); one quieter is logged.
-                const bool rampLogged = juce::String(c.name) == "Pump Release" || juce::String(c.name) == "Room Size";
-                const bool stepLogged = juce::String(c.name) == "Room Size";
+                // by the block's size: its ramp is logged, its step held. A band is held not to be louder than at 256
+                // (the guard's rule); one quieter is logged. Room Size rebuilt its room after a fade out and in, and the
+                // new late field's first echoes stepped (-55 to -66 dBFS above 3 kHz at every block, 4.1 times a 220 Hz
+                // sine's own step); now the new room is crossfaded in with its reflections rising from nothing (TODO
+                // 50), and its band is held under the clean floor too.
+                const bool rampLogged = juce::String(c.name) == "Pump Release";
+                const bool stepLogged = false;
+                if (juce::String(c.name) == "Room Size")
+                    for (const auto& [pattern, blocks] : patterns())
+                        expectLessThan(band(blocks, pattern).first, kFloor, "Room Size moved, at blocks of " + pattern);
                 std::pair<double, double> reference {};
                 juce::String line = juce::String(c.name) + ", glide " + juce::String(length * 1000.0, 1) + " ms, above 3 kHz (the whole, the step):";
                 std::vector<std::pair<juce::String, std::pair<double, double>>> bands;
                 for (const auto& [pattern, blocks] : patterns())
                 {
-                    const auto b = band(blocks);
+                    const auto b = band(blocks, pattern);
                     bands.emplace_back(pattern, b);
                     if (pattern == "256")
                         reference = b;
@@ -3022,8 +3044,23 @@ private:
     void glideAtAnyBlock()
     {
         beginTest("a gliding note sounds the same at any host block");
-        struct Case { const char* name; PlayMode mode; float glide; };
-        for (const Case c : { Case { "a 60 ms legato glide", PlayMode::legato, 0.06f }, Case { "a mono slide with no glide", PlayMode::mono, 0.0f } })
+        // TODO 50: the cells started again at a block that does not divide 32 (17, 100), and Laser Lead's notes (a saw
+        // hard-synced to a silent one, its pitch swept by env2, legato with a 60 ms glide) differed by -32.2 dB between
+        // blocks of 17 and 256. Now a voice's cells carry on across host blocks (as Surge XT's fixed internal block runs
+        // on across host calls). Blocks of 7, 16, 17, 100 and an uneven run against 256, over the first note's start and
+        // the glides.
+        // A cell cut by the host's block plays in pieces: a slot's own ramps (a unison's pan gains, a filter's cutoff)
+        // run to the cell's end, not the piece's, or a host block of 1 or 7 moved a swept pan or cutoff 30 dB louder above
+        // 3 kHz than at 256 (the bank-wide guard). Pressure Reese's case: three saws spread, their pan and the ladder's
+        // cutoff swept by an LFO, gliding.
+        // The part's own sources (the global LFOs, chaos, the macros) lie on one grid too: chaos's steps and smoothing
+        // restarted at each host block left Pressure Reese 60 dB apart between 17 and 256. The ladder moved by chaos and
+        // the pan by a global LFO, gliding.
+        struct Case { const char* name; PlayMode mode; float glide; bool laser; bool swept = false; bool part = false; };
+        for (const Case c : { Case { "a 60 ms legato glide", PlayMode::legato, 0.06f, false }, Case { "a mono slide with no glide", PlayMode::mono, 0.0f, false },
+                              Case { "Laser Lead's hard sync swept by env2, gliding", PlayMode::legato, 0.06f, true },
+                              Case { "three saws spread, their pan and the ladder swept by an LFO, gliding", PlayMode::legato, 0.06f, false, true },
+                              Case { "the ladder moved by chaos and the pan by a global LFO, gliding", PlayMode::legato, 0.06f, false, false, true } })
         {
             const auto renderAt = [&](const Blocks& blocks)
             {
@@ -3031,29 +3068,87 @@ private:
                 engine->prepare(kRate, 512, 1);
                 EngineSettings s;
                 s.parts[0] = sineSound(c.mode);
-                setUnits(s.parts[0].voice.generators[0].p, VaGenerator::descriptor(), VaGenerator::shape, static_cast<float>(Wave::saw));
-                s.parts[0].voice.glideSeconds = c.glide;
-                auto& p1 = s.parts[0].voice.processors[0];
+                auto& voice = s.parts[0].voice;
+                setUnits(voice.generators[0].p, VaGenerator::descriptor(), VaGenerator::shape, static_cast<float>(Wave::saw));
+                voice.glideSeconds = c.glide;
+                auto& p1 = voice.processors[0];
                 p1.type = processorType::ladder;
                 atDefaults(p1, ProcessorSlot::typeTable().descriptor(processorType::ladder));
-                setUnits(p1.p, ProcessorSlot::typeTable().descriptor(processorType::ladder), LadderProcessor::cutoff, 2000.0f);
+                setUnits(p1.p, ProcessorSlot::typeTable().descriptor(processorType::ladder), LadderProcessor::cutoff, c.laser ? 4200.0f : 2000.0f);
+                if (c.laser)
+                {
+                    voice.generators[0].level = 0.0f; // G1 only drives the sync
+                    auto& g2 = voice.generators[1];
+                    g2.type = generatorType::va;
+                    atDefaults(g2, VaGenerator::descriptor());
+                    setUnits(g2.p, VaGenerator::descriptor(), VaGenerator::shape, static_cast<float>(Wave::saw));
+                    setUnits(g2.p, VaGenerator::descriptor(), VaGenerator::unison, 1.0f);
+                    g2.level = 0.85f;
+                    g2.pitchSemitones = 5.0f;
+                    g2.combine = Combine::sync;
+                    voice.envelopes[1].attack = 0.002f;
+                    voice.envelopes[1].decay = 0.9f;
+                    voice.envelopes[1].sustain = 0.2f;
+                    voice.envelopes[1].release = 0.25f;
+                    MatrixSlot sweep;
+                    sweep.source = ModSource::env2;
+                    sweep.destination = modDestination::generator(1, modDestination::generatorField::pitch);
+                    sweep.amount = 0.6f;
+                    voice.matrix.add(sweep);
+                }
+                if (c.swept)
+                {
+                    setUnits(voice.generators[0].p, VaGenerator::descriptor(), VaGenerator::unison, 3.0f);
+                    setUnits(voice.generators[0].p, VaGenerator::descriptor(), VaGenerator::detune, 12.0f);
+                    setUnits(voice.generators[0].p, VaGenerator::descriptor(), VaGenerator::spread, 0.5f);
+                    voice.lfos[0].rateHz = 3.0f;
+                    voice.lfos[0].retrigger = false;
+                    MatrixSlot pan;
+                    pan.source = ModSource::lfo1;
+                    pan.destination = modDestination::generator(0, modDestination::generatorField::pan);
+                    pan.amount = 0.8f;
+                    voice.matrix.add(pan);
+                    MatrixSlot cutoff;
+                    cutoff.source = ModSource::lfo1;
+                    cutoff.destination = modDestination::processorParameter(0, LadderProcessor::cutoff);
+                    cutoff.amount = 0.4f;
+                    voice.matrix.add(cutoff);
+                }
+                if (c.part)
+                {
+                    setUnits(voice.generators[0].p, VaGenerator::descriptor(), VaGenerator::unison, 3.0f);
+                    setUnits(voice.generators[0].p, VaGenerator::descriptor(), VaGenerator::spread, 0.5f);
+                    s.parts[0].chaosRateHz = 6.0f;
+                    s.parts[0].globalLfos[0].rateHz = 2.5f;
+                    MatrixSlot pan;
+                    pan.source = ModSource::glfo1;
+                    pan.destination = modDestination::generator(0, modDestination::generatorField::pan);
+                    pan.amount = 0.8f;
+                    voice.matrix.add(pan);
+                    MatrixSlot cutoff;
+                    cutoff.source = ModSource::chaos;
+                    cutoff.destination = modDestination::processorParameter(0, LadderProcessor::cutoff);
+                    cutoff.amount = 0.5f;
+                    voice.matrix.add(cutoff);
+                }
                 return render(*engine, [&](int) -> const EngineSettings& { return s; }, blocks, at(0.9),
                               { { at(0.1), on(45) }, { at(0.3), on(57) }, { at(0.31), off(45) }, { at(0.5), on(45) }, { at(0.51), off(57) },
                                 { at(0.8), off(45) } });
             };
             const auto reference = renderAt({ 256 });
-            for (const auto& [pattern, blocks] : std::vector<std::pair<juce::String, Blocks>> { { "16", { 16 } }, { "17", { 17 } }, { "100", { 100 } } })
+            for (const auto& [pattern, blocks] : std::vector<std::pair<juce::String, Blocks>> { { "7", { 7 } }, { "16", { 16 } }, { "17", { 17 } },
+                                                                                                 { "100", { 100 } }, { "uneven", { 3, 17, 250, 1, 64, 13, 500, 9 } } })
             {
                 const auto x = renderAt(blocks);
                 double diff = 0.0, level = 0.0;
-                for (const auto span : { std::pair { ix(0.3), ix(0.45) }, std::pair { ix(0.5), ix(0.65) } })
+                for (const auto span : { std::pair { ix(0.1), ix(0.25) }, std::pair { ix(0.3), ix(0.45) }, std::pair { ix(0.5), ix(0.65) } })
                     for (std::size_t i = span.first; i < span.second; ++i)
                     {
                         diff += (static_cast<double>(x[i]) - reference[i]) * (static_cast<double>(x[i]) - reference[i]);
                         level += static_cast<double>(reference[i]) * reference[i];
                     }
                 const double db = 10.0 * std::log10(std::max(diff, 1.0e-30) / std::max(level, 1.0e-30));
-                logMessage(juce::String(c.name) + ", blocks of " + pattern + " against 256: the difference over the glides " + juce::String(db, 1) + " dB");
+                logMessage(juce::String(c.name) + ", blocks of " + pattern + " against 256: the difference over the start and the glides " + juce::String(db, 1) + " dB");
                 expectLessThan(db, -80.0, juce::String(c.name) + " at blocks of " + pattern);
             }
         }
