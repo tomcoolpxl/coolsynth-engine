@@ -146,6 +146,9 @@ namespace coolsynth::synth::v3
             buffer.setSize(2, block, false, true, true);
         dryBus.setSize(2, block, false, true, true);
         masterGain.reset(sampleRate, masterGainRampSeconds);
+        for (auto& ramps : mixRamps)
+            for (auto* ramp : { &ramps.wetLeft, &ramps.wetRight, &ramps.dryLeft, &ramps.dryRight })
+                ramp->reset(sampleRate, layerMixRampSeconds);
         // Freshly prepared voices are left as they are: a reset would draw their random phases and drifts again, and
         // every preset would start from other random values than it was levelled and auditioned with.
         for (auto& sent : sentNote)
@@ -153,6 +156,8 @@ namespace coolsynth::synth::v3
         partEventCount.fill(0);
         wasActive = { true, false };
         mixPrimed = false;
+        tailing = {};
+        tailQuiet = {};
         masterGain.setCurrentAndTargetValue(1.0f);
         masterPrimed = false;
         peak = 0.0f;
@@ -180,6 +185,8 @@ namespace coolsynth::synth::v3
         partEventCount.fill(0);
         wasActive = { true, false };
         mixPrimed = false;
+        tailing = {};
+        tailQuiet = {};
         masterGain.setCurrentAndTargetValue(1.0f);
         masterPrimed = false;
         peak = 0.0f;
@@ -488,10 +495,26 @@ namespace coolsynth::synth::v3
         bool dryUsed = false;
         for (std::size_t p = 0; p < held; ++p)
         {
+            // A layer left with every slot Off has no voices to render, but its inserts ring on, on silence, until their
+            // output has stayed under tailQuietLevel for tailQuietSeconds; then they are cleared, so no frozen line comes
+            // back when the layer plays again (the click fixes' "Layer tails", C8: they stopped at once, and went on from
+            // where they stopped).
+            const bool tail = ! rendered[p] && tailing[p] && unitShape.effects;
+
+            // The gains move toward the mix over layerMixRampSeconds; the first block after a prepare or a panic, and a
+            // layer that did not play, take it at once.
             const auto target = gainsFor(settings.mix[p]);
-            const auto from = mixPrimed ? lastGains[p] : target;
-            lastGains[p] = target;
-            if (! rendered[p])
+            auto& ramps = mixRamps[p];
+            const std::array<std::pair<GainRamp*, float>, 4> each { { { &ramps.wetLeft, target.wetLeft }, { &ramps.wetRight, target.wetRight },
+                                                                      { &ramps.dryLeft, target.dryLeft }, { &ramps.dryRight, target.dryRight } } };
+            for (const auto& [ramp, value] : each)
+            {
+                if (mixPrimed && (rendered[p] || tail))
+                    ramp->setTargetValue(value);
+                else
+                    ramp->setCurrentAndTargetValue(value);
+            }
+            if (! rendered[p] && ! tail)
             {
                 for (auto& ring : insertTraces[p])
                     ring.restart();
@@ -499,6 +522,8 @@ namespace coolsynth::synth::v3
             }
 
             juce::AudioBuffer<float> partAudio(partBuffers[p].getArrayOfWritePointers(), 2, n);
+            if (tail)
+                partAudio.clear();
             const StageClock insertsClock { slowest, p == 0 ? 3 : 4 };
             const auto& routes = settings.parts[p].effectRoutes;
             const auto& after = parts[p]->effectSources();
@@ -535,6 +560,24 @@ namespace coolsynth::synth::v3
 
             const float* pl = partAudio.getReadPointer(0);
             const float* pr = partAudio.getReadPointer(1);
+            if (rendered[p])
+            {
+                tailing[p] = true;
+                tailQuiet[p] = 0;
+            }
+            else
+            {
+                float tailPeak = 0.0f;
+                for (int i = 0; i < n; ++i)
+                    tailPeak = std::max(tailPeak, std::max(std::abs(pl[i]), std::abs(pr[i])));
+                tailQuiet[p] = tailPeak < tailQuietLevel ? tailQuiet[p] + n : 0;
+                if (static_cast<double>(tailQuiet[p]) >= tailQuietSeconds * hostRate)
+                {
+                    tailing[p] = false; // rung out: from here it rests, its lines empty
+                    for (auto& slot : inserts[p])
+                        slot.clear();
+                }
+            }
             if (live != nullptr)
             {
                 // The layer's peak as it leaves its inserts, before its level and pan.
@@ -547,7 +590,8 @@ namespace coolsynth::synth::v3
                 live->layers[p].peakLeft = peakLeft;
                 live->layers[p].peakRight = peakRight;
             }
-            const bool dry = from.anyDry() || target.anyDry();
+            const auto sounds = [](const GainRamp& ramp) { return ramp.getCurrentValue() != 0.0f || ramp.getTargetValue() != 0.0f; };
+            const bool dry = sounds(ramps.dryLeft) || sounds(ramps.dryRight);
             if (dry && ! dryUsed)
             {
                 std::fill_n(dryLeft, n, 0.0f);
@@ -555,46 +599,39 @@ namespace coolsynth::synth::v3
                 dryUsed = true;
             }
 
-            // The part's gains move across the block, so a level or pan change never steps.
-            const float step = 1.0f / static_cast<float>(n);
-            const float wetLeftStep = (target.wetLeft - from.wetLeft) * step, wetRightStep = (target.wetRight - from.wetRight) * step;
-            float wetLeft = from.wetLeft, wetRight = from.wetRight;
-            for (int i = 0; i < n; ++i)
-            {
-                wetLeft += wetLeftStep;
-                wetRight += wetRightStep;
-                l[i] += pl[i] * wetLeft;
-                r[i] += pr[i] * wetRight;
-            }
-            if (dry)
-            {
-                const float dryLeftStep = (target.dryLeft - from.dryLeft) * step, dryRightStep = (target.dryRight - from.dryRight) * step;
-                float gainLeft = from.dryLeft, gainRight = from.dryRight;
-                for (int i = 0; i < n; ++i)
-                {
-                    gainLeft += dryLeftStep;
-                    gainRight += dryRightStep;
-                    dryLeft[i] += pl[i] * gainLeft;
-                    dryRight[i] += pr[i] * gainRight;
-                }
-            }
             // Layer A's drums on their own outputs at its gains as they move, wet and dry together, the two sides' mean
             // (a mono output); they skip the inserts above and the master slots below, which the 808's shape has not.
+            // Each from a copy of the ramps as they stand, before the mix moves them on.
             for (int t = 0; p == 0 && separate != 0u && t < CircuitWatch::lightCount; ++t)
             {
                 if (((separate >> t) & 1u) == 0u)
                     continue;
-                const float dryLeftStep = (target.dryLeft - from.dryLeft) * step, dryRightStep = (target.dryRight - from.dryRight) * step;
-                float wl = from.wetLeft, wr = from.wetRight, dl = from.dryLeft, dr = from.dryRight;
+                auto copy = ramps;
                 float* tap = tapOut[t];
                 for (int i = 0; i < n; ++i)
                 {
-                    wl += wetLeftStep;
-                    wr += wetRightStep;
-                    dl += dryLeftStep;
-                    dr += dryRightStep;
+                    const float wl = copy.wetLeft.getNextValue(), wr = copy.wetRight.getNextValue();
+                    const float dl = copy.dryLeft.getNextValue(), dr = copy.dryRight.getNextValue();
                     tap[i] *= 0.5f * ((wl + dl) + (wr + dr));
                 }
+            }
+
+            // The part's gains move sample by sample, so a level, pan or effects share change never steps.
+            for (int i = 0; i < n; ++i)
+            {
+                l[i] += pl[i] * ramps.wetLeft.getNextValue();
+                r[i] += pr[i] * ramps.wetRight.getNextValue();
+            }
+            if (dry)
+                for (int i = 0; i < n; ++i)
+                {
+                    dryLeft[i] += pl[i] * ramps.dryLeft.getNextValue();
+                    dryRight[i] += pr[i] * ramps.dryRight.getNextValue();
+                }
+            else
+            {
+                ramps.dryLeft.skip(n); // at 0 and staying there
+                ramps.dryRight.skip(n);
             }
         }
         mixPrimed = true;

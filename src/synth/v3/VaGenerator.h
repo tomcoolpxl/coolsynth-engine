@@ -102,7 +102,13 @@ namespace coolsynth::synth::v3
         }
 
         /** Start phases are drawn on the first process() after the note, with that sub-block's Phase Rand. */
-        void noteOn(const NoteContext&) noexcept { phasesPending = true; }
+        void noteOn(const NoteContext& context) noexcept
+        {
+            phasesPending = true;
+            // In Unison play mode each voice of the stack draws its own phases (D433's way B; the click fixes' "Unison
+            // phases"): all from one stream, an 8-voice stack started with one edge eight voices strong.
+            stackIndex = context.unisonCount > 1 ? context.unisonIndex : 0;
+        }
 
         void setLink(const GeneratorLink& in) noexcept { input = in; }
         [[nodiscard]] GeneratorLink link() const noexcept { return { signalTrack.data(), wrapTrack.data() }; }
@@ -734,12 +740,28 @@ namespace coolsynth::synth::v3
 
         void drawPhases(float amount) noexcept
         {
+            // A voice of a unison stack other than its first draws from its own stream, offset from this one by its
+            // place; the voice's own stream moves on as ever, so every other play mode starts as it did.
+            std::uint32_t own = random ^ (0x9E3779B9u * static_cast<std::uint32_t>(stackIndex));
+            if (own == 0u)
+                own = randomStart;
             for (auto& phase : phases)
-                phase = amount * nextUniform();
+            {
+                const float drawn = nextUniform();
+                phase = amount * (stackIndex == 0 ? drawn : uniformFrom(own));
+            }
             referencePhase = 0.0f;
             subPhase = 0.0f;
             fmPrevious = 0.0f;
             fmWasOn = true; // a note's start: its FM from the modulator's first value, as always
+        }
+
+        static float uniformFrom(std::uint32_t& state) noexcept
+        {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            return static_cast<float>(state >> 8) * (1.0f / 16777216.0f);
         }
 
         float nextUniform() noexcept
@@ -763,6 +785,7 @@ namespace coolsynth::synth::v3
         GeneratorLink input {};
         static constexpr std::uint32_t randomStart = 0x2545F491u; // as before D222, so rendered presets stay as they were
         std::uint32_t random = randomStart;
+        int stackIndex = 0; // the voice's place in a Unison play mode stack, 0 otherwise
         bool phasesPending = false;
     };
 

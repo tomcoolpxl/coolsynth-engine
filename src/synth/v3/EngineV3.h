@@ -72,6 +72,9 @@ namespace coolsynth::synth::v3
         static constexpr float quietLevel = 1.0e-5f;   // -100 dB
         static constexpr float overloadShare = 0.75f;  // of the block's time: the oldest earlier sound gives way
         static constexpr float emergencyShare = 0.9f;  // with none left: a released voice of the sound itself (D222)
+        // Stop, All Sound Off, a host's bypass and an earlier sound cut to make room: over this to silence, a raised
+        // cosine (the click fixes' "Kill fades", C6, C7, C20; a cut mid-wave clicks).
+        static constexpr double killFadeSeconds = 0.01;
 
         using StageTiming = v3::StageTiming;
 
@@ -120,6 +123,11 @@ namespace coolsynth::synth::v3
                     const EngineTransportInfo& transport = {},
                     float* const* tapOut = nullptr) noexcept;
         void panic() noexcept;
+        /** Stop (and a host's bypass): from the next block's start the whole output fades to silence over
+            killFadeSeconds, then every sound ends, as panic() (C6, C20). Audio thread. */
+        void stopWithFade() noexcept;
+        /** True while that fade, or All Sound Off's, runs. */
+        [[nodiscard]] bool killFading() const noexcept { return killKind != Kill::none; }
         /** As prepare leaves it: every sound ended, the first current, every random number from its seed (D222). */
         void restart() noexcept;
         /** Every random number from its seed, the sound as it is: the transport starting (D222). */
@@ -200,6 +208,8 @@ namespace coolsynth::synth::v3
             double releasedSeconds = 0.0; // since its keys and pedal came up
             double quietSeconds = 0.0;    // since it last made a sound
             float fade = 1.0f;
+            bool cut = false; // fading over killFadeSeconds to make room for a new sound, which then takes the unit
+            float cutLevel = 0.0f; // its fade when cut: the cut runs a raised cosine down from it, `fade` the part left (1 to 0)
             // an earlier sound's settings, as they were when the preset changed (on the heap: tests keep engines on the stack)
             std::unique_ptr<EngineSettings> settings = std::make_unique<EngineSettings>();
         };
@@ -212,6 +222,7 @@ namespace coolsynth::synth::v3
         void pushEvent(int unit, const EngineMidiEvent& event) noexcept;
         void startFading(int unit) noexcept;
         void endUnit(int unit) noexcept;
+        void takeCutUnit() noexcept;
         [[nodiscard]] int oldestRinging() const noexcept;
 
         EngineShape engineShape;
@@ -243,6 +254,19 @@ namespace coolsynth::synth::v3
         std::array<HeldController, 5> controllers {};
         bool controllersToCurrent = false;
 
+        // The kill fade (killFadeSeconds): Stop's ends in a panic, All Sound Off's in the sound being played hearing it
+        // at the next block's start, every earlier sound ended.
+        enum class Kill : std::uint8_t { none, panic, soundOff };
+        Kill killKind = Kill::none;
+        int killStart = 0;              // in this block: the sample the fade starts at
+        int killDone = 0, killTotal = 480;
+        bool soundOffWaiting = false;   // All Sound Off for the sound being played, at the next block's start
+        std::vector<float> killGains;   // a block's gains while the fade runs
+        // A new sound waiting for the unit being cut for it (UnitState::cut): its events, kept for its first block.
+        bool switchWaiting = false;
+        std::vector<EngineMidiEvent> waitingEvents;
+        int waitingCount = 0;
+
         std::vector<EngineMidiEvent> pieceEvents; // a longer host block's events, one piece at a time
         juce::AudioBuffer<float> sum;             // every unit added, before the soft clipper
 
@@ -254,6 +278,7 @@ namespace coolsynth::synth::v3
             float fadeFrom = 1.0f, fadeTo = 1.0f;
             StageTiming timing {};
             float* const* taps = nullptr; // the sound being played: the drums on their own outputs (D343)
+            float cutFrom = -1.0f, cutTo = 0.0f; // a unit being cut: the part of its cut left across the block, else -1
         };
         static void renderUnitTask(void* engine, int index) noexcept;
         std::array<juce::AudioBuffer<float>, unitCount> unitOut;
@@ -266,7 +291,6 @@ namespace coolsynth::synth::v3
         StageTiming slowest;      // flight recorder: the last block's slowest stage
         int clippedSamples = 0;   // flight recorder: samples into the soft clipper's knee since last asked
         double hostRate = 48000.0;
-        OutputDcBlocker outputDc;
-        int outputDcResetAt = -1; // this block's sample of an All Sound Off: the blocker forgets there (D426)
+        OutputDcBlocker outputDc; // forgets where the kill fade reaches silence
     };
 }

@@ -87,6 +87,7 @@ namespace coolsynth::synth::v3
     {
     public:
         static constexpr double masterGainRampSeconds = 0.02;
+        static constexpr double layerMixRampSeconds = 0.02; // a layer's level, pan and effects share move over this
         static constexpr int sharedVoices = Part::maxVoices;
         static constexpr int guaranteedVoices = sharedVoices / partCount;
         static constexpr float silentLevelDb = -60.0f; // a part level at or below this is off
@@ -203,8 +204,21 @@ namespace coolsynth::synth::v3
         std::array<bool, partCount> wasActive { true, false };
         std::array<std::vector<EngineMidiEvent>, partCount> partEvents;
         std::array<int, partCount> partEventCount {};
-        std::array<MixGains, partCount> lastGains {};
+        // Each part's gains, each moving over layerMixRampSeconds as the master gain does (the click fixes' "Layer
+        // mix", C5): over one host block they took 1.3 ms at 64 samples and one sample at a block of 1.
+        using GainRamp = juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear>;
+        struct MixRamps
+        {
+            GainRamp wetLeft, wetRight, dryLeft, dryRight;
+        };
+        std::array<MixRamps, partCount> mixRamps;
         bool mixPrimed = false;
+        // A layer whose slots were all switched Off: its inserts ring on until quiet (the click fixes' "Layer tails",
+        // C8), as a voice ends early (Voice.cpp).
+        static constexpr float tailQuietLevel = 1.0e-5f; // -100 dB
+        static constexpr double tailQuietSeconds = 0.1;
+        std::array<bool, partCount> tailing {};
+        std::array<int, partCount> tailQuiet {};
 
         // F1..F6, on the heap: each slot carries a rack, a grain buffer and a room, too much for a processor kept on a stack
         std::unique_ptr<std::array<InsertSlot, masterSlotCount>> masterSlots = std::make_unique<std::array<InsertSlot, masterSlotCount>>();

@@ -83,6 +83,13 @@ namespace coolsynth::synth::v3
         for (auto& events : unitEvents)
             events.assign(static_cast<std::size_t>(2 * coolsynth::synth::maxEngineEventsPerBlock + 16), {});
         pieceEvents.assign(static_cast<std::size_t>(coolsynth::synth::maxEngineEventsPerBlock), {});
+        waitingEvents.assign(static_cast<std::size_t>(2 * coolsynth::synth::maxEngineEventsPerBlock + 16), {});
+        killGains.assign(static_cast<std::size_t>(block), 1.0f);
+        killTotal = std::max(1, static_cast<int>(std::lround(killFadeSeconds * hostRate)));
+        killKind = Kill::none;
+        soundOffWaiting = false;
+        switchWaiting = false;
+        waitingCount = 0;
         sum.setSize(2, block, false, true, true);
         for (int u = 0; u < unitsHeld; ++u)
             unitOut[static_cast<std::size_t>(u)].setSize(2, block, false, true, true);
@@ -114,6 +121,41 @@ namespace coolsynth::synth::v3
         controllers = {};
         sum.clear();
         outputDc.reset(); // the output's DC blocker from rest, as every sound is (D426)
+        killKind = Kill::none;
+        soundOffWaiting = false;
+        switchWaiting = false;
+        waitingCount = 0;
+    }
+
+    void EngineV3::stopWithFade() noexcept
+    {
+        if (killKind == Kill::none)
+        {
+            killDone = 0;
+            killStart = 0;
+        }
+        else
+            killStart = 0; // All Sound Off's fade, running already: it goes on, and ends as a Stop
+        killKind = Kill::panic;
+    }
+
+    void EngineV3::takeCutUnit() noexcept
+    {
+        // The unit cut for the new sound has faded out: the new sound takes it, with the events that came meanwhile
+        // (at most killFadeSeconds late) and the pedal, bend and wheels as they are. Its keys are the ones counted
+        // since; the cut sound's own were let go when the cut began.
+        auto& s = state[static_cast<std::size_t>(current)];
+        units[static_cast<std::size_t>(current)]->panic();
+        units[static_cast<std::size_t>(current)]->reseed(); // the new sound from its seeds (D222)
+        s.phase = Phase::playing;
+        s.cut = false;
+        s.pedalDown = false;
+        s.releasedSeconds = 0.0;
+        s.quietSeconds = 0.0;
+        s.fade = 1.0f;
+        s.generation = generation;
+        switchWaiting = false;
+        controllersToCurrent = true;
     }
 
     void EngineV3::restart() noexcept
@@ -143,6 +185,7 @@ namespace coolsynth::synth::v3
         s.releasedSeconds = 0.0;
         s.quietSeconds = 0.0;
         s.fade = 1.0f;
+        s.cut = false;
         for (auto& owner : keyOwner)
             if (owner == u)
                 owner = -1;
@@ -185,6 +228,9 @@ namespace coolsynth::synth::v3
         if (incoming == generation)
             return;
         generation = incoming;
+        // A sound already waiting for its unit: the newest takes the unit when it comes free, with the settings then.
+        if (switchWaiting)
+            return;
 
         // The same settings loaded again change nothing: a host restoring the state, a preset chosen twice.
         *compareScratch = settings;
@@ -234,7 +280,21 @@ namespace coolsynth::synth::v3
                     next = u;
             if (next < 0)
                 next = oldestRinging();
-            endUnit(next);
+            // Cut over killFadeSeconds through its unit fade, not at once (C20: up to its level times its fade, in one
+            // sample); the new sound takes the unit when it has faded out, its events kept meanwhile.
+            auto& cut = state[static_cast<std::size_t>(next)];
+            cut.phase = Phase::fading;
+            cut.cut = true;
+            cut.cutLevel = cut.fade; // a raised cosine down from where its own fade had come (the unit fade is linear:
+            cut.fade = 1.0f;         // over 10 ms its corners were -82 dBFS above 3 kHz on a 0.3 sine)
+            cut.keysHeld = 0;
+            for (auto& owner : keyOwner)
+                if (owner == next)
+                    owner = -1;
+            current = next;
+            switchWaiting = true;
+            waitingCount = 0;
+            return;
         }
         current = next;
         units[static_cast<std::size_t>(current)]->reseed(); // the new sound from its seeds (D222)
@@ -270,6 +330,17 @@ namespace coolsynth::synth::v3
 
     void EngineV3::pushEvent(int u, const EngineMidiEvent& event) noexcept
     {
+        if (switchWaiting && u == current)
+        {
+            // For the new sound, which has no unit yet: at the start of its first block.
+            if (waitingCount < static_cast<int>(waitingEvents.size()))
+            {
+                auto kept = event;
+                kept.sampleOffset = 0;
+                waitingEvents[static_cast<std::size_t>(waitingCount++)] = kept;
+            }
+            return;
+        }
         auto& events = unitEvents[static_cast<std::size_t>(u)];
         auto& count = unitEventCount[static_cast<std::size_t>(u)];
         if (count < static_cast<int>(events.size()))
@@ -286,6 +357,21 @@ namespace coolsynth::synth::v3
                     pushEvent(current, held.event);
             state[static_cast<std::size_t>(current)].pedalDown = controllers[controllerSustain].seen && controllers[controllerSustain].event.value >= 0.5f;
             controllersToCurrent = false;
+        }
+        if (! switchWaiting && waitingCount > 0)
+        {
+            // What came while the new sound waited for its unit, first.
+            for (int i = 0; i < waitingCount; ++i)
+                pushEvent(current, waitingEvents[static_cast<std::size_t>(i)]);
+            waitingCount = 0;
+        }
+        if (soundOffWaiting)
+        {
+            // All Sound Off's fade has ended: the sound being played hears it now (the others ended with the fade).
+            EngineMidiEvent soundOff;
+            soundOff.type = EngineMidiEventType::allSoundOff;
+            pushEvent(current, soundOff);
+            soundOffWaiting = false;
         }
 
         auto toEverySound = [&](const EngineMidiEvent& event)
@@ -361,15 +447,18 @@ namespace coolsynth::synth::v3
                         controllers = {};
                     break;
                 case EngineMidiEventType::allSoundOff:
-                    // Silence now: every earlier sound ends, the one played hears it.
-                    for (int u = 0; u < unitCount; ++u)
-                        if (u != current && state[static_cast<std::size_t>(u)].phase != Phase::idle)
-                            endUnit(u);
-                    pushEvent(current, event);
+                    // Silence: the whole output, every earlier sound and the effects with it, fades over killFadeSeconds
+                    // from this sample; then every earlier sound ends and the one played hears it (C7: all at once
+                    // before, in one sample). The keys are let go now.
                     keyOwner.fill(-1);
-                    state[static_cast<std::size_t>(current)].keysHeld = 0;
-                    // The output's DC blocker would ring its memory on into the silence: it forgets at this sample.
-                    outputDcResetAt = std::max(0, event.sampleOffset);
+                    for (auto& s : state)
+                        s.keysHeld = 0;
+                    if (killKind == Kill::none)
+                    {
+                        killKind = Kill::soundOff;
+                        killStart = std::max(0, event.sampleOffset);
+                        killDone = 0;
+                    }
                     break;
                 case EngineMidiEventType::modWheel:
                     pushEvent(current, event);
@@ -466,13 +555,12 @@ namespace coolsynth::synth::v3
         slowest = {};
         followSoundChange(settings);
         // The live tap goes with the sound being played (LiveTap.h): only that unit publishes.
-        if (liveTap != nullptr && liveHolder != current)
+        if (liveTap != nullptr && liveHolder != current && ! switchWaiting)
         {
             units[static_cast<std::size_t>(liveHolder)]->setLiveTap(nullptr);
             units[static_cast<std::size_t>(current)]->setLiveTap(liveTap);
             liveHolder = current;
         }
-        outputDcResetAt = -1;
         routeEvents(events);
 
         // Short of time: the oldest earlier sound gives way, as on the Kronos. With none left and a dropout near, the
@@ -509,9 +597,14 @@ namespace coolsynth::synth::v3
             }
             const float fadeFrom = s.fade;
             if (s.phase == Phase::fading)
-                s.fade = std::max(0.0f, s.fade - static_cast<float>(seconds / fadeSeconds));
-            tasks[static_cast<std::size_t>(taskTotal++)] = { u, u == current ? &settings : s.settings.get(), fadeFrom, s.fade, {},
-                                                             u == current ? taps : nullptr };
+                s.fade = std::max(0.0f, s.fade - static_cast<float>(seconds / (s.cut ? killFadeSeconds : fadeSeconds)));
+            // A unit being cut for the new sound plays its own sound to the end of its fade.
+            const bool playsTheSound = u == current && ! switchWaiting;
+            // A unit being cut renders at the level it was cut at; its cut's shape is laid on as the units are added up.
+            const bool cutting = s.cut && s.phase == Phase::fading;
+            tasks[static_cast<std::size_t>(taskTotal++)] = { u, playsTheSound ? &settings : s.settings.get(),
+                                                             cutting ? s.cutLevel : fadeFrom, cutting ? s.cutLevel : s.fade, {},
+                                                             playsTheSound ? taps : nullptr, cutting ? fadeFrom : -1.0f, s.fade };
         }
 
         // Then the units: on several cores when more than one sounds (D164), each into its own buffer.
@@ -533,11 +626,23 @@ namespace coolsynth::synth::v3
             const auto& task = tasks[static_cast<std::size_t>(i)];
             const float* ul = unitOut[static_cast<std::size_t>(task.unit)].getReadPointer(0);
             const float* ur = unitOut[static_cast<std::size_t>(task.unit)].getReadPointer(1);
-            for (int k = 0; k < n; ++k)
+            if (task.cutFrom >= 0.0f)
             {
-                sl[k] += ul[k];
-                sr[k] += ur[k];
+                const float step = (task.cutTo - task.cutFrom) / static_cast<float>(n);
+                for (int k = 0; k < n; ++k)
+                {
+                    const float left = std::max(0.0f, task.cutFrom + step * static_cast<float>(k + 1));
+                    const float g = 0.5f - 0.5f * std::cos(juce::MathConstants<float>::pi * left);
+                    sl[k] += ul[k] * g;
+                    sr[k] += ur[k] * g;
+                }
             }
+            else
+                for (int k = 0; k < n; ++k)
+                {
+                    sl[k] += ul[k];
+                    sr[k] += ur[k];
+                }
             if (task.timing.milliseconds > slowest.milliseconds)
                 slowest = task.timing;
             const int u = task.unit;
@@ -550,16 +655,53 @@ namespace coolsynth::synth::v3
             if (s.fade <= 0.0f || s.quietSeconds >= quietSeconds)
                 endUnit(u);
         }
+        if (switchWaiting && state[static_cast<std::size_t>(current)].fade <= 0.0f)
+            takeCutUnit();
+
+        // The kill fade, on the whole output after the DC blocker (below); on every silent sample from its end the blocker
+        // forgets, so neither its memory nor the sounds still running until the fade's work is done ring on into the
+        // silence. Before the blocker, the blocker's own low tail went on past the fade and its reset there was a step
+        // (-81 dBFS above 3 kHz on a -18 dBFS sine). The drums on their own outputs (D343) fade with it.
+        const bool killing = killKind != Kill::none;
+        if (killing)
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                float g = 1.0f;
+                if (i >= killStart)
+                {
+                    if (killDone < killTotal)
+                    {
+                        ++killDone;
+                        g = killDone >= killTotal ? 0.0f
+                                                  : 0.5f + 0.5f * std::cos(juce::MathConstants<float>::pi * static_cast<float>(killDone) / static_cast<float>(killTotal));
+                    }
+                    else
+                        g = 0.0f;
+                }
+                killGains[static_cast<std::size_t>(i)] = g;
+            }
+            if (taps != nullptr)
+                for (int l = 0; l < CircuitWatch::lightCount; ++l)
+                    if (taps[l] != nullptr)
+                        for (int i = 0; i < n; ++i)
+                            taps[l][i] *= killGains[static_cast<std::size_t>(i)];
+        }
 
         // The soft clip is the main's alone: a drum on its own output (D343) leaves as the unit wrote it. Before it the
         // output's DC blocker (OutputDcBlocker, D426).
         const int clippedBefore = clippedSamples;
         for (int i = 0; i < n; ++i)
         {
-            if (i == outputDcResetAt)
-                outputDc.reset();
             sl[i] = outputDc.process(0, sl[i]);
             sr[i] = outputDc.process(1, sr[i]);
+            if (killing)
+            {
+                sl[i] *= killGains[static_cast<std::size_t>(i)];
+                sr[i] *= killGains[static_cast<std::size_t>(i)];
+                if (killGains[static_cast<std::size_t>(i)] == 0.0f)
+                    outputDc.reset(); // silent: what it held would ring on into the silence
+            }
             clippedSamples += (std::abs(sl[i]) > 0.8f ? 1 : 0) + (std::abs(sr[i]) > 0.8f ? 1 : 0);
             sl[i] = softClip(sl[i]);
             sr[i] = softClip(sr[i]);
@@ -594,5 +736,24 @@ namespace coolsynth::synth::v3
                 buffer.copyFrom(ch, 0, sum, std::min(ch, 1), 0, n);
 
         *lastSettings = settings;
+
+        // A kill fade that has reached silence does its work: Stop ends every sound; All Sound Off every earlier one,
+        // and the one played hears it at the next block's start.
+        if (killKind != Kill::none && killDone >= killTotal)
+        {
+            if (killKind == Kill::panic)
+                panic();
+            else
+            {
+                for (int u = 0; u < unitCount; ++u)
+                    if (u != current && state[static_cast<std::size_t>(u)].phase != Phase::idle)
+                        endUnit(u);
+                if (switchWaiting)
+                    takeCutUnit(); // the unit being cut was ended with the rest
+                soundOffWaiting = true;
+                killKind = Kill::none;
+            }
+        }
+        killStart = 0; // a fade still running goes on from the next block's first sample
     }
 }

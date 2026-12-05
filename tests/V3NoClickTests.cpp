@@ -2603,3 +2603,228 @@ private:
 };
 
 static V3NoClickValueTests v3NoClickValueTests;
+
+/**
+    The second run of the click fixes, bundle 3: layers and stopping ("Layer mix", "Layer tails", "Kill fades",
+    "Unison phases" in ENGINE-CLICK-FIXES.md). On a whole engine, mono out.
+*/
+class V3NoClickLayerTests final : public juce::UnitTest
+{
+public:
+    V3NoClickLayerTests() : juce::UnitTest("V3 never clicks on its own: layers and stopping", "V3") {}
+
+    void runTest() override
+    {
+        layerMixMoves();
+        layerTails();
+        stopFades();
+        allSoundOffFades();
+        cutSoundFades();
+        unisonStackPhases();
+    }
+
+private:
+    static constexpr double kMargin = 3.0;  // dB a move may be over the steady sound above 3 kHz
+    static constexpr double kFloor = -90.0; // dBFS above 3 kHz under which a band counts as clean (the crackle paper's)
+
+    /** The band above 3 kHz around a move against the steady sound's: over by at most kMargin, or under kFloor. */
+    void againstSteady(const juce::String& what, double moving, double steady)
+    {
+        logMessage(what + ": above 3 kHz " + juce::String(moving, 1) + " dBFS, steady " + juce::String(steady, 1));
+        expectLessThan(moving < kFloor ? 0.0 : moving - std::max(steady, -140.0), kMargin, what);
+    }
+
+    static PartSettings sawSound(PlayMode mode)
+    {
+        auto s = sineSound(mode);
+        setUnits(s.voice.generators[0].p, VaGenerator::descriptor(), VaGenerator::shape, static_cast<float>(Wave::saw));
+        return s;
+    }
+
+    static EngineSettings twoSines()
+    {
+        EngineSettings s;
+        s.parts[0] = sineSound(PlayMode::poly);
+        s.parts[1] = sineSound(PlayMode::poly);
+        return s;
+    }
+
+    /** C5: a layer's level, pan and effects share ramped over one host block, one sample at a block of 1. Two layers
+        of a 110 Hz sine, each move made at 0.3 s at blocks of 1, 32, 64 and 512. Solo silences the other layer and
+        Detune moves both layers' fine tuning (the app's, SynthAudioProcessor.cpp): both are moves of the mix here. */
+    void layerMixMoves()
+    {
+        beginTest("a layer's level, pan and effects share move without a step at any block size");
+        struct Case { const char* name; std::function<void(EngineSettings&)> change; bool chorus; };
+        const std::vector<Case> cases {
+            { "layer B silenced, as Solo A does", [](EngineSettings& s) { s.mix[1].levelDb = -100.0f; }, false },
+            { "layer A 12 dB down", [](EngineSettings& s) { s.mix[0].levelDb = -12.0f; }, false },
+            { "layer A panned hard right", [](EngineSettings& s) { s.mix[0].pan = 1.0f; }, false },
+            { "layer A's effects share to 0, past a chorus", [](EngineSettings& s) { s.mix[0].fx = 0.0f; }, true },
+            { "layer B 7 cents up, as Detune moves it", [](EngineSettings& s) { s.mix[1].fineCents = 7.0f; }, false },
+        };
+        for (const auto& c : cases)
+            for (const int block : { 1, 32, 64, 512 })
+            {
+                auto before = twoSines();
+                if (c.chorus)
+                    before.master[0] = InsertSettings::of(insertType::chorus);
+                auto after = before;
+                c.change(after);
+                auto engine = std::make_unique<EngineV3>();
+                engine->prepare(kRate, block, 1);
+                const auto x = playEngineStages(*engine, { { before, at(0.3), { on(45) } }, { after, at(0.4), {} } }, block);
+                const auto band = highBand(x);
+                const double moving = loudestMs(band, ix(0.3) - 48, ix(0.36));
+                const double steady = std::max(loudestMs(band, ix(0.1), ix(0.29)), loudestMs(band, ix(0.45), ix(0.7)));
+                againstSteady(juce::String(c.name) + ", a block of " + juce::String(block), moving, steady);
+            }
+    }
+
+    /** C8: a layer whose slots were all switched Off stopped running its inserts the block its voices ended: its
+        plate's tail stopped there, and came back from where it stopped when the layer played again. Layer B alone, a
+        220 Hz sine into a large plate; its generator switched Off after the key-up; played again 1 s later. */
+    void layerTails()
+    {
+        beginTest("a layer switched Off keeps its effects' tails, and plays again from clean lines");
+        EngineSettings playing;
+        playing.parts[0] = PartSettings {}; // layer A empty: B plays alone
+        playing.parts[1] = sineSound(PlayMode::poly);
+        playing.inserts[1][0] = InsertSettings::of(insertType::reverb, { { 0, 0.9f }, { 1, 0.3f }, { 2, 0.5f } });
+        auto empty = playing;
+        empty.parts[1].voice.generators[0].type = generatorType::off;
+        const auto render = [&](const EngineSettings& middle)
+        {
+            auto engine = std::make_unique<EngineV3>();
+            engine->prepare(kRate, 64, 1);
+            return playEngineStages(*engine, { { playing, at(0.3), { on(57) } }, { playing, at(0.05), { off(57) } },
+                                               { middle, at(1.0), {} }, { playing, at(0.5), { on(57) } } }, 64);
+        };
+        const auto kept = render(playing), switched = render(empty);
+        const auto band = highBand(switched), keptBand = highBand(kept);
+        // The voice ends in the middle stretch (its 0.3 s release, then the slot's own fade): the tail runs through it.
+        const double moving = loudestMs(band, ix(0.35), ix(1.35));
+        const double steady = loudestMs(keptBand, ix(0.35), ix(1.35));
+        againstSteady("the tail through the voice's end", moving, steady);
+        double tail = 0.0;
+        for (std::size_t i = ix(1.0); i < ix(1.3); ++i)
+            tail = std::max(tail, std::abs(static_cast<double>(switched[i])));
+        logMessage("the tail 0.65 to 0.95 s after the key-up: " + juce::String(juce::Decibels::gainToDecibels(tail, -240.0), 1) + " dBFS");
+        expectGreaterThan(tail, 1.0e-4, "the plate rings on after the voice has ended");
+        // Played again: its start as the layer that never went Off starts again (no line coming back from where it stopped).
+        againstSteady("played again", loudestMs(band, ix(1.35), ix(1.45)), loudestMs(keptBand, ix(1.35), ix(1.45)));
+    }
+
+    /** C6: Stop faded the host's buffer over 3 ms or the block, a cut at a block of 1. A held 55 Hz saw stopped at
+        blocks of 1, 32 and 512: the stop no brighter than the saw, silent 10 ms on. */
+    void stopFades()
+    {
+        beginTest("Stop fades the whole output over 10 ms at any block size");
+        for (const int block : { 1, 32, 512 })
+        {
+            auto engine = std::make_unique<EngineV3>();
+            engine->prepare(kRate, block, 1);
+            EngineSettings s;
+            s.parts[0] = sawSound(PlayMode::poly);
+            auto x = playEngine(*engine, s, { { at(0.3), { on(33) } } }, block);
+            engine->stopWithFade();
+            const auto rest = playEngine(*engine, s, { { at(0.2), {} } }, block);
+            x.insert(x.end(), rest.begin(), rest.end());
+            const auto band = highBand(x);
+            const std::size_t stop = ix(0.3);
+            againstSteady("Stop at a block of " + juce::String(block), loudestMs(band, stop - 48, stop + 600), loudestMs(band, ix(0.1), stop - 48));
+            std::size_t last = stop;
+            for (std::size_t i = stop; i < x.size(); ++i)
+                if (x[i] != 0.0f)
+                    last = i;
+            logMessage("  sounding " + juce::String(static_cast<double>(last + 1 - stop) / kRate * 1000.0, 2) + " ms after Stop");
+            expectWithinAbsoluteError(static_cast<double>(last + 1 - stop), kRate * EngineV3::killFadeSeconds, 1.0, "10 ms long");
+        }
+    }
+
+    /** C7: All Sound Off dropped the output to 0 in one sample (the sweep: -35.9 dBFS above 3 kHz on a dry 110 Hz
+        sine), the effects and earlier sounds at the block's start. A held 110 Hz sine at -18 dBFS, a plate ringing on the
+        master, the event mid-block. */
+    void allSoundOffFades()
+    {
+        beginTest("All Sound Off fades the whole output over 10 ms");
+        auto engine = std::make_unique<EngineV3>();
+        engine->prepare(kRate, 64, 1);
+        EngineSettings s;
+        s.parts[0] = sineSound(PlayMode::poly);
+        s.parts[0].voice.generators[0].level = juce::Decibels::decibelsToGain(-18.0f) * 2.0f;
+        s.master[0] = InsertSettings::of(insertType::reverb);
+        auto soundOff = event(Type::allSoundOff);
+        soundOff.sampleOffset = 20;
+        const auto x = playEngine(*engine, s, { { at(0.3), { on(45) } }, { at(0.3), { soundOff } } }, 64);
+        const std::size_t at0 = ix(0.3) + 20;
+        againstSteady("All Sound Off", loudestMs(highBand(x), at0 - 48, at0 + 600), loudestMs(highBand(x), ix(0.1), at0 - 48));
+        double after = 0.0;
+        for (std::size_t i = at0 + static_cast<std::size_t>(kRate * EngineV3::killFadeSeconds); i < x.size(); ++i)
+            after = std::max(after, std::abs(static_cast<double>(x[i])));
+        expectEquals(after, 0.0, "silent 10 ms after the event, the plate's tail too");
+        expectEquals(engine->earlierSoundsRinging(), 0);
+    }
+
+    /** C20: a fourth quick preset change found no idle unit and cut the fading one furthest down at once, a step of
+        up to its level times its fade. Five sounds 100 ms apart, each with its own held note. */
+    void cutSoundFades()
+    {
+        beginTest("a sound cut to make room for a new one fades out over 10 ms");
+        auto engine = std::make_unique<EngineV3>();
+        engine->prepare(kRate, 64, 1);
+        std::vector<EngineStage> stages;
+        for (int k = 0; k < 5; ++k)
+        {
+            EngineSettings s;
+            s.parts[0] = sineSound(PlayMode::poly);
+            s.parts[0].voice.generators[0].level = 0.3f + 0.05f * static_cast<float>(k); // a sound of its own each
+            s.parts[0].soundGeneration = static_cast<std::uint32_t>(k);
+            // the change alone first, its note 50 ms later: a note's own start is not the change's
+            stages.push_back({ s, at(0.05), {} });
+            stages.push_back({ s, at(0.05), { on(45 + 4 * k) } });
+        }
+        stages.push_back({ stages.back().settings, at(0.3), {} });
+        const auto x = playEngineStages(*engine, stages, 64);
+        const auto band = highBand(x);
+        for (int k = 1; k < 5; ++k)
+        {
+            // the fourth change finds no idle unit: the one furthest down is cut, over 10 ms
+            const std::size_t change = ix(0.1 * k);
+            againstSteady("change " + juce::String(k), loudestMs(band, change - 48, change + 1200), loudestMs(band, change - 1200, change - 48));
+        }
+        double last = 0.0;
+        for (std::size_t i = ix(0.6); i < ix(0.8); ++i)
+            last = std::max(last, std::abs(static_cast<double>(x[i])));
+        expectGreaterThan(last, 0.01, "the last sound plays its note");
+    }
+
+    /** D433's way B: in Unison play mode every voice of the stack drew the same phases from one stream, so an 8-voice
+        stack at detune 0 started, and stayed, one saw eight voices strong. Against the same stack with Phase Rand at 0
+        (every voice at phase 0): the largest step from one sample to the next, against the level. */
+    void unisonStackPhases()
+    {
+        beginTest("in Unison play mode each voice of the stack starts at its own phase");
+        const auto stepToLevel = [&](float phaseRand)
+        {
+            auto part = makePart();
+            auto s = sawSound(PlayMode::unison);
+            s.unisonVoices = 8;
+            s.unisonDetuneCents = 0.0f;
+            s.unisonSpread = 0.0f;
+            setUnits(s.voice.generators[0].p, VaGenerator::descriptor(), VaGenerator::randomPhase, phaseRand);
+            const auto x = play(*part, s, { { at(0.3), { on(45) } } }, 64);
+            double sum = 0.0;
+            for (std::size_t i = ix(0.1); i < ix(0.3); ++i)
+                sum += static_cast<double>(x[i]) * x[i];
+            const double rms = std::sqrt(sum / static_cast<double>(ix(0.3) - ix(0.1)));
+            return largestStep(x, ix(0.1), ix(0.3)) / std::max(rms, 1.0e-12);
+        };
+        const double together = stepToLevel(0.0f), apart = stepToLevel(1.0f);
+        logMessage("the largest step against the level: every voice at phase 0 " + juce::String(together, 3) + ", Phase Rand 100 % "
+                   + juce::String(apart, 3));
+        expectLessThan(apart, 0.6 * together, "the stack's edges spread over the cycle");
+    }
+};
+
+static V3NoClickLayerTests v3NoClickLayerTests;
