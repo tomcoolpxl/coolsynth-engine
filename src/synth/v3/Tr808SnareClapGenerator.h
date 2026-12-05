@@ -186,6 +186,8 @@ namespace coolsynth::synth::v3
             const double settleSamples = 0.05 * sampleRate;             // a hit runs at least this long
             const double shedStep = 1.0 / (shedFadeSeconds * sampleRate); // a shed instrument's fade a sample
             const float amount = juce::jlimit(0.0f, 1.0f, params.combineAmount);
+            // The amount ramps across the sub-block from the last one's (audit L3, combineAmountRamp).
+            const SubBlockRamp amountRamp = combineAmountRamp(params, numSamples);
             const bool useRing = params.combine == Combine::ring && input.signal != nullptr;
             const bool useAm = params.combine == Combine::am && input.signal != nullptr;
             // Each instrument's light; and those heard (the 808's WAV export, CoolSynth's D331): all play as ever, only
@@ -294,7 +296,8 @@ namespace coolsynth::synth::v3
                 if (useRing || useAm)
                 {
                     const float m = input.signal[s];
-                    shape = useRing ? 1.0f - amount + amount * m : 1.0f - 0.5f * amount * (1.0f - m);
+                    const float amountNow = amountRamp.at(s);
+                    shape = useRing ? 1.0f - amountNow + amountNow * m : 1.0f - 0.5f * amountNow * (1.0f - m);
                     out *= shape;
                 }
                 left[s] = out;

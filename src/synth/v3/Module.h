@@ -105,7 +105,33 @@ namespace coolsynth::synth::v3
         // The 808's generators: the voice's taps, one per CircuitWatch light, for the drums on their own outputs
         // (CoolSynth's D343); a separated light's is written every sample, a null one (or null taps) is in the mix.
         float* const* taps = nullptr;
+        // Set by the slot: what this module was given in its last sub-block (at its first, these values), so a module
+        // can ramp a value across the sub-block instead of stepping it (the click fixes). Null (a module driven on its
+        // own): no ramp.
+        const SlotParams* previous = nullptr;
     };
+
+    /** A value given once a sub-block, ramped across it from what the module was given the sub-block before: the value
+        at sample s of n. Exactly `now` at every sample when it did not move. */
+    struct SubBlockRamp
+    {
+        float from = 0.0f;
+        float step = 0.0f;
+
+        SubBlockRamp(float now, float before, int numSamples) noexcept
+            : from(before), step((now - before) / static_cast<float>(std::max(1, numSamples))) {}
+
+        [[nodiscard]] float at(int s) const noexcept { return from + step * static_cast<float>(s + 1); }
+    };
+
+    /** A generator's combine amount across the sub-block, from the last one's (audit L3). From where it is when the
+        mode has just changed: the last amount belonged to another mode (Off's is the setting, unused). */
+    [[nodiscard]] inline SubBlockRamp combineAmountRamp(const SlotParams& params, int numSamples) noexcept
+    {
+        const float now = std::clamp(params.combineAmount, 0.0f, 1.0f);
+        const bool sameMode = params.previous != nullptr && params.previous->combine == params.combine;
+        return SubBlockRamp(now, sameMode ? std::clamp(params.previous->combineAmount, 0.0f, 1.0f) : now, numSamples);
+    }
 
     /** Arena of floats, sized once off the audio thread; modules take spans from it in prepare(). */
     class SlotMemory final
@@ -241,6 +267,10 @@ namespace coolsynth::synth::v3
         instance's arena, given the last note, and crossfaded in over crossfadeSeconds while the
         old module keeps running on a copy of the input. A request that arrives during a fade
         waits for the fade to finish.
+
+        Each instance keeps the values it was last given: the one fading out plays on with its own (a slot switched
+        off fed the old module the Off type's values, every one at its minimum: audit C2), and while a generator slot
+        fades, what it hands the next generator is both instances' links weighted by their fades (audit C3).
     */
     template <typename Variant>
     class Slot final
@@ -271,9 +301,16 @@ namespace coolsynth::synth::v3
 
             scratchLeft.assign(static_cast<std::size_t>(maxSubBlock), 0.0f);
             scratchRight.assign(static_cast<std::size_t>(maxSubBlock), 0.0f);
+            fadeGains.assign(static_cast<std::size_t>(maxSubBlock), 0.0f);
+            linkSignal.assign(static_cast<std::size_t>(maxSubBlock), 0.0f);
+            linkWraps.assign(static_cast<std::size_t>(maxSubBlock), -1.0f);
+            for (auto& instance : instances)
+                instance.hasLast = false;
 
             fadeTotal = std::max(1, static_cast<int>(std::lround(crossfadeSeconds * sampleRate)));
             fadeRemaining = 0;
+            restartPending = false;
+            blendedLink = false;
 
             if (const int pending = pendingType.exchange(-1); pending >= 0 && pending < typeCount)
                 Types::emplace(instances[active].module, pending);
@@ -285,6 +322,10 @@ namespace coolsynth::synth::v3
         void reset() noexcept
         {
             fadeRemaining = 0;
+            restartPending = false;
+            blendedLink = false;
+            for (auto& instance : instances)
+                instance.hasLast = false;
             std::visit([](auto& module) { module.reset(); }, instances[active].module);
         }
 
@@ -295,11 +336,29 @@ namespace coolsynth::synth::v3
             pendingType.store(typeIndex);
         }
 
+        /** Audio thread: the same type again in a fresh instance, through the type crossfade, for a list or a mode whose
+            change would step under a sounding note (the click fixes' "Lists and modes"): the old instance fades out
+            with its old settings, the new one in with the new. Waits for a running fade. startNote false: the new
+            instance is not given the note (a kick would be struck again), so it waits silent for the next. */
+        void requestRestart(bool startNote = true) noexcept
+        {
+            restartPending = true;
+            restartStartsNote = startNote;
+        }
+
+        /** Audio thread, before the sub-block's values are built: a waiting type or restart starts its crossfade now,
+            so the incoming module's values are its own type's from its first sub-block (audit C2). */
+        void beginSubBlock() noexcept { applyPendingType(); }
+
         /** Audio thread, for a silent voice about to start a note: applies a waiting type at once, without a crossfade. */
         void switchTypeNow() noexcept
         {
             const int pending = pendingType.exchange(-1);
             fadeRemaining = 0;
+            restartPending = false;
+            blendedLink = false;
+            for (auto& instance : instances)
+                instance.hasLast = false;
             if (pending < 0 || pending >= typeCount || pending == typeIndex())
                 return;
 
@@ -315,13 +374,9 @@ namespace coolsynth::synth::v3
         /** Generator slots: what the active module hands the next generator, valid until the next process(). */
         [[nodiscard]] GeneratorLink link() const noexcept
         {
-            return std::visit([](const auto& module) -> GeneratorLink
-            {
-                if constexpr (requires { module.link(); })
-                    return module.link();
-                else
-                    return {};
-            }, instances[active].module);
+            if (blendedLink)
+                return blended;
+            return linkOf(instances[active]);
         }
 
         [[nodiscard]] int typeIndex() const noexcept { return static_cast<int>(instances[active].module.index()); }
@@ -453,10 +508,11 @@ namespace coolsynth::synth::v3
         {
             jassert(prepared && numSamples <= maxSubBlock);
             applyPendingType();
+            blendedLink = false;
 
             if (fadeRemaining <= 0)
             {
-                run(instances[active], left, right, numSamples, params);
+                run(instances[active], left, right, numSamples, params, false);
                 return;
             }
 
@@ -464,23 +520,50 @@ namespace coolsynth::synth::v3
             std::copy_n(left, numSamples, scratchLeft.data());
             std::copy_n(right, numSamples, scratchRight.data());
 
-            run(instances[active], left, right, numSamples, params);
-            run(instances[1 - active], scratchLeft.data(), scratchRight.data(), numSamples, params);
+            run(instances[active], left, right, numSamples, params, false);
+            run(instances[1 - active], scratchLeft.data(), scratchRight.data(), numSamples, params, true);
 
             const float fadeScale = 1.0f / static_cast<float>(fadeTotal);
+            float* const gainsIn = fadeGains.data();
             for (int i = 0; i < numSamples; ++i)
             {
                 if (fadeRemaining > 0)
                     --fadeRemaining;
 
-                const float gainIn = 1.0f - static_cast<float>(fadeRemaining) * fadeScale;
+                // A raised cosine, flat where it starts and ends (the inserts' fade, D171): a new instance's own
+                // start (a filter from rest) comes in without the linear fade's corner.
+                const float done = 1.0f - static_cast<float>(fadeRemaining) * fadeScale;
+                const float gainIn = 0.5f - 0.5f * std::cos(juce::MathConstants<float>::pi * done);
                 const float gainOut = 1.0f - gainIn;
+                gainsIn[i] = gainIn;
                 left[i] = left[i] * gainIn + scratchLeft[static_cast<std::size_t>(i)] * gainOut;
                 right[i] = right[i] * gainIn + scratchRight[static_cast<std::size_t>(i)] * gainOut;
             }
 
+            // What the next generator combines with fades the same way: both links, each at its instance's gain; the
+            // wrap track (sync), which cannot be faded, is the louder instance's.
+            const GeneratorLink in = linkOf(instances[active]), out = linkOf(instances[1 - active]);
+            if (in.signal != nullptr || out.signal != nullptr || in.wraps != nullptr || out.wraps != nullptr)
+            {
+                float* const signal = linkSignal.data();
+                float* const wraps = linkWraps.data();
+                for (int i = 0; i < numSamples; ++i)
+                {
+                    const float gainIn = gainsIn[i];
+                    signal[i] = (in.signal != nullptr ? in.signal[i] * gainIn : 0.0f) + (out.signal != nullptr ? out.signal[i] * (1.0f - gainIn) : 0.0f);
+                    const float* const louder = gainIn >= 0.5f ? in.wraps : out.wraps;
+                    wraps[i] = louder != nullptr ? louder[i] : -1.0f;
+                }
+                blended = { in.signal != nullptr || out.signal != nullptr ? signal : nullptr,
+                            in.wraps != nullptr || out.wraps != nullptr ? wraps : nullptr };
+                blendedLink = true;
+            }
+
             if (fadeRemaining == 0)
+            {
                 std::visit([](auto& module) { module.reset(); }, instances[1 - active].module);
+                instances[1 - active].hasLast = false;
+            }
         }
 
         /** Testing: the active module if it is of type T. */
@@ -498,66 +581,114 @@ namespace coolsynth::synth::v3
         {
             Variant module;
             SlotMemory memory;
+            SlotParams last {};   // what the module was given in its last sub-block
+            bool hasLast = false;
         };
+
+        static GeneratorLink linkOf(const Instance& instance) noexcept
+        {
+            return std::visit([](const auto& module) -> GeneratorLink
+            {
+                if constexpr (requires { module.link(); })
+                    return module.link();
+                else
+                    return {};
+            }, instance.module);
+        }
 
         void prepareInstance(Instance& instance) noexcept
         {
             instance.memory.rewind();
+            instance.hasLast = false;
             std::visit([&](auto& module) { module.prepare(sampleRate, maxSubBlock, instance.memory); }, instance.module);
         }
 
         void applyPendingType() noexcept
         {
             int pending = pendingType.exchange(-1);
-            if (pending < 0)
-                return;
-
             if (pending == typeIndex())
+                pending = -1;
+            if (pending < 0 && ! restartPending)
                 return;
 
             if (fadeRemaining > 0)
             {
-                // Wait for the running fade; keep the request unless a newer one already replaced it.
-                int expected = -1;
-                pendingType.compare_exchange_strong(expected, pending);
+                // Wait for the running fade; keep the request unless a newer one already replaced it. A restart waits too.
+                if (pending >= 0)
+                {
+                    int expected = -1;
+                    pendingType.compare_exchange_strong(expected, pending);
+                }
                 return;
             }
 
+            restartPending = false;
+            const bool startNote = pending >= 0 || restartStartsNote;
             const int next = 1 - active;
             auto& instance = instances[next];
-            Types::emplace(instance.module, pending);
+            Types::emplace(instance.module, pending >= 0 ? pending : typeIndex());
             prepareInstance(instance);
 
-            if (noteStarted)
+            // A list or mode changed in a type that can take over a sounding instance (its phases, its lines, its
+            // filters' state) goes on from where the old one is, so the two being crossfaded differ only in that
+            // value; any other starts its note.
+            bool continued = false;
+            if (pending < 0 && restartStartsNote && noteStarted)
+                std::visit([&](auto& incoming)
+                {
+                    using T = std::decay_t<decltype(incoming)>;
+                    if constexpr (requires { incoming.continueFrom(incoming); })
+                        if (const T* sounding = std::get_if<T>(&instances[active].module))
+                        {
+                            incoming.continueFrom(*sounding);
+                            continued = true;
+                        }
+                }, instance.module);
+
+            if (noteStarted && startNote && ! continued)
                 std::visit([&](auto& module) { module.noteOn(lastNote); }, instance.module);
 
             active = next;
             fadeRemaining = fadeTotal;
         }
 
-        void run(Instance& instance, float* left, float* right, int numSamples, const SlotParams& params) noexcept
+        /** replay: the instance fading out, played on with the values it was last given (audit C2); the rest of the
+            sub-block's values (the pitch, the level, the links) as they are now. */
+        void run(Instance& instance, float* left, float* right, int numSamples, const SlotParams& params, bool replay) noexcept
         {
             // A module only ever sees values inside its own descriptor ranges, also while it fades out.
             const auto& descriptor = Types::descriptor(static_cast<int>(instance.module.index()));
             SlotParams clamped = params;
-            for (int i = 0; i < descriptor.usedParams; ++i)
-            {
-                const auto& range = descriptor.params[static_cast<std::size_t>(i)];
-                clamped.p[static_cast<std::size_t>(i)] = std::clamp(params.p[static_cast<std::size_t>(i)], range.min, range.max);
-            }
+            if (replay && instance.hasLast)
+                clamped.p = instance.last.p;
+            else
+                for (int i = 0; i < descriptor.usedParams; ++i)
+                {
+                    const auto& range = descriptor.params[static_cast<std::size_t>(i)];
+                    clamped.p[static_cast<std::size_t>(i)] = std::clamp(params.p[static_cast<std::size_t>(i)], range.min, range.max);
+                }
 
+            const SlotParams previous = instance.hasLast ? instance.last : clamped;
+            clamped.previous = &previous;
             std::visit([&](auto& module)
             {
                 if constexpr (requires { module.setLink(inputLink); })
                     module.setLink(inputLink);
                 module.process(left, right, numSamples, clamped);
             }, instance.module);
+            clamped.previous = nullptr;
+            instance.last = clamped;
+            instance.hasLast = true;
         }
 
         std::array<Instance, 2> instances {};
         int active = 0;
         std::atomic<int> pendingType { -1 };
-        std::vector<float> scratchLeft, scratchRight;
+        bool restartPending = false;
+        bool restartStartsNote = true;
+        std::vector<float> scratchLeft, scratchRight, fadeGains, linkSignal, linkWraps;
+        GeneratorLink blended {};
+        bool blendedLink = false;
         double sampleRate = 48000.0;
         int maxSubBlock = 0;
         int fadeTotal = 1;

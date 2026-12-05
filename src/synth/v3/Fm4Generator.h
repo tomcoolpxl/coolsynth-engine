@@ -151,6 +151,17 @@ namespace coolsynth::synth::v3
             input = {};
         }
 
+        /** Goes on from another FM4's phases, feedback and DC state: an operator's wave changed under a note,
+            crossfaded by the slot. Its own link tracks stay its own. */
+        void continueFrom(const Fm4Generator& other) noexcept
+        {
+            const auto ownSignal = signalTrack, ownWraps = wrapTrack;
+            *this = other;
+            signalTrack = ownSignal;
+            wrapTrack = ownWraps;
+            input = {};
+        }
+
         void noteOn(const NoteContext&) noexcept {}
         void setLink(const GeneratorLink& in) noexcept { input = in; }
         [[nodiscard]] GeneratorLink link() const noexcept { return { signalTrack.data(), wrapTrack.data() }; }
@@ -262,13 +273,15 @@ namespace coolsynth::synth::v3
             const float panAngle = (juce::jlimit(-1.0f, 1.0f, params.pan) + 1.0f) * 0.25f * juce::MathConstants<float>::pi;
             const float gainLeft = std::cos(panAngle), gainRight = std::sin(panAngle);
             const float amount = juce::jlimit(0.0f, 1.0f, params.combineAmount);
-            const bool useFm = params.combine == Combine::fm && input.signal != nullptr && amount > 0.0f;
+            // The amount ramps across the sub-block from the last one's (audit L3, combineAmountRamp).
+            const SubBlockRamp amountRamp = combineAmountRamp(params, numSamples);
+            const bool useFm = params.combine == Combine::fm && input.signal != nullptr && (amount > 0.0f || amountRamp.from > 0.0f);
             const bool useRing = params.combine == Combine::ring && input.signal != nullptr;
             const bool useAm = params.combine == Combine::am && input.signal != nullptr;
-            const double externalDepth = FmGenerator::externalFmRadians * static_cast<double>(amount * amount);
 
             for (int s = 0; s < numSamples; ++s)
             {
+                const float amountNow = amountRamp.at(s);
                 for (std::size_t i = 0; i < 4; ++i)
                 {
                     index[i] += indexDelta[i];
@@ -291,7 +304,7 @@ namespace coolsynth::synth::v3
                     if (i == 3)
                         phase += currentFeedback * 0.5 * (feedback1 + feedback2);
                     if (i == 0 && useFm)
-                        phase += externalDepth * static_cast<double>(input.signal[s]);
+                        phase += FmGenerator::externalFmRadians * static_cast<double>(amountNow * amountNow) * static_cast<double>(input.signal[s]);
                     out[ui] = operatorWave(waves[ui], phase);
                 }
                 feedback2 = feedback1;
@@ -333,7 +346,7 @@ namespace coolsynth::synth::v3
                 if (useRing || useAm)
                 {
                     const float m = input.signal[s];
-                    const float k = useRing ? 1.0f - amount + amount * m : 1.0f - 0.5f * amount * (1.0f - m);
+                    const float k = useRing ? 1.0f - amountNow + amountNow * m : 1.0f - 0.5f * amountNow * (1.0f - m);
                     outLeft *= k;
                     outRight *= k;
                     outMono *= k;

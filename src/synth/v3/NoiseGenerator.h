@@ -147,6 +147,8 @@ namespace coolsynth::synth::v3
             const double clockStep = std::min(kMaxTicksPerSample, clockHz / sampleRate);
 
             const float amount = juce::jlimit(0.0f, 1.0f, params.combineAmount);
+            // The amount ramps across the sub-block from the last one's (audit L3, combineAmountRamp).
+            const SubBlockRamp amountRamp = combineAmountRamp(params, numSamples);
             const bool useRing = params.combine == Combine::ring && input.signal != nullptr;
             const bool useAm = params.combine == Combine::am && input.signal != nullptr;
 
@@ -201,7 +203,8 @@ namespace coolsynth::synth::v3
                 if (useRing || useAm)
                 {
                     const float modulator = input.signal[s];
-                    const float k = useRing ? 1.0f - amount + amount * modulator : 1.0f - 0.5f * amount * (1.0f - modulator);
+                    const float amountNow = amountRamp.at(s);
+                    const float k = useRing ? 1.0f - amountNow + amountNow * modulator : 1.0f - 0.5f * amountNow * (1.0f - modulator);
                     outLeft *= k;
                     outRight *= k;
                     outMono *= k;

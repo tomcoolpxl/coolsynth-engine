@@ -193,6 +193,7 @@ namespace coolsynth::synth::v3
         }
 
         [[nodiscard]] float value(int index) const noexcept { return p[static_cast<std::size_t>(index)].value; }
+        [[nodiscard]] float target(int index) const noexcept { return p[static_cast<std::size_t>(index)].target; }
         [[nodiscard]] float levelValue() const noexcept { return level.value; }
         [[nodiscard]] float panValue() const noexcept { return pan.value; }
         [[nodiscard]] float pitchValue() const noexcept { return pitch.value; }

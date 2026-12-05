@@ -17,6 +17,38 @@ namespace coolsynth::synth::v3
         constexpr float kDriftSmoothingSeconds = 0.25f;      // each of two cascaded one-poles
         constexpr float kDriftMinHoldSeconds = 0.3f;
         constexpr float kDriftHoldRangeSeconds = 0.5f;
+
+        enum class ListChange { atOnce, crossfade, fadeOut };
+
+        /** How a list or a mode inside a slot changes under a sounding note (the click fixes' "Lists and modes", each
+            measured on an open sound): those that stepped crossfade the slot's old settings into the new through the
+            type crossfade; a kick's model fades the ringing kick out, the new model sounding from the next strike. */
+        ListChange listChange(bool generator, int type, int parameter) noexcept
+        {
+            if (generator)
+            {
+                switch (type)
+                {
+                    case generatorType::va: return parameter == VaGenerator::unison ? ListChange::crossfade : ListChange::atOnce;
+                    case generatorType::wavetable: return parameter == WavetableGenerator::unison ? ListChange::crossfade : ListChange::atOnce;
+                    case generatorType::fm4:
+                        return parameter >= Fm4Generator::wave1 && parameter <= Fm4Generator::wave4 ? ListChange::crossfade : ListChange::atOnce;
+                    case generatorType::kick: return parameter == KickGenerator::model ? ListChange::fadeOut : ListChange::atOnce;
+                    default: return ListChange::atOnce;
+                }
+            }
+            switch (type)
+            {
+                case processorType::ladder: return parameter == LadderProcessor::mode ? ListChange::crossfade : ListChange::atOnce;
+                case processorType::svf:
+                    return parameter == SvfProcessor::mode || parameter == SvfProcessor::character ? ListChange::crossfade : ListChange::atOnce;
+                // The comb's polarity glides in the comb itself: a crossfade into a comb whose loop flipped still steps.
+                case processorType::drive: return parameter == DriveProcessor::curve ? ListChange::crossfade : ListChange::atOnce;
+                default: return ListChange::atOnce;
+            }
+        }
+
+        bool combineFades(Combine mode) noexcept { return mode == Combine::ring || mode == Combine::am || mode == Combine::fm; }
     }
 
     void Voice::prepare(double newSampleRate, std::uint32_t seed)
@@ -364,19 +396,29 @@ namespace coolsynth::synth::v3
             const int type = std::clamp(s.type, 0, GeneratorSlot::typeCount - 1);
             // Switched off, the slot plays the Off type: its type crossfade takes it out and back without a click (D415).
             const int played = s.on ? type : generatorType::off;
-            if (played != g.slot.typeIndex())
+            const bool typeChanging = played != g.slot.typeIndex();
+            if (typeChanging)
                 g.slot.requestType(played);
             const auto& d = GeneratorSlot::typeTable().descriptor(type);
+            ListChange list = ListChange::atOnce;
             for (int k = 0; k < maxSlotParameters; ++k)
             {
-                g.base.setTarget(k, s.p[static_cast<std::size_t>(k)]);
-                if (d.params[static_cast<std::size_t>(k)].unit == Unit::choice)
-                    g.base.snap(k); // a choice jumps, never slides through the options in between (D151)
+                const float target = std::clamp(s.p[static_cast<std::size_t>(k)], 0.0f, 1.0f);
+                if (! typeChanging && played == type && target != g.base.target(k) && list == ListChange::atOnce)
+                    list = listChange(true, type, k);
+                g.base.setTarget(k, target);
+                // A choice jumps, never slides through the options in between (D151); at a type change every value
+                // does, so the incoming type starts at its own values, not gliding from the old type's (audit C2).
+                if (typeChanging || d.params[static_cast<std::size_t>(k)].unit == Unit::choice)
+                    g.base.snap(k);
             }
+            if (list != ListChange::atOnce)
+                g.slot.requestRestart(list == ListChange::crossfade);
             g.base.setLevelTarget(s.level);
             g.base.setPanTarget(s.pan);
             g.base.setPitchTarget(s.pitchSemitones);
             g.base.setAmountTarget(s.combineAmount);
+            g.combineWanted = i == 0 ? Combine::off : s.combine;
         }
 
         for (std::size_t i = 0; i < processors.size(); ++i)
@@ -385,15 +427,22 @@ namespace coolsynth::synth::v3
             const auto& s = settings.processors[i];
             const int type = std::clamp(s.type, 0, ProcessorSlot::typeCount - 1);
             const int played = s.on ? type : processorType::off; // passed by, through the type crossfade (D415)
-            if (played != p.slot.typeIndex())
+            const bool typeChanging = played != p.slot.typeIndex();
+            if (typeChanging)
                 p.slot.requestType(played);
             const auto& d = ProcessorSlot::typeTable().descriptor(type);
+            ListChange list = ListChange::atOnce;
             for (int k = 0; k < maxSlotParameters; ++k)
             {
-                p.base.setTarget(k, s.p[static_cast<std::size_t>(k)]);
-                if (d.params[static_cast<std::size_t>(k)].unit == Unit::choice)
-                    p.base.snap(k); // a choice jumps (D151)
+                const float target = std::clamp(s.p[static_cast<std::size_t>(k)], 0.0f, 1.0f);
+                if (! typeChanging && played == type && target != p.base.target(k) && list == ListChange::atOnce)
+                    list = listChange(false, type, k);
+                p.base.setTarget(k, target);
+                if (typeChanging || d.params[static_cast<std::size_t>(k)].unit == Unit::choice)
+                    p.base.snap(k); // a choice jumps (D151); every value at a type change (audit C2)
             }
+            if (list != ListChange::atOnce)
+                p.slot.requestRestart(list == ListChange::crossfade);
         }
 
         noteSlotCount = 0;
@@ -441,6 +490,8 @@ namespace coolsynth::synth::v3
             g.slot.switchTypeNow();
             g.base.snapToTargets();
             g.mixedLevel = g.base.levelValue();
+            g.combinePlayed = g.combineWanted; // a fresh note starts in its mode, all in
+            g.combineWet = 1.0f;
         }
         for (auto& p : processors)
         {
@@ -680,6 +731,7 @@ namespace coolsynth::synth::v3
             const auto& gs = settings.generators[i];
 
             g.base.step(n);
+            g.slot.beginSubBlock(); // a type coming in is given its own values from its first sub-block (audit C2)
             SlotOffsets offsets = matrixOffsets.generators[i];
             offsets.pan += note.pan + matrixOffsets.pan;
             SlotParams params = buildSlotParams(g.slot.descriptor(), g.base, offsets);
@@ -692,7 +744,23 @@ namespace coolsynth::synth::v3
                 liveSlots[i].pan = std::clamp(g.base.panValue() + matrixOffsets.generators[i].pan, -1.0f, 1.0f);
             }
             params.frequencyHz = dsp::pitchToHz((gs.keyTrack ? pitch : 60.0f) + params.pitchSemitones);
-            params.combine = i == 0 ? Combine::off : gs.combine;
+            // A combine mode switched under the note (audit L3): ring, AM and FM go out and come in through their
+            // amount over combineFadeSeconds each, ramped per sample by the generator; sync and live switch at once.
+            if (g.combineWanted != g.combinePlayed)
+            {
+                if (combineFades(g.combinePlayed) && g.combineWet > 0.0f)
+                    g.combineWet = std::max(0.0f, g.combineWet - static_cast<float>(n) / (combineFadeSeconds * sampleRate));
+                else
+                {
+                    g.combinePlayed = g.combineWanted;
+                    g.combineWet = combineFades(g.combinePlayed) ? 0.0f : 1.0f;
+                }
+            }
+            else if (g.combineWet < 1.0f)
+                g.combineWet = std::min(1.0f, g.combineWet + static_cast<float>(n) / (combineFadeSeconds * sampleRate));
+            params.combine = g.combinePlayed;
+            if (g.combineWet < 1.0f)
+                params.combineAmount *= g.combineWet;
             params.userSound = gs.userSound;
             params.live = i == liveSlot ? liveBuffer.get() : nullptr;
             params.takeTurn = globals.takeTurn;
@@ -755,6 +823,7 @@ namespace coolsynth::synth::v3
         {
             auto& p = processors[j];
             p.base.step(n);
+            p.slot.beginSubBlock();
             SlotOffsets offsets = matrixOffsets.processors[j];
             if (j == 0)
                 offsets.p[0] += settings.env2ToP1 * env2 + settings.velocityToP1 * note.velocity;

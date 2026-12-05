@@ -266,6 +266,7 @@ namespace coolsynth::synth::v3
 
         void process(float* left, float* right, int numSamples, const SlotParams& params) noexcept
         {
+            blockSamples = numSamples; // emit()'s combine amount ramps across this block
             const int which = std::max(0, static_cast<int>(std::lround(params.p[sample])));
             // The Sample Source changed under a sounding note: what sounded fades out over 5 ms. Another generated
             // sample goes on from the same place, rising over 2 ms; an instrument or the user's file waits for the next
@@ -352,8 +353,11 @@ namespace coolsynth::synth::v3
             if (input.signal != nullptr && (params.combine == Combine::ring || params.combine == Combine::am))
             {
                 const float amount = juce::jlimit(0.0f, 1.0f, params.combineAmount);
+                // The amount ramps across the sub-block from the last one's (audit L3, combineAmountRamp).
+                const SubBlockRamp amountRamp = combineAmountRamp(params, blockSamples);
+                const float amountNow = amountRamp.at(s);
                 const float m = input.signal[s];
-                const float k = params.combine == Combine::ring ? 1.0f - amount + amount * m : 1.0f - 0.5f * amount * (1.0f - m);
+                const float k = params.combine == Combine::ring ? 1.0f - amountNow + amountNow * m : 1.0f - 0.5f * amountNow * (1.0f - m);
                 outLeft *= k;
                 outRight *= k;
                 outMono *= k;
@@ -816,6 +820,7 @@ namespace coolsynth::synth::v3
         static constexpr int noSource = -1000, instrumentSource = -1, userSource = -2;
         int sourcePlaying = noSource;
         int lastGenerated = 0; // the generated sample the last block played
+        int blockSamples = 1;  // the block process() is rendering, for emit()'s combine amount ramp
         // A generated sample's loop points while its play position is in their crossfade, and a jump into the loop.
         struct LoopHeld
         {

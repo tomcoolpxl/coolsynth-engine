@@ -114,6 +114,9 @@ namespace coolsynth::synth::v3
             morphPrimed = false;
         }
 
+        /** Goes on from another SVF's state: its mode or character changed under a note, crossfaded by the slot. */
+        void continueFrom(const SvfProcessor& other) noexcept { *this = other; }
+
         void noteOn(const NoteContext&) noexcept {}
 
         void process(float* leftSamples, float* rightSamples, int numSamples, const SlotParams& params) noexcept

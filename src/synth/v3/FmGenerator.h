@@ -124,13 +124,15 @@ namespace coolsynth::synth::v3
             const float gainLeft = std::cos(panAngle), gainRight = std::sin(panAngle);
 
             const float amount = juce::jlimit(0.0f, 1.0f, params.combineAmount);
-            const bool useFm = params.combine == Combine::fm && input.signal != nullptr && amount > 0.0f;
+            // The amount ramps across the sub-block from the last one's (audit L3, combineAmountRamp).
+            const SubBlockRamp amountRamp = combineAmountRamp(params, numSamples);
+            const bool useFm = params.combine == Combine::fm && input.signal != nullptr && (amount > 0.0f || amountRamp.from > 0.0f);
             const bool useRing = params.combine == Combine::ring && input.signal != nullptr;
             const bool useAm = params.combine == Combine::am && input.signal != nullptr;
-            const double externalDepth = externalFmRadians * static_cast<double>(amount * amount);
 
             for (int s = 0; s < numSamples; ++s)
             {
+                const float amountNow = amountRamp.at(s);
                 currentIndex += indexStep;
                 currentFeedback += feedbackStep;
                 currentCarrierStep += carrierStepStep;
@@ -143,7 +145,7 @@ namespace coolsynth::synth::v3
 
                 double phase = kTwoPi * carrierPhase + currentIndex * modulator;
                 if (useFm)
-                    phase += externalDepth * static_cast<double>(input.signal[s]);
+                    phase += externalFmRadians * static_cast<double>(amountNow * amountNow) * static_cast<double>(input.signal[s]);
                 const double carrierOut = std::sin(phase);
                 const float out = static_cast<float>((1.0 - static_cast<double>(currentMix)) * carrierOut + static_cast<double>(currentMix) * modulator);
 
@@ -170,7 +172,7 @@ namespace coolsynth::synth::v3
                 if (useRing || useAm)
                 {
                     const float modulatorIn = input.signal[s];
-                    const float k = useRing ? 1.0f - amount + amount * modulatorIn : 1.0f - 0.5f * amount * (1.0f - modulatorIn);
+                    const float k = useRing ? 1.0f - amountNow + amountNow * modulatorIn : 1.0f - 0.5f * amountNow * (1.0f - modulatorIn);
                     outLeft *= k;
                     outRight *= k;
                     outMono *= k;

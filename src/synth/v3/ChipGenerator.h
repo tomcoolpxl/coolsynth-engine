@@ -156,13 +156,16 @@ namespace coolsynth::synth::v3
             const float gainLeft = std::cos(panAngle), gainRight = std::sin(panAngle);
             const float amount = juce::jlimit(0.0f, 1.0f, params.combineAmount);
             const bool useSync = params.combine == Combine::sync && input.wraps != nullptr;
-            const bool useFm = params.combine == Combine::fm && input.signal != nullptr && amount > 0.0f;
+            // The amount ramps across the sub-block from the last one's (audit L3, combineAmountRamp).
+            const SubBlockRamp amountRamp = combineAmountRamp(params, numSamples);
+            const bool useFm = params.combine == Combine::fm && input.signal != nullptr && (amount > 0.0f || amountRamp.from > 0.0f);
             const bool useRing = params.combine == Combine::ring && input.signal != nullptr;
             const bool useAm = params.combine == Combine::am && input.signal != nullptr;
-            const double fmDepth = externalFmCycles * static_cast<double>(amount * amount);
 
             for (int s = 0; s < numSamples; ++s)
             {
+                const float amountNow = amountRamp.at(s);
+                const double fmDepth = externalFmCycles * static_cast<double>(amountNow * amountNow);
                 const unsigned int now = cursor & 3u;
                 if (s == 0 && blockJump != 0.0f)
                     addStep(0.5f, blockJump);
@@ -239,7 +242,7 @@ namespace coolsynth::synth::v3
                 if (useRing || useAm)
                 {
                     const float m = input.signal[s];
-                    value *= useRing ? 1.0f - amount + amount * m : 1.0f - 0.5f * amount * (1.0f - m);
+                    value *= useRing ? 1.0f - amountNow + amountNow * m : 1.0f - 0.5f * amountNow * (1.0f - m);
                 }
                 left[s] = value * gainLeft;
                 right[s] = value * gainRight;

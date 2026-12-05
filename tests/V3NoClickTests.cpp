@@ -1580,3 +1580,543 @@ private:
 };
 
 static V3NoClickTests v3NoClickTests;
+
+namespace
+{
+    // ---- Shared by the second run's groups (switching, stepping values, layers and stopping) ------------------------
+
+    /** A part whose voices run at the host's own rate, 48 kHz, so a crossfade at the voice rate is one at the output. */
+    std::unique_ptr<Part> makeHostRatePart()
+    {
+        auto part = std::make_unique<Part>();
+        part->prepare(kRate, 512, 1, false);
+        return part;
+    }
+
+    /** A fourth-order Butterworth band edge (two RBJ biquads): a high-pass or a low-pass at hz. */
+    std::vector<double> butterworth(const std::vector<float>& x, double hz, bool highPass)
+    {
+        struct Biquad
+        {
+            double b0, b1, b2, a1, a2, x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+            double run(double v)
+            {
+                const double y = b0 * v + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+                x2 = x1; x1 = v; y2 = y1; y1 = y;
+                return y;
+            }
+        };
+        const auto section = [&](double q)
+        {
+            const double w = 2.0 * juce::MathConstants<double>::pi * hz / kRate, alpha = std::sin(w) / (2.0 * q), a0 = 1.0 + alpha, c = std::cos(w);
+            if (highPass)
+                return Biquad { (1.0 + c) / 2.0 / a0, -(1.0 + c) / a0, (1.0 + c) / 2.0 / a0, -2.0 * c / a0, (1.0 - alpha) / a0 };
+            return Biquad { (1.0 - c) / 2.0 / a0, (1.0 - c) / a0, (1.0 - c) / 2.0 / a0, -2.0 * c / a0, (1.0 - alpha) / a0 };
+        };
+        Biquad one = section(0.5412), two = section(1.3066);
+        std::vector<double> band(x.size());
+        for (std::size_t i = 0; i < x.size(); ++i)
+            band[i] = two.run(one.run(x[i]));
+        return band;
+    }
+
+    /** The low band, below 150 Hz: where a thump shows. */
+    std::vector<double> lowBand(const std::vector<float>& x) { return butterworth(x, 150.0, false); }
+
+    /** `from` until sample `at`, then the slot's raised-cosine crossfade (Module.h) of `total` samples into `to`, in
+        the same float arithmetic as the slot. */
+    std::vector<float> slotCrossfade(const std::vector<float>& from, const std::vector<float>& to, std::size_t at, int total)
+    {
+        std::vector<float> out(from.size());
+        const float scale = 1.0f / static_cast<float>(total);
+        for (std::size_t i = 0; i < out.size(); ++i)
+        {
+            if (i < at)
+            {
+                out[i] = from[i];
+                continue;
+            }
+            const int remaining = std::max(0, total - static_cast<int>(i - at) - 1);
+            const float done = 1.0f - static_cast<float>(remaining) * scale;
+            const float gainIn = 0.5f - 0.5f * std::cos(juce::MathConstants<float>::pi * done);
+            out[i] = to[i] * gainIn + from[i] * (1.0f - gainIn);
+        }
+        return out;
+    }
+
+    /** The largest difference in [from, to), dBFS. */
+    double residualDb(const std::vector<float>& a, const std::vector<float>& b, std::size_t from, std::size_t to)
+    {
+        double worst = 1.0e-12;
+        for (std::size_t i = from; i < std::min({ to, a.size(), b.size() }); ++i)
+            worst = std::max(worst, std::abs(static_cast<double>(a[i]) - b[i]));
+        return juce::Decibels::gainToDecibels(worst, -240.0);
+    }
+
+    /** A slot's values all at its type's defaults. */
+    template <typename Settings>
+    void atDefaults(Settings& slot, const ModuleDescriptor& d)
+    {
+        for (int i = 0; i < d.usedParams; ++i)
+            slot.p[static_cast<std::size_t>(i)] = unitsToNormalised(d.params[static_cast<std::size_t>(i)], d.params[static_cast<std::size_t>(i)].def);
+    }
+
+    void setUnits(std::array<float, maxSlotParameters>& p, const ModuleDescriptor& d, int index, float units)
+    {
+        p[static_cast<std::size_t>(index)] = unitsToNormalised(d.params[static_cast<std::size_t>(index)], units);
+    }
+
+    /** The strongest line between lo and hi Hz over `n` samples from `from` (a Hann window), dBFS for a sine. */
+    double strongestLine(const std::vector<float>& x, std::size_t from, int n, double lo, double hi)
+    {
+        double strongest = 1.0e-30;
+        const double binHz = kRate / n;
+        std::vector<double> w(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i)
+            w[static_cast<std::size_t>(i)] = (0.5 - 0.5 * std::cos(2.0 * juce::MathConstants<double>::pi * (i + 0.5) / n)) * x[from + static_cast<std::size_t>(i)];
+        for (int k = static_cast<int>(lo / binHz); k <= static_cast<int>(hi / binHz); ++k)
+        {
+            // a rotating phasor: one cos and sin per bin, a multiply per sample
+            const double t = 2.0 * juce::MathConstants<double>::pi * k / n;
+            const double cr = std::cos(t), ci = std::sin(t);
+            double pr = 1.0, pi = 0.0, re = 0.0, im = 0.0;
+            for (int i = 0; i < n; ++i)
+            {
+                re += w[static_cast<std::size_t>(i)] * pr;
+                im += w[static_cast<std::size_t>(i)] * pi;
+                const double nr = pr * cr - pi * ci;
+                pi = pr * ci + pi * cr;
+                pr = nr;
+            }
+            strongest = std::max(strongest, 4.0 * std::sqrt(re * re + im * im) / n);
+        }
+        return juce::Decibels::gainToDecibels(strongest, -240.0);
+    }
+
+    /** One stretch of a played line on a whole engine, with its own settings. */
+    struct EngineStage
+    {
+        EngineSettings settings;
+        int samples;
+        std::vector<EngineMidiEvent> events;
+    };
+
+    std::vector<float> playEngineStages(EngineV3& engine, const std::vector<EngineStage>& stages, int block)
+    {
+        std::vector<float> out;
+        for (const auto& stage : stages)
+        {
+            const auto x = playEngine(engine, stage.settings, { { stage.samples, stage.events } }, block);
+            out.insert(out.end(), x.begin(), x.end());
+        }
+        return out;
+    }
+}
+
+/*
+    The second run of the click fixes, bundle 1: switching while sound plays ("Slot switches", "Lists and modes",
+    "Insert switching" in ENGINE-CLICK-FIXES.md). A class of its own: MSVC's runTest frames overflow with many
+    rigs on one stack.
+*/
+class V3NoClickSwitchTests final : public juce::UnitTest
+{
+public:
+    V3NoClickSwitchTests() : juce::UnitTest("V3 never clicks on its own: switching", "V3") {}
+
+    void runTest() override
+    {
+        SampleLibrary::instance().loadNow(0, 0);
+        slotsSwitchedOff();
+        slotsSwitchedOnAndChanged();
+        combineInputCut();
+        combineModeSwitched();
+        combineAmountLine();
+        listsAndModes();
+        insertSwitching();
+    }
+
+private:
+    static constexpr int kFade = 240; // the slot's 5 ms crossfade at 48 kHz
+
+    /** Steps played one after another on one part, each with its own settings. */
+    struct Stage
+    {
+        PartSettings settings;
+        int samples;
+        std::vector<EngineMidiEvent> events;
+    };
+
+    static std::vector<float> playStages(Part& part, const std::vector<Stage>& stages, int block)
+    {
+        std::vector<float> out;
+        for (const auto& stage : stages)
+        {
+            const auto x = play(part, stage.settings, { { stage.samples, stage.events } }, block);
+            out.insert(out.end(), x.begin(), x.end());
+        }
+        return out;
+    }
+
+    /** The key each generator type is played on: the drums' own instruments, the rest an A. */
+    static int keyFor(int type)
+    {
+        switch (type)
+        {
+            case generatorType::kick: case generatorType::drums808: return 36;
+            case generatorType::metal808: return 42;
+            case generatorType::snareClap808: return 38;
+            default: return 57;
+        }
+    }
+
+    static PartSettings generatorSound(int type)
+    {
+        auto s = plainSound(type, PlayMode::poly);
+        if (type == generatorType::sample)
+            setUnits(s.voice.generators[0].p, SampleGenerator::descriptor(), SampleGenerator::sample, static_cast<float>(SampleGenerator::firstInstrument));
+        return s;
+    }
+
+    /** A 110 Hz saw through one processor at its defaults (a Drive and a Folder pushed, so they change the sound). */
+    static PartSettings processorSound(int type)
+    {
+        auto s = plainSound(generatorType::va, PlayMode::poly);
+        auto& p = s.voice.processors[0];
+        p.type = type;
+        const auto& d = ProcessorSlot::typeTable().descriptor(type);
+        atDefaults(p, d);
+        if (type == processorType::drive)
+            setUnits(p.p, d, DriveProcessor::drive, 18.0f);
+        if (type == processorType::ladder || type == processorType::svf)
+            p.p[0] = unitsToNormalised(d.params[0], 800.0f);
+        return s;
+    }
+
+    /** C2: a slot switched off fed the module fading out the Off type's values, every one at its minimum. Each
+        generator type and each processor switched off on a held note, at the voices' own rate: the residual against the
+        slot's 5 ms crossfade of the two steady renders under -80 dBFS. */
+    void slotsSwitchedOff()
+    {
+        beginTest("a slot switched off fades out with its own values");
+        const std::size_t t0 = ix(0.25);
+        const auto check = [&](const juce::String& what, const PartSettings& on, const PartSettings& off, int key)
+        {
+            const auto render = [&](const PartSettings& first, const PartSettings& second)
+            {
+                auto part = makeHostRatePart();
+                return playStages(*part, { { first, at(0.05), {} }, { first, at(0.2), { on_(key) } }, { second, at(0.1), {} } }, 32);
+            };
+            const auto switched = render(on, off), steadyOn = render(on, on), steadyOff = render(off, off);
+            const auto expected = slotCrossfade(steadyOn, steadyOff, t0, kFade);
+            const double residual = residualDb(switched, expected, t0 - 32, t0 + kFade + 64);
+            const double level = juce::Decibels::gainToDecibels(peakAt(steadyOn, t0 - 4800, t0), -240.0);
+            logMessage(what + " switched off: the residual against the 5 ms crossfade " + juce::String(residual, 1) + " dBFS (the sound at "
+                       + juce::String(level, 1) + ")");
+            expectLessThan(residual, -80.0, what);
+        };
+        for (int type = 1; type < GeneratorSlot::typeCount; ++type)
+        {
+            const auto on = generatorSound(type);
+            auto off = on;
+            off.voice.generators[0].on = false;
+            check(GeneratorSlot::typeTable().descriptor(type).name, on, off, keyFor(type));
+        }
+        for (int type = 1; type < ProcessorSlot::typeCount; ++type)
+        {
+            const auto on = processorSound(type);
+            auto off = on;
+            off.voice.processors[0].on = false;
+            check(juce::String(ProcessorSlot::typeTable().descriptor(type).name) + " (P1)", on, off, 45);
+        }
+    }
+
+    static EngineMidiEvent on_(int note) { return on(note); }
+
+    static double peakAt(const std::vector<float>& x, std::size_t from, std::size_t to)
+    {
+        double peak = 0.0;
+        for (std::size_t i = from; i < std::min(to, x.size()); ++i)
+            peak = std::max(peak, std::abs(static_cast<double>(x[i])));
+        return peak;
+    }
+
+    /** A change on a held note against the same change made as the slot's 5 ms crossfade of the two steady renders:
+        the band above 3 kHz and the band below 150 Hz around the change no more than 6 dB over the crossfade's own.
+        `oversampled`: the part as the engine runs it (the voices at 96 kHz). `freshAfter`: the new type starts its note
+        at the change (a struck type, Modal), so the crossfade is into that note struck there. `lowBandSettles`: the
+        change moves a DC that the module's own blocker settles, as at a note start (D437); the low band is only logged.
+        Above 3 kHz, under -90 dBFS counts as clean (the crackle paper's floor). */
+    void changeAgainstCrossfade(const juce::String& what, const PartSettings& before, const PartSettings& after, int key, bool oversampled = true,
+                                double seconds = 0.2, std::vector<Stage> lead = {}, bool freshAfter = false, bool lowBandSettles = false)
+    {
+        const std::size_t t0 = ix(0.05 + seconds) + [&] { std::size_t n = 0; for (const auto& s : lead) n += static_cast<std::size_t>(s.samples); return n; }();
+        const auto render = [&](const PartSettings& first, const PartSettings& second)
+        {
+            auto part = oversampled ? makePart() : makeHostRatePart();
+            std::vector<Stage> stages { { first, at(0.05), {} } };
+            for (auto s : lead)
+            {
+                stages.push_back(s);
+                if (stages.size() == 2)
+                    stages.back().events.push_back(on(key));
+            }
+            stages.push_back({ first, at(seconds), lead.empty() ? std::vector<EngineMidiEvent> { on(key) } : std::vector<EngineMidiEvent> {} });
+            stages.push_back({ second, at(0.15), {} });
+            return playStages(*part, stages, 32);
+        };
+        const auto struckAtTheChange = [&]
+        {
+            auto part = oversampled ? makePart() : makeHostRatePart();
+            return playStages(*part, { { after, at(0.05), {} }, { after, at(seconds), {} }, { after, at(0.15), { on(key) } } }, 32);
+        };
+        const auto switched = render(before, after), steadyBefore = render(before, before);
+        const auto steadyAfter = freshAfter ? struckAtTheChange() : render(after, after);
+        const auto expected = slotCrossfade(steadyBefore, steadyAfter, t0, kFade);
+        const std::size_t from = t0 - ix(0.002), to = t0 + ix(0.02);
+        const double high = loudestMs(highBand(switched), from, to), highExpected = loudestMs(highBand(expected), from, to);
+        const double low = loudestMs(lowBand(switched), from, to), lowExpected = loudestMs(lowBand(expected), from, to);
+        const double level = juce::Decibels::gainToDecibels(peakAt(steadyBefore, t0 - ix(0.1), t0), -240.0);
+        logMessage(what + ": above 3 kHz " + juce::String(high, 1) + " dBFS against the crossfade's " + juce::String(highExpected, 1) + "; below 150 Hz "
+                   + juce::String(low, 1) + " against " + juce::String(lowExpected, 1) + " (the sound at " + juce::String(level, 1) + ")");
+        expectLessThan(high < -90.0 ? 0.0 : high - std::max(highExpected, -140.0), 6.0, what + " above 3 kHz");
+        if (! lowBandSettles)
+            expectLessThan(low - std::max(lowExpected, -140.0), 6.0, what + " below 150 Hz");
+    }
+
+    static PartSettings sineGenerator(int slot, PartSettings s, float semitones = 0.0f)
+    {
+        auto& g = s.voice.generators[static_cast<std::size_t>(slot)];
+        g.type = generatorType::va;
+        atDefaults(g, VaGenerator::descriptor());
+        setUnits(g.p, VaGenerator::descriptor(), VaGenerator::shape, static_cast<float>(Wave::sine));
+        setUnits(g.p, VaGenerator::descriptor(), VaGenerator::unison, 1.0f);
+        g.level = 0.5f;
+        g.pitchSemitones = semitones;
+        return s;
+    }
+
+    static PartSettings ofType(int type)
+    {
+        if (type == generatorType::va)
+            return sineSound(PlayMode::poly);
+        return generatorSound(type);
+    }
+
+    static PartSettings sineThrough(int processor)
+    {
+        auto s = sineSound(PlayMode::poly);
+        auto& p = s.voice.processors[0];
+        p.type = processor;
+        const auto& d = ProcessorSlot::typeTable().descriptor(processor);
+        atDefaults(p, d);
+        if (processor == processorType::drive)
+            setUnits(p.p, d, DriveProcessor::drive, 12.0f);
+        if (processor == processorType::ladder || processor == processorType::svf)
+            p.p[0] = unitsToNormalised(d.params[0], 2000.0f);
+        return s;
+    }
+
+    /** C2's other half: a slot switched on, and one type changed to another, on a held note. */
+    void slotsSwitchedOnAndChanged()
+    {
+        beginTest("a slot switched on or to another type crossfades its own values");
+        {
+            auto on = sineSound(PlayMode::poly);
+            auto off = on;
+            off.voice.generators[0].on = false;
+            changeAgainstCrossfade("G1 switched on", off, on, 57);
+        }
+        for (const auto& [from, to] : { std::pair { generatorType::va, generatorType::fm2 }, { generatorType::fm2, generatorType::wavetable },
+                                        { generatorType::wavetable, generatorType::va }, { generatorType::va, generatorType::modal } })
+            changeAgainstCrossfade(juce::String(GeneratorSlot::typeTable().descriptor(from).name) + " to " + GeneratorSlot::typeTable().descriptor(to).name,
+                                   ofType(from), ofType(to), 57, true, 0.2, {}, to == generatorType::modal); // Modal strikes its bar as it comes in
+        {
+            auto on = sineThrough(processorType::drive);
+            auto off = on;
+            off.voice.processors[0].on = false;
+            changeAgainstCrossfade("P1 switched on", off, on, 57);
+        }
+        for (const auto& [from, to] : { std::pair { processorType::ladder, processorType::svf }, { processorType::drive, processorType::folder },
+                                        { processorType::comb, processorType::formant }, { processorType::svf, processorType::crusher } })
+            changeAgainstCrossfade(juce::String(ProcessorSlot::typeTable().descriptor(from).name) + " to " + ProcessorSlot::typeTable().descriptor(to).name,
+                                   sineThrough(from), sineThrough(to), 57);
+    }
+
+    /** G1 a sine a fifth up that the mix does not hear; G2 a sine (a saw for sync) combining from it. */
+    static PartSettings combined(Combine mode, float amount)
+    {
+        auto s = sineGenerator(0, sineSound(PlayMode::poly), 7.0f);
+        s.voice.generators[0].level = 0.0f;
+        s = sineGenerator(1, s);
+        auto& g2 = s.voice.generators[1];
+        if (mode == Combine::sync)
+            setUnits(g2.p, VaGenerator::descriptor(), VaGenerator::shape, static_cast<float>(Wave::saw));
+        g2.combine = mode;
+        g2.combineAmount = amount;
+        return s;
+    }
+
+    /** C3: G2's combine input was cut at once when G1 was switched off or changed type. Ring and AM at the voices' own
+        rate against the crossfade exactly (they are linear in the input); FM and sync by their bands. */
+    void combineInputCut()
+    {
+        beginTest("a generator switched off under one that combines from it fades its link");
+        for (const auto& [mode, what] : { std::pair { Combine::ring, "ring" }, { Combine::am, "AM" } })
+        {
+            const auto on = combined(mode, 1.0f);
+            auto off = on;
+            off.voice.generators[0].on = false;
+            const std::size_t t0 = ix(0.25);
+            const auto render = [&](const PartSettings& first, const PartSettings& second)
+            {
+                auto part = makeHostRatePart();
+                return playStages(*part, { { first, at(0.05), {} }, { first, at(0.2), { on_(57) } }, { second, at(0.1), {} } }, 32);
+            };
+            const auto switched = render(on, off), steadyOn = render(on, on), steadyOff = render(off, off);
+            const double residual = residualDb(switched, slotCrossfade(steadyOn, steadyOff, t0, kFade), t0 - 32, t0 + kFade + 64);
+            logMessage(juce::String("G1 switched off under G2's ") + what + ": the residual against the 5 ms crossfade " + juce::String(residual, 1) + " dBFS");
+            expectLessThan(residual, -80.0, what);
+        }
+        for (const auto& [mode, what] : { std::pair { Combine::fm, "FM" }, { Combine::sync, "sync" } })
+        {
+            const auto on = combined(mode, 0.3f);
+            auto off = on;
+            off.voice.generators[0].on = false;
+            changeAgainstCrossfade(juce::String("G1 switched off under G2's ") + what, on, off, 57);
+            auto other = on;
+            other.voice.generators[0].type = generatorType::fm2;
+            atDefaults(other.voice.generators[0], FmGenerator::descriptor());
+            changeAgainstCrossfade(juce::String("G1 changed to FM2 under G2's ") + what, on, other, 57);
+        }
+    }
+
+    /** L3: the combine mode switched on a held note, and VA's FM switched off and back on (its phase offset stale). */
+    void combineModeSwitched()
+    {
+        beginTest("a combine mode switched on a held note crossfades");
+        changeAgainstCrossfade("G2's combine off to ring", combined(Combine::off, 1.0f), combined(Combine::ring, 1.0f), 57);
+        changeAgainstCrossfade("G2's combine ring to FM", combined(Combine::ring, 1.0f), combined(Combine::fm, 0.3f), 57);
+        changeAgainstCrossfade("G2's combine off to AM", combined(Combine::off, 1.0f), combined(Combine::am, 1.0f), 57);
+        // FM on, off for 0.1 s, on again: the second switch against FM switched on from steady off.
+        changeAgainstCrossfade("VA's FM back on", combined(Combine::off, 0.3f), combined(Combine::fm, 0.3f), 57, true, 0.1,
+                               { Stage { combined(Combine::fm, 0.3f), at(0.1), {} } });
+    }
+
+    /** L3's amount: held for a sub-block, so a smooth LFO on it steps at the sub-block rate (3 kHz at 96 kHz). Ring
+        from a 330 Hz sine on a 220 Hz sine, its amount 0.5 under a 20 Hz LFO at full depth: no line from 2 to 20 kHz
+        above -90 dBFS (the sound has none above 600 Hz). */
+    void combineAmountLine()
+    {
+        beginTest("the combine amount under an LFO moves without a line at the sub-block rate");
+        auto s = combined(Combine::ring, 0.5f);
+        s.voice.lfos[0].shape = LfoShape::sine;
+        s.voice.lfos[0].rateHz = 20.0f;
+        MatrixSlot route;
+        route.source = ModSource::lfo1;
+        route.destination = modDestination::generator(1, modDestination::generatorField::amount);
+        route.amount = 0.5f;
+        s.voice.matrix.add(route);
+        auto part = makePart();
+        const auto x = play(*part, s, { { at(0.05), {} }, { at(0.6), { on(57) } } }, 32);
+        const double line = strongestLine(x, ix(0.2), 16384, 2000.0, 20000.0);
+        logMessage("ring amount under a 20 Hz LFO: the strongest line from 2 to 20 kHz " + juce::String(line, 1) + " dBFS");
+        expectLessThan(line, -90.0);
+    }
+
+    struct ListCase
+    {
+        const char* name;
+        bool generator;
+        int type;
+        int parameter;
+        float from, to; // in the type's units
+    };
+
+    /** L4, L5: a list or a mode inside a slot changed on a held note, an open sound (no filter after it). */
+    void listsAndModes()
+    {
+        beginTest("a list or mode changed on a held note crossfades");
+        for (const ListCase& c : { ListCase { "VA unison 1 to 7", true, generatorType::va, VaGenerator::unison, 1.0f, 7.0f },
+                                   ListCase { "FM4 algorithm Two Pairs to Stack", true, generatorType::fm4, Fm4Generator::algorithm, 3.0f, 0.0f },
+                                   ListCase { "FM4 operator 1's wave", true, generatorType::fm4, Fm4Generator::wave1, 0.0f, 3.0f },
+                                   ListCase { "Wavetable table Classic to Vocal", true, generatorType::wavetable, WavetableGenerator::table, 0.0f, 2.0f },
+                                   ListCase { "Wavetable unison 1 to 5", true, generatorType::wavetable, WavetableGenerator::unison, 1.0f, 5.0f },
+                                   ListCase { "Noise White to Brown", true, generatorType::noise, NoiseGenerator::type, 0.0f, 4.0f },
+                                   ListCase { "Noise Pink to Band", true, generatorType::noise, NoiseGenerator::type, 1.0f, 2.0f },
+                                   ListCase { "Chip output Chip to Clean", true, generatorType::chip, ChipGenerator::output, 0.0f, 1.0f },
+                                   ListCase { "Kick model 808 to Modern", true, generatorType::kick, KickGenerator::model, 0.0f, 2.0f },
+                                   ListCase { "Ladder LP24 to HP12", false, processorType::ladder, LadderProcessor::mode, 0.0f, 3.0f },
+                                   ListCase { "SVF LP to HP", false, processorType::svf, SvfProcessor::mode, 0.0f, 1.0f },
+                                   ListCase { "SVF Clean to SID 6581", false, processorType::svf, SvfProcessor::character, 0.0f, 1.0f },
+                                   ListCase { "Comb polarity", false, processorType::comb, CombProcessor::polarity, 0.0f, 1.0f },
+                                   ListCase { "Drive Soft to Tube", false, processorType::drive, DriveProcessor::curve, 0.0f, 2.0f } })
+        {
+            auto before = c.generator ? ofType(c.type) : sineThrough(c.type);
+            const auto& d = c.generator ? GeneratorSlot::typeTable().descriptor(c.type) : ProcessorSlot::typeTable().descriptor(c.type);
+            auto& p = c.generator ? before.voice.generators[0].p : before.voice.processors[0].p;
+            setUnits(p, d, c.parameter, c.from);
+            auto after = before;
+            setUnits(c.generator ? after.voice.generators[0].p : after.voice.processors[0].p, d, c.parameter, c.to);
+            const int key = c.generator ? keyFor(c.type) : 57;
+            if (c.type == generatorType::noise && c.generator)
+            {
+                // A filter's state goes stale only once it has run: the second kind first, then the first, then back.
+                changeAgainstCrossfade(c.name, before, after, key, true, 0.1, { Stage { after, at(0.1), {} } });
+                continue;
+            }
+            // FM4's carrier wave brings another DC under modulation, which its 5 Hz blocker settles (D426).
+            const bool settles = c.generator && c.type == generatorType::fm4;
+            changeAgainstCrossfade(c.name, before, after, key, true, 0.2, {}, false, settles);
+        }
+    }
+
+    /** C13: a second change within an insert's 10 ms fade replayed the type before, and a change after a silent output
+        skipped its fade though the input sounded. A 220 Hz sine at -12 dBFS; the largest step around the change no more
+        than 1.5 times the larger of the two steady sounds' own. */
+    void insertSwitching()
+    {
+        beginTest("an insert switched twice within its fade, or out of a silent gap, does not step");
+        const auto engineSound = [](InsertSettings insert)
+        {
+            EngineSettings s;
+            s.parts[0] = sineSound(PlayMode::poly);
+            s.inserts[0][0] = insert;
+            return s;
+        };
+        const auto steps = [&](const std::vector<EngineStage>& stages)
+        {
+            auto engine = std::make_unique<EngineV3>();
+            engine->prepare(kRate, 32, 1);
+            return playEngineStages(*engine, stages, 32);
+        };
+        const auto ownStep = [&](const EngineSettings& s)
+        {
+            const auto x = steps({ { s, at(0.05), {} }, { s, at(0.4), { on(57) } } });
+            return largestStep(x, ix(0.2), ix(0.45));
+        };
+        for (const int type : { insertType::drive, insertType::phaser, insertType::chorus })
+        {
+            const auto effect = engineSound(InsertSettings::of(type));
+            auto none = effect;
+            none.inserts[0][0].on = false;
+            const auto x = steps({ { none, at(0.05), {} }, { none, at(0.2), { on(57) } }, { effect, at(0.005), {} }, { none, at(0.1), {} } });
+            const double step = largestStep(x, ix(0.25) - 32, ix(0.29)), own = std::max(ownStep(effect), ownStep(none));
+            const juce::String what = juce::String(insertDescriptor(type).name) + " switched on and off 5 ms apart";
+            logMessage(what + ": the largest step " + juce::String(step, 5) + ", the steady sounds' own " + juce::String(own, 5));
+            expectLessThan(step, 1.5 * own, what);
+        }
+        {
+            // A Stutter gating (passing only its repeats, which start on beat 3) replaced by a nearly clean Drive at
+            // 0.2 s, in its silent gap.
+            auto gated = InsertSettings::of(insertType::stutter);
+            gated.p[11] = 1.0f; // Mode: Gate
+            const auto stutter = engineSound(gated), drive = engineSound(InsertSettings::of(insertType::drive, { { 0, 0.05f } }));
+            const auto x = steps({ { stutter, at(0.05), {} }, { stutter, at(0.15), { on(57) } }, { drive, at(0.1), {} } });
+            const double step = largestStep(x, ix(0.2) - 32, ix(0.24)), own = ownStep(drive);
+            logMessage("a gated Stutter replaced by a Drive in its gap: the largest step " + juce::String(step, 5) + ", the Drive's own " + juce::String(own, 5));
+            expectLessThan(step, 1.5 * own, "Stutter to Drive in its gap");
+        }
+    }
+};
+
+static V3NoClickSwitchTests v3NoClickSwitchTests;

@@ -90,6 +90,7 @@ namespace coolsynth::synth::v3
             referencePhase = 0.0f;
             subPhase = 0.0f;
             fmPrevious = 0.0f;
+            fmWasOn = true;
             accLeft.fill(0.0f);
             accRight.fill(0.0f);
             accMono.fill(0.0f);
@@ -127,11 +128,18 @@ namespace coolsynth::synth::v3
             const CopyGains subGains = panGains(params.pan, subLevel);
 
             const float amount = juce::jlimit(0.0f, 1.0f, params.combineAmount);
+            // The amount ramps across the sub-block from the last one's (audit L3): held, a moving amount stepped at
+            // the sub-block rate.
+            const SubBlockRamp amountRamp = combineAmountRamp(params, numSamples);
             const bool useSync = params.combine == Combine::sync && input.wraps != nullptr;
-            const bool useFm = params.combine == Combine::fm && input.signal != nullptr && amount > 0.0f;
+            const bool useFm = params.combine == Combine::fm && input.signal != nullptr && (amount > 0.0f || amountRamp.from > 0.0f);
             const bool useRing = params.combine == Combine::ring;
             const bool useAm = params.combine == Combine::am;
-            const float fmDepthCycles = kMaxFmCycles * amount * amount;
+            // FM coming on (a mode switched, its amount back from 0) starts from the modulator where it is: the phase
+            // offset left from the last time it was on would be a jump (audit L3).
+            if (useFm && ! fmWasOn)
+                fmPrevious = kMaxFmCycles * amountRamp.from * amountRamp.from * (input.signal != nullptr ? input.signal[0] : 0.0f);
+            fmWasOn = useFm;
 
 #if COOLSYNTH_VA_SSE
             // Unison without sync, FM or sine: the copies four at a time (D219). Every copy's own numbers are as in
@@ -149,10 +157,11 @@ namespace coolsynth::synth::v3
                 const float modulator = input.signal != nullptr ? input.signal[s] : 0.0f;
                 const float syncTau = useSync ? input.wraps[s] : -1.0f;
 
+                const float amountNow = amountRamp.at(s);
                 float fmDelta = 0.0f;
                 if (useFm)
                 {
-                    const float fmNow = fmDepthCycles * modulator;
+                    const float fmNow = kMaxFmCycles * amountNow * amountNow * modulator;
                     fmDelta = fmNow - fmPrevious;
                     fmPrevious = fmNow;
                 }
@@ -236,14 +245,14 @@ namespace coolsynth::synth::v3
 
                 if (useRing)
                 {
-                    const float k = 1.0f - amount + amount * modulator;
+                    const float k = 1.0f - amountNow + amountNow * modulator;
                     outLeft *= k;
                     outRight *= k;
                     outMono *= k;
                 }
                 else if (useAm)
                 {
-                    const float k = 1.0f - 0.5f * amount * (1.0f - modulator);
+                    const float k = 1.0f - 0.5f * amountNow * (1.0f - modulator);
                     outLeft *= k;
                     outRight *= k;
                     outMono *= k;
@@ -648,6 +657,7 @@ namespace coolsynth::synth::v3
             referencePhase = 0.0f;
             subPhase = 0.0f;
             fmPrevious = 0.0f;
+            fmWasOn = true; // a note's start: its FM from the modulator's first value, as always
         }
 
         float nextUniform() noexcept
@@ -663,6 +673,7 @@ namespace coolsynth::synth::v3
         float referencePhase = 0.0f;
         float subPhase = 0.0f;
         float fmPrevious = 0.0f;
+        bool fmWasOn = true; // FM ran in the last sub-block (or a note starts): its offset goes on from fmPrevious
         std::array<float, 4> accLeft {}, accRight {}, accMono {}, wrapRing {};
         unsigned int cursor = 0;
         std::span<float> signalTrack;

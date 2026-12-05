@@ -195,7 +195,6 @@ namespace coolsynth::synth::v3
             dampLeft = dampRight = 0.0f;
             primed = false;
         }
-
         void noteOn(const NoteContext&) noexcept {}
 
         void process(float* left, float* right, int numSamples, const SlotParams& params) noexcept
@@ -208,7 +207,7 @@ namespace coolsynth::synth::v3
                                           keyReferenceHz * std::pow(note / keyReferenceHz, key) * std::exp2(juce::jlimit(-24.0f, 24.0f, params.p[tune]) / 12.0f));
             const float targetDelay = juce::jlimit(2.0f, static_cast<float>(length - 4), sampleRate / hz);
             const float sign = params.p[polarity] >= 0.5f ? -1.0f : 1.0f;
-            const float fb = sign * juce::jlimit(0.0f, maxFeedback, params.p[feedback]);
+            const float feedbackSize = juce::jlimit(0.0f, maxFeedback, params.p[feedback]);
             const float dampAmount = juce::jlimit(0.0f, 1.0f, params.p[damping]);
             const float dampCoefficient = 1.0f - 0.95f * dampAmount; // one-pole low-pass in the loop: 1 is open
             const float wet = juce::jlimit(0.0f, 1.0f, params.p[mix]);
@@ -216,13 +215,20 @@ namespace coolsynth::synth::v3
             if (! primed)
             {
                 delay = targetDelay;
+                polarityNow = sign;
                 primed = true;
             }
             const float delayStep = (targetDelay - delay) / static_cast<float>(std::max(1, numSamples));
+            // The polarity changed under a note glides through 0 over polarityGlideSeconds (audit L5): flipped at
+            // once, the loop's sign change comes back out of the line a period later as a step.
+            const float polarityStep = 2.0f / (polarityGlideSeconds * sampleRate);
 
             for (int s = 0; s < numSamples; ++s)
             {
                 delay += delayStep;
+                if (polarityNow != sign)
+                    polarityNow = sign > polarityNow ? std::min(sign, polarityNow + polarityStep) : std::max(sign, polarityNow - polarityStep);
+                const float fb = polarityNow * feedbackSize;
                 // Both lines are read at the same place: worked out once (decision D140).
                 const Tap tap = tapAt(delay);
                 left[s] = tick(lineLeft, dampLeft, left[s], fb, dampCoefficient, wet, tap);
@@ -285,6 +291,8 @@ namespace coolsynth::synth::v3
         int write = 0;
         float delay = 100.0f;
         bool primed = false;
+        static constexpr float polarityGlideSeconds = 0.005f;
+        float polarityNow = 1.0f;
         float dampLeft = 0.0f, dampRight = 0.0f;
         std::span<float> lineLeft, lineRight;
     };

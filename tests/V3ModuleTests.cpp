@@ -207,7 +207,8 @@ public:
             expect(! slot->isCrossfading());
             expectEquals(capture.samples.back(), -0.5f);
 
-            const float allowedStep = 1.0f / static_cast<float>(slot->crossfadeSamples()) + 1.0e-5f;
+            // The fade is a raised cosine (no corner at either end): its steepest step is pi / 2 of a linear one's.
+            const float allowedStep = juce::MathConstants<float>::halfPi / static_cast<float>(slot->crossfadeSamples()) + 1.0e-5f;
             const float measured = capture.maxStep();
             logMessage("max step across the type change: " + juce::String(measured, 6)
                        + " (allowed " + juce::String(allowedStep, 6) + ")");
@@ -237,7 +238,7 @@ public:
             // the output would have dropped to zero at once instead of ramping over the fade.
             const auto firstFaded = capture.samples[static_cast<std::size_t>(2 * kSubBlock)];
             expect(firstFaded > 0.99f);
-            expect(capture.maxStep() <= 1.0f / static_cast<float>(slot->crossfadeSamples()) + 1.0e-5f);
+            expect(capture.maxStep() <= juce::MathConstants<float>::halfPi / static_cast<float>(slot->crossfadeSamples()) + 1.0e-5f);
         }
 
         beginTest("same_type_request_is_a_no_op");
@@ -271,7 +272,7 @@ public:
             expectEquals(slot->typeIndex(), 0);
             expect(! slot->isCrossfading());
             expectEquals(capture.samples.back(), 0.5f);
-            expect(capture.maxStep() <= 1.0f / static_cast<float>(slot->crossfadeSamples()) + 1.0e-5f);
+            expect(capture.maxStep() <= juce::MathConstants<float>::halfPi / static_cast<float>(slot->crossfadeSamples()) + 1.0e-5f);
         }
 
         beginTest("new_module_receives_the_held_note_and_old_module_is_reset_after_the_fade");

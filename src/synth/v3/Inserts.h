@@ -338,13 +338,16 @@ namespace coolsynth::synth::v3
                 if (requested == lastType || quiet)
                 {
                     // Steady, or nothing sounds through the slot: a new type starts at once (a fresh sound's first
-                    // block, a slot silent since its last use), as there is nothing to click.
+                    // block, a slot silent since its last use), as there is nothing to click. Quiet means silent going
+                    // in and coming out: an effect in a silent stretch of its own (Stutter's gap) with sound arriving
+                    // still fades (audit C13).
                     if (requested != lastType)
                         clear();
+                    const int n = stereo.getNumSamples();
+                    const bool inputQuiet = stereo.getMagnitude(0, 0, n) < quietLevel && stereo.getMagnitude(1, 0, n) < quietLevel;
                     processType(stereo, settings, context);
                     heldSettings = settings;
-                    quiet = stereo.getMagnitude(0, 0, stereo.getNumSamples()) < quietLevel
-                            && stereo.getMagnitude(1, 0, stereo.getNumSamples()) < quietLevel;
+                    quiet = inputQuiet && stereo.getMagnitude(0, 0, n) < quietLevel && stereo.getMagnitude(1, 0, n) < quietLevel;
                     return;
                 }
                 if (lastType == insertType::off)
@@ -395,6 +398,10 @@ namespace coolsynth::synth::v3
                 }
             }
             processType(stereo, playing, context);
+            // Coming in, the settings it plays are the ones it would go out with if the type changed again (audit
+            // C13): the old type's held settings would be another effect's values.
+            if (change == Change::fadingIn)
+                heldSettings = settings;
             for (int ch = 0; ch < 2; ++ch)
             {
                 float* wet = stereo.getWritePointer(ch);

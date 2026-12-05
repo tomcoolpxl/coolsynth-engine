@@ -250,6 +250,8 @@ namespace coolsynth::synth::v3
         // (CoolSynth's D432, D433: legato and mono restarts alike).
         static constexpr float pitchSlideSeconds = 0.002f;
         static constexpr int pitchSlideSubBlock = 4;
+        // A combine mode switched under a note: the old mode's amount out and the new one's in over this each (audit L3).
+        static constexpr float combineFadeSeconds = 0.005f;
 
         /** Message thread. sampleRate is the voice rate (twice the host rate in the engine). */
         void prepare(double sampleRate, std::uint32_t seed);
@@ -329,6 +331,11 @@ namespace coolsynth::synth::v3
             SlotBase base;
             float mixedLevel = 0.0f;
             std::array<float, maxSubBlock> left {}, right {};
+            // The combine mode the patch asks for, the one playing, and how much of it is in (audit L3): a change of
+            // mode takes the old one's amount out over combineFadeSeconds, then brings the new one's in.
+            Combine combineWanted = Combine::off;
+            Combine combinePlayed = Combine::off;
+            float combineWet = 1.0f;
         };
 
         struct ProcessorState

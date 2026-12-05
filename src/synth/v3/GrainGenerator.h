@@ -349,6 +349,8 @@ namespace coolsynth::synth::v3
         void finish(float* left, float* right, int numSamples, int n, const SlotParams& params) noexcept
         {
             const float amount = juce::jlimit(0.0f, 1.0f, params.combineAmount);
+            // The amount ramps across the sub-block from the last one's (audit L3, combineAmountRamp).
+            const SubBlockRamp amountRamp = combineAmountRamp(params, numSamples);
             const bool useRing = params.combine == Combine::ring && input.signal != nullptr;
             const bool useAm = params.combine == Combine::am && input.signal != nullptr;
             for (int s = 0; s < numSamples; ++s)
@@ -363,7 +365,8 @@ namespace coolsynth::synth::v3
                 if (useRing || useAm)
                 {
                     const float m = input.signal[s];
-                    const float k = useRing ? 1.0f - amount + amount * m : 1.0f - 0.5f * amount * (1.0f - m);
+                    const float amountNow = amountRamp.at(s);
+                    const float k = useRing ? 1.0f - amountNow + amountNow * m : 1.0f - 0.5f * amountNow * (1.0f - m);
                     outLeft *= k;
                     outRight *= k;
                 }
