@@ -198,7 +198,7 @@ namespace coolsynth::synth::v3
                 }
 
                 const unsigned int now = cursor & 3u;
-                ring[now] = sum * norm;
+                ring[now] = sum;
                 float out = ring[(cursor + 2u) & 3u];
                 ++cursor;
 
@@ -253,7 +253,9 @@ namespace coolsynth::synth::v3
             const double top = std::min(20000.0, 0.45 * sampleRate);
             if (weightsChanged)
             {
-                // A strike excites partial k by where it lands on the bar, and a little less the higher the partial.
+                // A strike excites partial k by where it lands on the bar, and a little less the higher the partial. The
+                // norm goes into the weights, at the excitation: a change reaches the next strike, never the ringing bar
+                // (it re-levelled every partial at once when a value or the pitch moved, D430).
                 float energy = 0.0f;
                 for (std::size_t k = 0; k < ratio.size(); ++k)
                 {
@@ -261,22 +263,22 @@ namespace coolsynth::synth::v3
                     weight[k] = audible ? tilt[k] * std::abs(std::sin(static_cast<float>(k + 1) * juce::MathConstants<float>::pi * positionNow)) : 0.0f;
                     energy += weight[k] * weight[k];
                 }
-                norm = energy > 0.0f ? 0.9f / std::sqrt(energy) : 0.0f;
+                const float norm = energy > 0.0f ? 0.9f / std::sqrt(energy) : 0.0f;
+                for (auto& w : weight)
+                    w *= norm;
             }
             if (rotationsChanged)
             {
+                // Out of the band a partial dies away with a 1 ms time constant instead of stopping in one sample,
+                // turning at most at 0.45 of the rate, where it cannot fold back.
+                const double outOfBand = std::exp(-1.0 / (0.001 * sampleRate));
                 for (std::size_t k = 0; k < ratio.size(); ++k)
                 {
                     const double f = hz * static_cast<double>(ratio[k]);
-                    if (f >= top)
-                    {
-                        // Out of the band: let what rings there die within a millisecond instead of aliasing.
-                        cosine[k] = sine[k] = 0.0f;
-                        continue;
-                    }
-                    const double theta = 2.0 * juce::MathConstants<double>::pi * f / sampleRate;
-                    cosine[k] = static_cast<float>(radius[k] * std::cos(theta));
-                    sine[k] = static_cast<float>(radius[k] * std::sin(theta));
+                    const double r = f >= top ? outOfBand : radius[k];
+                    const double theta = 2.0 * juce::MathConstants<double>::pi * std::min(f, 0.45 * sampleRate) / sampleRate;
+                    cosine[k] = static_cast<float>(r * std::cos(theta));
+                    sine[k] = static_cast<float>(r * std::sin(theta));
                 }
             }
         }
@@ -285,7 +287,6 @@ namespace coolsynth::synth::v3
         std::array<float, partials> re {}, im {};
         std::array<float, partials> ratio {}, lifeShare {}, tilt {}, weight {}, cosine {}, sine {};
         std::array<double, partials> radius {};
-        float norm = 0.0f;
         float cachedMaterial = -1.0f, cachedDamping = -1.0f, cachedPosition = -1.0f;
         double cachedT60 = -1.0, cachedHz = -1.0;
         int pulseRemaining = 0, pulseTotal = 0;

@@ -375,6 +375,7 @@ public:
         sampleRestrikeVelocity();
         finishedOneShotStruckAgain();
         filesArrivingAndLeaving();
+        modalRelevel();
     }
 
 private:
@@ -707,11 +708,11 @@ private:
                 };
                 const auto with = render(0.5f), without = render(0.0f);
                 const auto [step, before] = vcaGainSteps(with, without, ix(0.7), ix(0.8), ix(0.75));
-                const juce::String name = juce::String("retrigger ") + (retrigger ? "on" : "off") + ", block " + juce::String(block);
-                logMessage(name + ": the VCA at " + juce::String(before, 3) + " before the restart, its largest step " + juce::String(step, 5)
+                const juce::String label = juce::String("retrigger ") + (retrigger ? "on" : "off") + ", block " + juce::String(block);
+                logMessage(label + ": the VCA at " + juce::String(before, 3) + " before the restart, its largest step " + juce::String(step, 5)
                            + " a sample (the limit " + juce::String(1.0 / 96.0, 5) + ")");
-                expectLessThan(before, 0.75, name + ": the LFO is down when the key comes");
-                expectLessThan(step, 1.0 / 96.0, name);
+                expectLessThan(before, 0.75, label + ": the LFO is down when the key comes");
+                expectLessThan(step, 1.0 / 96.0, label);
             }
     }
 
@@ -822,9 +823,9 @@ private:
                                        Moved { "a key's pressure", ModSource::aftertouch, controller(Type::polyPressure, 1.0f, 57) } })
                 {
                     const double moved = jump(m.source, m.move);
-                    const juce::String name = juce::String(m.name) + " on the " + route.name + ", block " + juce::String(block);
-                    logMessage(name + ": above 3 kHz at the jump " + juce::String(moved, 1) + " dBFS, the pedal's " + juce::String(pedal, 1));
-                    expectLessThan(moved - pedal, 1.0, name);
+                    const juce::String label = juce::String(m.name) + " on the " + route.name + ", block " + juce::String(block);
+                    logMessage(label + ": above 3 kHz at the jump " + juce::String(moved, 1) + " dBFS, the pedal's " + juce::String(pedal, 1));
+                    expectLessThan(moved - pedal, 1.0, label);
                 }
             }
     }
@@ -861,9 +862,9 @@ private:
                                    Moved { "the pedal", ModSource::expression, controller(Type::expression, 1.0f) } })
             {
                 const double moved = jump(m.source, { m.move }, false);
-                const juce::String name = juce::String(m.name) + " on a delay's mix, block " + juce::String(block);
-                logMessage(name + ": above 3 kHz at the jump " + juce::String(moved, 1) + " dBFS, a macro's " + juce::String(macro, 1));
-                expectLessThan(moved - macro, 1.0, name);
+                const juce::String label = juce::String(m.name) + " on a delay's mix, block " + juce::String(block);
+                logMessage(label + ": above 3 kHz at the jump " + juce::String(moved, 1) + " dBFS, a macro's " + juce::String(macro, 1));
+                expectLessThan(moved - macro, 1.0, label);
             }
         }
     }
@@ -1478,6 +1479,103 @@ private:
         logMessage("Loop End swept 0.15 to 0.25 at 2 Hz: above 3 kHz the loudest ms " + juce::String(swept.first, 1) + " dBFS, held at 0.2 "
                    + juce::String(held.first, 1) + "; the largest step " + juce::String(swept.second, 5) + " against " + juce::String(held.second, 5));
         expectLessThan(swept.first - held.first, 10.0, "Loop End swept");
+    }
+    // ---- Modal -----------------------------------------------------------------------------------------------------
+
+    /** A Modal generator on its own at 96 kHz, sub-blocks of 32, as V3ModalTests drives it. */
+    struct ModalRig
+    {
+        SlotMemory memory;
+        ModalGenerator generator;
+    };
+
+    static constexpr double kModalRate = 96000.0;
+
+    static std::unique_ptr<ModalRig> makeModal()
+    {
+        auto m = std::make_unique<ModalRig>();
+        m->memory.allocate(ModalGenerator::memoryFloats(kModalRate, 32));
+        m->generator.prepare(kModalRate, 32, m->memory);
+        m->generator.noteOn(NoteContext {});
+        return m;
+    }
+
+    /** Tine, a 4 s decay, Hardness 1 (every partial in the band answers), no damping. */
+    static SlotParams tineParams(double hz, float position)
+    {
+        SlotParams p;
+        p.p[ModalGenerator::material] = 3.0f;
+        p.p[ModalGenerator::decay] = 4.0f;
+        p.p[ModalGenerator::hardness] = 1.0f;
+        p.p[ModalGenerator::position] = position;
+        p.p[ModalGenerator::damping] = 0.0f;
+        p.p[ModalGenerator::release] = 0.0f;
+        p.frequencyHz = static_cast<float>(hz);
+        return p;
+    }
+
+    static void renderModal(ModalGenerator& g, const SlotParams& p, int samples, std::vector<float>& out)
+    {
+        std::array<float, 32> l {}, r {};
+        for (int s = 0; s < samples; s += 32)
+        {
+            const int n = std::min(32, samples - s);
+            g.process(l.data(), r.data(), n, p);
+            for (int i = 0; i < n; ++i)
+                out.push_back(g.link().signal[static_cast<std::size_t>(i)]);
+        }
+    }
+
+    /** The amplitude of the component at f over n samples from `from`, through a Hann window. */
+    static double modalLevelAt(const std::vector<float>& x, std::size_t from, int n, double f)
+    {
+        double re = 0.0, im = 0.0;
+        for (int i = 0; i < n; ++i)
+        {
+            const double w = 0.5 - 0.5 * std::cos(2.0 * juce::MathConstants<double>::pi * (i + 0.5) / n);
+            const double v = w * x[from + static_cast<std::size_t>(i)];
+            const double t = 2.0 * juce::MathConstants<double>::pi * f * i / kModalRate;
+            re += v * std::cos(t);
+            im += v * std::sin(t);
+        }
+        return 4.0 * std::sqrt(re * re + im * im) / n;
+    }
+
+    /** C9: the strike's weights were applied at the excitation but their norm to the ringing output, worked out again
+        whenever material, damping, position or pitch moved, so any such move re-levelled the whole ringing bar at
+        once; a partial leaving the band (20 kHz) was zeroed and left the norm's sum, so it stepped the others too.
+        Struck, rung 0.1 s, then one change: the fundamental's level over the 2048 samples after it, against the same
+        with no change (Position) or with a pitch move that crosses no partial out of the band, within 0.1 dB. */
+    void modalRelevel()
+    {
+        beginTest("a ringing Modal bar keeps its partials' levels when Position or the pitch moves");
+        const int rung = static_cast<int>(0.1 * kModalRate), window = 2048;
+        const auto run = [&](const SlotParams& first, const SlotParams& second)
+        {
+            auto m = makeModal();
+            std::vector<float> x;
+            renderModal(m->generator, first, rung, x);
+            renderModal(m->generator, second, window, x);
+            return std::pair { modalLevelAt(x, static_cast<std::size_t>(rung - window), window, first.frequencyHz),
+                               modalLevelAt(x, static_cast<std::size_t>(rung), window, second.frequencyHz) };
+        };
+        {
+            // At C6 the Tine's first three partials are in the band; Position 0.3 to 0.45 changes their weights.
+            const auto moved = run(tineParams(1046.5, 0.3f), tineParams(1046.5, 0.45f));
+            const auto held = run(tineParams(1046.5, 0.3f), tineParams(1046.5, 0.3f));
+            const double jump = juce::Decibels::gainToDecibels(moved.second / held.second);
+            logMessage("Position 0.3 to 0.45 on a ringing C6: the fundamental " + juce::String(jump, 2) + " dB against held");
+            expectLessThan(std::abs(jump), 0.1, "Position moved");
+        }
+        {
+            // At 3000 Hz the second partial (6.267) sounds at 18.8 kHz; to 3400 Hz it is at 21.3 kHz, out of the band.
+            const auto crossing = run(tineParams(3000.0, 0.3f), tineParams(3400.0, 0.3f));
+            const auto inside = run(tineParams(3000.0, 0.3f), tineParams(3100.0, 0.3f));
+            const double jump = juce::Decibels::gainToDecibels((crossing.second / crossing.first) / (inside.second / inside.first));
+            logMessage("the pitch 3000 to 3400 Hz, a partial leaving the band: the fundamental " + juce::String(jump, 2)
+                       + " dB against a move to 3100 Hz that leaves none");
+            expectLessThan(std::abs(jump), 0.1, "a partial leaving the band");
+        }
     }
 };
 
