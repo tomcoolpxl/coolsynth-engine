@@ -370,7 +370,7 @@ namespace coolsynth::synth::v3
         {
             constexpr double frames = SampleBank::length;
             const bool looping = params.p[loop] >= 0.5f;
-            const bool backwards = params.p[reverse] >= 0.5f;
+            const bool reversed = params.p[reverse] >= 0.5f; // its own, not the slice player's member (C4458)
 
             // How far the note transposes the sample, and the frames that is per output sample.
             const double ratio = juce::jlimit(1.0 / 64.0, 16.0, static_cast<double>(params.frequencyHz) / SampleBank::rootHz);
@@ -416,7 +416,7 @@ namespace coolsynth::synth::v3
             auto read = [&](double at) noexcept
             {
                 // The sample is a loop: any position has a frame, and backwards counts from the end.
-                double p = backwards ? frames - at : at;
+                double p = reversed ? frames - at : at;
                 p -= frames * std::floor(p / frames);
                 const int index = std::min(SampleBank::length - 1, static_cast<int>(p));
                 const float t = static_cast<float>(p - index);
