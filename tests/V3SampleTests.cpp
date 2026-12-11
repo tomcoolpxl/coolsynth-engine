@@ -349,6 +349,44 @@ public:
             expectEquals(most, GrainGenerator::maxGrains);
         }
 
+        beginTest("a_note_s_cloud_starts_full_without_a_step");
+        {
+            // TODO 58, D423: the first grain alone used to take 10.7 ms to a tenth of its level at the default Size.
+            const int ms = static_cast<int>(kRate / 1000.0);
+            auto rig = makeRig<GrainGenerator>();
+            const auto note = mono(render(rig->generator, grainParams(SampleBank::Sample::strings, kC4, 120.0f, 20.0f), 48000));
+            float peak = 0.0f;
+            for (int i = 0; i < 50 * ms; ++i)
+                peak = std::max(peak, std::abs(note[static_cast<std::size_t>(i)]));
+            int tenth = -1;
+            for (int i = 0; tenth < 0 && i < 50 * ms; ++i)
+                if (std::abs(note[static_cast<std::size_t>(i)]) >= 0.1f * peak)
+                    tenth = i;
+            const double start = rms(note, 0, static_cast<std::size_t>(20 * ms)), steady = rms(note, static_cast<std::size_t>(200 * ms), 48000);
+            const float firstStep = largestStep(note, 0, static_cast<std::size_t>(10 * ms));
+            const float ownStep = largestStep(note, static_cast<std::size_t>(200 * ms), 48000);
+            logMessage("default cloud: a tenth of its first 50 ms's peak after " + juce::String(tenth / static_cast<double>(ms), 2) + " ms; its first 20 ms "
+                       + juce::String(20.0 * std::log10(start / steady), 1) + " dB against its steady level; largest step in its first 10 ms "
+                       + juce::String(firstStep / ownStep, 2) + " of its own");
+            expect(tenth >= 0 && tenth < 3 * ms, "a tenth of its level in under 3 ms, as every other generator");
+            expectWithinAbsoluteError(20.0 * std::log10(start / steady), 0.0, 4.0, "the cloud's own level from the start");
+            expectLessThan(firstStep, 1.5f * ownStep, "the start rises, with no step larger than the sound's own");
+
+            // A cloud thinner than one grain at a time starts with the key's grain alone, as before.
+            auto thin = makeRig<GrainGenerator>();
+            render(thin->generator, grainParams(SampleBank::Sample::strings, kC4, 20.0f, 5.0f), kSubBlock);
+            expectEquals(thin->generator.activeGrainsForTesting(), 1, "a thin cloud: only the grain on the key");
+
+            // A note that retriggers a voice whose grains still sound adds none of its own beyond the key's.
+            auto again = makeRig<GrainGenerator>();
+            const auto p = grainParams(SampleBank::Sample::strings, kC4, 120.0f, 20.0f);
+            render(again->generator, p, 9600);
+            const int sounding = again->generator.activeGrainsForTesting();
+            again->generator.noteOn(NoteContext {});
+            render(again->generator, p, kSubBlock);
+            expectLessOrEqual(again->generator.activeGrainsForTesting(), sounding + 1, "a retriggered voice's cloud is not filled again");
+        }
+
         beginTest("spread_places_the_grains_across_the_stereo_field");
         {
             auto width = [](float spread)

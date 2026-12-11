@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <span>
+#include <utility>
 
 #include <juce_core/juce_core.h>
 
@@ -37,8 +38,11 @@
 
     The level follows the square root of the overlap, so thin and thick clouds are about as
     loud. A new note starts its scan at Position; grains already sounding in a retriggered voice
-    finish. The output is stereo and two samples late like every generator; the next generator's
-    combine input gets the sum of both sides.
+    finish. A new note's cloud starts full: with the grains a running cloud would be playing at
+    that moment, each partway through its window and rising over 5 ms, so the note speaks at the
+    cloud's level at once rather than one grain's rise later. The output is stereo and two
+    samples late like every generator; the next generator's combine input gets the sum of both
+    sides.
 */
 namespace coolsynth::synth::v3
 {
@@ -99,6 +103,7 @@ namespace coolsynth::synth::v3
             std::fill(signalTrack.begin(), signalTrack.end(), 0.0f);
             untilNext = 0.0;
             scanFrames = 0.0;
+            fillCloud = false;
             ringLeft.fill(0.0f);
             ringRight.fill(0.0f);
             cursor = 0;
@@ -109,6 +114,7 @@ namespace coolsynth::synth::v3
         {
             scanFrames = 0.0;
             untilNext = 0.0;
+            fillCloud = true;
         }
 
         void setLink(const GeneratorLink& in) noexcept { input = in; }
@@ -167,32 +173,59 @@ namespace coolsynth::synth::v3
             std::fill_n(sumLeft.begin(), n, 0.0f);
             std::fill_n(sumRight.begin(), n, 0.0f);
 
+            // A grain from `from` (before the scan's share), starting at `offset` in this block.
+            auto start = [&](Grain& g, int offset, double from)
+            {
+                const double detune = pitchAmount * pitchAmount * pitchSpraySemitones * nextBipolar();
+                const double grainRatio = ratio * std::exp2(detune / 12.0);
+                const double scatter = sprayAmount * sprayAmount * sprayFrames * (sourceRate / SampleBank::sourceRate) * nextBipolar();
+                from += scatter;
+                from -= frames * std::floor(from / frames);
+
+                g.active = true;
+                g.fading = false;
+                g.rising = false;
+                g.offset = offset;
+                g.frame = from;
+                g.frames = frames;
+                g.step = grainRatio * framesPerSample;
+                g.data = user != nullptr ? user->data(SampleBank::levelFor(grainRatio)) : bank->data(which, SampleBank::levelFor(grainRatio));
+                g.phase = 0.0f;
+                g.phaseStep = static_cast<float>(1.0 / sizeSamples);
+                const float pan = juce::jlimit(-1.0f, 1.0f, params.pan + spreadAmount * static_cast<float>(nextBipolar()));
+                const float angle = (pan + 1.0f) * 0.25f * juce::MathConstants<float>::pi;
+                g.gainLeft = level * std::cos(angle);
+                g.gainRight = level * std::sin(angle);
+            };
+
+            // A new note's cloud starts full (TODO 58, D423): the grains a running cloud would be playing at the key,
+            // each as far through its window and its reading as it would be, rising over 5 ms. The note speaks at the
+            // cloud's own level at once instead of after one grain's rise (10.7 ms to a tenth at the default Size).
+            // A cloud thinner than one grain at a time has none; a voice whose grains still sound is left as it is.
+            if (std::exchange(fillCloud, false) && ! silent && std::none_of(grains.begin(), grains.end(), [](const Grain& g) { return g.active; }))
+            {
+                double elapsed = 0.0;
+                for (int k = 1; k < maxGrains; ++k) // the grain on the key's own sample comes from the loop below
+                {
+                    elapsed += std::max(1.0, interval * (1.0 + 0.5 * sprayAmount * nextBipolar()));
+                    Grain* g = elapsed < sizeSamples ? freeGrain() : nullptr;
+                    if (g == nullptr)
+                        break;
+                    start(*g, 0, spot + scanFrames - elapsed * params.p[scan] * framesPerSample);
+                    g->frame += elapsed * g->step;
+                    g->frame -= frames * std::floor(g->frame / frames);
+                    g->phase = static_cast<float>(elapsed / sizeSamples);
+                    g->rising = true;
+                    g->rise = 0.0f;
+                }
+            }
+
             // Start this block's grains, each at its own sample.
             while (untilNext < static_cast<double>(n))
             {
                 const int offset = std::max(0, static_cast<int>(untilNext));
                 if (Grain* g = silent ? nullptr : freeGrain())
-                {
-                    const double detune = pitchAmount * pitchAmount * pitchSpraySemitones * nextBipolar();
-                    const double grainRatio = ratio * std::exp2(detune / 12.0);
-                    const double scatter = sprayAmount * sprayAmount * sprayFrames * (sourceRate / SampleBank::sourceRate) * nextBipolar();
-                    double from = spot + scanFrames + static_cast<double>(offset) * params.p[scan] * framesPerSample + scatter;
-                    from -= frames * std::floor(from / frames);
-
-                    g->active = true;
-                    g->fading = false;
-                    g->offset = offset;
-                    g->frame = from;
-                    g->frames = frames;
-                    g->step = grainRatio * framesPerSample;
-                    g->data = user != nullptr ? user->data(SampleBank::levelFor(grainRatio)) : bank->data(which, SampleBank::levelFor(grainRatio));
-                    g->phase = 0.0f;
-                    g->phaseStep = static_cast<float>(1.0 / sizeSamples);
-                    const float pan = juce::jlimit(-1.0f, 1.0f, params.pan + spreadAmount * static_cast<float>(nextBipolar()));
-                    const float angle = (pan + 1.0f) * 0.25f * juce::MathConstants<float>::pi;
-                    g->gainLeft = level * std::cos(angle);
-                    g->gainRight = level * std::sin(angle);
-                }
+                    start(*g, offset, spot + scanFrames + static_cast<double>(offset) * params.p[scan] * framesPerSample);
                 // Spray loosens the grid: the next grain comes up to half an interval early or late.
                 untilNext += std::max(1.0, interval * (1.0 + 0.5 * sprayAmount * nextBipolar()));
             }
@@ -222,6 +255,7 @@ namespace coolsynth::synth::v3
                 grainSource = nullptr;
             }
             liveSource = &live;
+            fillCloud = false; // the recording starts with the note: there is nothing earlier to fill a cloud from
             const int n = std::min(numSamples, static_cast<int>(sumLeft.size()));
             const bool frozen = std::abs(params.p[scan]) < 0.01f;
             if (! frozen)
@@ -265,6 +299,7 @@ namespace coolsynth::synth::v3
 
                     g->active = true;
                     g->fading = false;
+                    g->rising = false;
                     g->offset = offset;
                     g->frame = from;
                     g->frames = frames;
@@ -312,6 +347,13 @@ namespace coolsynth::synth::v3
                     // A smooth bump, close to a Hann window and far cheaper: (4 x (1 - x)) squared.
                     const float bump = 4.0f * g.phase * (1.0f - g.phase);
                     float windowed = v * bump * bump;
+                    if (g.rising)
+                    {
+                        // a grain a new note's cloud starts with, already partway through its window (process)
+                        windowed *= g.rise;
+                        g.rise += fadeStep;
+                        g.rising = g.rise < 1.0f;
+                    }
                     if (g.fading)
                     {
                         windowed *= g.fade;
@@ -388,6 +430,8 @@ namespace coolsynth::synth::v3
             float gainLeft = 0.0f, gainRight = 0.0f;
             bool fading = false; // its source went: it falls to silence
             float fade = 1.0f;
+            bool rising = false; // a new note's cloud started with it: it rises over 5 ms
+            float rise = 1.0f;
         };
 
         Grain* freeGrain() noexcept
@@ -414,6 +458,7 @@ namespace coolsynth::synth::v3
         const LiveBuffer* liveSource = nullptr;       // the voice's recording, for live grains fading out after it
         float fadeStep = 1.0f;                        // a fading grain's fall per sample: 5 ms
         std::array<Grain, maxGrains> grains {};
+        bool fillCloud = false;  // a note began: its cloud starts full at the next block (process)
         double untilNext = 0.0;  // output samples until the next grain starts
         double scanFrames = 0.0; // how far Scan has moved the spot
         std::uint32_t rng = 1, rngStart = 1;
