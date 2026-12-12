@@ -61,6 +61,11 @@ namespace coolsynth::synth
         [[nodiscard]] int getHeldNoteCountForTesting() const noexcept { return heldNoteCount; }
         [[nodiscard]] int getLatchedNoteCountForTesting() const noexcept { return latchedNoteCount; }
         [[nodiscard]] int getRingingNoteCountForTesting() const noexcept { return ringingNoteCount; }
+        [[nodiscard]] int getWaitingHitCountForTesting() const noexcept { return waitingHitCount; }
+
+        /** Hits a step chose that start in a later block (a swung step, a ratchet's later hits): up to 16 notes of a
+            chord times 4 hits. */
+        static constexpr int maxWaitingHits = maxArpHeldNotes * 4;
 
     private:
         struct HeldEntry
@@ -75,6 +80,16 @@ namespace coolsynth::synth
         {
             int noteNumber = -1;
             int samplesUntilGateOff = 0;
+        };
+
+        /** A hit that falls past the block it was chosen in (CoolSynth 0.10.2): it starts in the block it falls in, as a
+            gate's end waits in ringingNotes, so the swing and the ratchets keep time whatever the buffer size. */
+        struct WaitingHit
+        {
+            int noteNumber = -1;
+            float velocity = 0.0f;   // as the note-on carries it
+            int samplesUntilOn = 0;  // from the next block's start
+            int gateSamples = 0;     // from its note-on to its note-off
         };
 
         void addNoteToHeld(int noteNumber, float velocity, int blockOffset = 0) noexcept;
@@ -95,6 +110,11 @@ namespace coolsynth::synth
                                int& outEventCount,
                                int blockSamples,
                                int maxEvents) noexcept;
+        /** The waiting hits due in this block: their note-ons, and their note-offs or their gates' ends waiting on. */
+        void startWaitingHits(EngineMidiEvent* outEvents,
+                              int& outEventCount,
+                              int blockSamples,
+                              int maxEvents) noexcept;
 
         int computeStepsPerBeat() const noexcept;
         int buildOrderedWorkingSet(std::array<HeldEntry, maxArpLatchedNotes>& ordered) const noexcept;
@@ -133,6 +153,9 @@ namespace coolsynth::synth
 
         std::array<RingingEntry, maxArpRingingNotes> ringingNotes {};
         int ringingNoteCount = 0;
+
+        std::array<WaitingHit, maxWaitingHits> waitingHits {};
+        int waitingHitCount = 0;
 
         double preparedSampleRate = 48000.0;
 

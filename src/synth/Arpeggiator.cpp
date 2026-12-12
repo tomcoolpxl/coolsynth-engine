@@ -95,6 +95,7 @@ namespace coolsynth::synth
         latchedNoteCount = 0;
         nextLatchedOrder = 0;
         ringingNoteCount = 0;
+        waitingHitCount = 0;
         samplesUntilNextStep = 0.0f;
         internalClockArmed = false;
         patternStepCounter = 0;
@@ -204,8 +205,9 @@ namespace coolsynth::synth
 
     void Arpeggiator::onAllNotesOff() noexcept
     {
-        // Soft reset: release held set, but preserve latched memory.
+        // Soft reset: release held set, but preserve latched memory. A hit still waiting to start does not start.
         clearHeld();
+        waitingHitCount = 0;
     }
 
     int Arpeggiator::generateEventsForBlock(int blockSamples,
@@ -234,6 +236,7 @@ namespace coolsynth::synth
         if (enabledTransitionedOff)
         {
             emitNoteOffsForAllRinging(outEvents, outEventCount, 0, maxEvents);
+            waitingHitCount = 0; // a hit not yet started never starts
             // Physical note-offs stop reaching the arp while it is disabled, so forget
             // the held keys now; otherwise they would replay as ghost notes on re-enable.
             clearHeld();
@@ -268,6 +271,7 @@ namespace coolsynth::synth
         if (hostTransportTransitionedOff)
         {
             emitNoteOffsForAllRinging(outEvents, outEventCount, 0, maxEvents);
+            waitingHitCount = 0;
             quietAfterHostStop = true; // the host's stop stops the arp; a key starts it again
             internalClockArmed = false;
         }
@@ -276,8 +280,9 @@ namespace coolsynth::synth
 
         previousHostIsPlaying = hostClock ? currentTransport.hostIsPlaying : false;
 
-        // Always drain pending gate-offs for the block first.
+        // Always drain pending gate-offs for the block first, then start the hits that waited for this block.
         popRingingForBlock(outEvents, outEventCount, blockSamples, maxEvents);
+        startWaitingHits(outEvents, outEventCount, blockSamples, maxEvents);
 
         if (hostClock && ! hostSync && quietAfterHostStop)
             return outEventCount;
@@ -358,9 +363,8 @@ namespace coolsynth::synth
             const float swingDelaySamples = swingThisStep
                 ? (swingAmount * (stepLengthSamples * 0.5f))
                 : 0.0f;
-            const int eventOffset = juce::jlimit(0,
-                                                 juce::jmax(0, blockSamples - 1),
-                                                 static_cast<int>(stepOffset + swingDelaySamples));
+            // A swung step can start past the block's end: it then waits for the block it falls in (emitStepNotes).
+            const int eventOffset = juce::jmax(0, static_cast<int>(stepOffset + swingDelaySamples));
 
             if (currentParameters.pattern == coolsynth::parameters::ArpPatternChoice::chord)
             {
@@ -415,7 +419,7 @@ namespace coolsynth::synth
                         if (emitStepNotes(chordNotes,
                                           chordVelocities,
                                           validNoteCount,
-                                          juce::jlimit(0, juce::jmax(0, blockSamples - 1), juce::jmax(eventOffset, chordKeyOffset)),
+                                          juce::jmax(eventOffset, chordKeyOffset),
                                           gateLengthSamples,
                                           stepRatchetCount,
                                           velocityScale,
@@ -463,7 +467,7 @@ namespace coolsynth::synth
                     if (emitStepNotes(stepNotes,
                                       stepVelocities,
                                       1,
-                                      juce::jlimit(0, juce::jmax(0, blockSamples - 1), juce::jmax(eventOffset, keyOffset)), // never before its key (D416)
+                                      juce::jmax(eventOffset, keyOffset), // never before its key (D416)
                                       gateLengthSamples,
                                       stepRatchetCount,
                                       velocityScale,
@@ -646,6 +650,47 @@ namespace coolsynth::synth
         return emittedCount;
     }
 
+    void Arpeggiator::startWaitingHits(EngineMidiEvent* outEvents,
+                                       int& outEventCount,
+                                       int blockSamples,
+                                       int maxEvents) noexcept
+    {
+        // In the order the steps chose them, each on its own sample; one that does not fit the block's events waits on,
+        // at the block's start.
+        int writeIndex = 0;
+        for (int i = 0; i < waitingHitCount; ++i)
+        {
+            auto hit = waitingHits[static_cast<size_t>(i)];
+            if (hit.samplesUntilOn < blockSamples && outEventCount + 2 <= maxEvents)
+            {
+                EngineMidiEvent noteOn {};
+                noteOn.type = EngineMidiEventType::noteOn;
+                noteOn.sampleOffset = hit.samplesUntilOn;
+                noteOn.noteNumber = static_cast<uint8_t>(hit.noteNumber);
+                noteOn.value = hit.velocity;
+                noteOn.fromArp = true;
+                insertSortedEvent(outEvents, outEventCount, noteOn, maxEvents);
+
+                const int gateOff = hit.samplesUntilOn + hit.gateSamples;
+                if (gateOff < blockSamples)
+                {
+                    EngineMidiEvent noteOff {};
+                    noteOff.type = EngineMidiEventType::noteOff;
+                    noteOff.sampleOffset = gateOff;
+                    noteOff.noteNumber = static_cast<uint8_t>(hit.noteNumber);
+                    noteOff.fromArp = true;
+                    insertSortedEvent(outEvents, outEventCount, noteOff, maxEvents);
+                }
+                else
+                    scheduleRingingNote(hit.noteNumber, gateOff - blockSamples);
+                continue;
+            }
+            hit.samplesUntilOn = juce::jmax(0, hit.samplesUntilOn - blockSamples);
+            waitingHits[static_cast<size_t>(writeIndex++)] = hit;
+        }
+        waitingHitCount = writeIndex;
+    }
+
     int Arpeggiator::computeStepsPerBeat() const noexcept
     {
         switch (currentParameters.rate)
@@ -803,12 +848,18 @@ namespace coolsynth::synth
 
         int requiredEventCount = 0;
         int requiredRingingCount = 0;
+        int requiredWaitingCount = 0;
 
         for (int hitIndex = 0; hitIndex < clampedRatchetCount; ++hitIndex)
         {
             const int subHitOffset = eventOffset
                 + static_cast<int>((static_cast<int64_t>(hitIndex) * gateLengthSamples)
                                    / clampedRatchetCount);
+            if (subHitOffset >= blockSamples)
+            {
+                requiredWaitingCount += noteCount; // starts in a later block, its note-off with it
+                continue;
+            }
             const int absoluteGateOffSample = subHitOffset + subHitLengthSamples;
             const bool gateFitsInBlock = absoluteGateOffSample < blockSamples;
 
@@ -818,7 +869,8 @@ namespace coolsynth::synth
         }
 
         if ((outEventCount + requiredEventCount) > maxEvents
-            || (ringingNoteCount + requiredRingingCount) > maxArpRingingNotes)
+            || (ringingNoteCount + requiredRingingCount) > maxArpRingingNotes
+            || (waitingHitCount + requiredWaitingCount) > maxWaitingHits)
         {
             return false;
         }
@@ -829,6 +881,19 @@ namespace coolsynth::synth
                 + static_cast<int>((static_cast<int64_t>(hitIndex) * gateLengthSamples)
                                    / clampedRatchetCount);
             const int absoluteGateOffSample = subHitOffset + subHitLengthSamples;
+
+            // Past the block's end (a swung step, a ratchet's later hit): it waits and starts on its own sample in the
+            // block it falls in (CoolSynth 0.10.2). Before, a swung step was moved to the block's last sample and a later
+            // hit was written past the end, where the part never played it.
+            if (subHitOffset >= blockSamples)
+            {
+                for (int noteIndex = 0; noteIndex < noteCount; ++noteIndex)
+                    waitingHits[static_cast<size_t>(waitingHitCount++)]
+                        = WaitingHit { notes[static_cast<size_t>(noteIndex)],
+                                       juce::jlimit(0.0f, 1.0f, velocities[static_cast<size_t>(noteIndex)] * velocityScale),
+                                       subHitOffset - blockSamples, subHitLengthSamples };
+                continue;
+            }
 
             for (int noteIndex = 0; noteIndex < noteCount; ++noteIndex)
             {

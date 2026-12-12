@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "synth/Arpeggiator.h"
+#include "synth/v3/ChordMemory.h"
 
 /*
     The arpeggiator's line under Latch (CoolSynth's D373): every key press is a step, the same key again too, up to
@@ -283,3 +284,270 @@ public:
 };
 
 static ArpeggiatorTimingTests arpeggiatorTimingTests;
+
+/*
+    The arp at the block's edge (CoolSynth 0.10.2, TODO 66 "Found while building 0.10.1"): a swung step and a ratchet's
+    later hits that fall past the block's end start in the block they fall in, so the same pattern starts and stops its
+    notes on the same samples whatever the host's buffer size, and no hit is lost. An event written at or past the
+    block's end counts as lost, as V3 Part::renderChunk stops at the chunk's end. 48 kHz; a 1/16 at 120 BPM is 6000
+    samples.
+*/
+class ArpeggiatorBlockEdgeTests final : public juce::UnitTest
+{
+public:
+    ArpeggiatorBlockEdgeTests() : juce::UnitTest("Arpeggiator block edge", "Arpeggiator") {}
+
+    struct Event
+    {
+        long long at = 0;
+        int type = 0, note = 0;
+        bool operator==(const Event&) const = default;
+    };
+    struct Played
+    {
+        std::vector<Event> events;
+        int lost = 0;
+        [[nodiscard]] int count(EngineMidiEventType type) const
+        {
+            int n = 0;
+            for (const auto& e : events)
+                n += e.type == static_cast<int>(type) ? 1 : 0;
+            return n;
+        }
+    };
+
+    /** The arp alone over `total` samples in blocks of `block`; `keys` (sample, note) go down at their samples. With
+        `hostFrom` >= 0 a host plays at 120 BPM from that song position, in quarter notes, at the first block. */
+    static Played play(const ArpParametersV2& settings, int block, long long total, const std::vector<std::pair<long long, int>>& keys,
+                       double hostFrom = -1.0)
+    {
+        Arpeggiator arp;
+        arp.prepare(48000.0);
+        Played out;
+        std::array<EngineMidiEvent, maxArpEventsPerBlock> events {};
+        std::size_t k = 0;
+        for (long long at = 0; at < total; at += block)
+        {
+            const int n = static_cast<int>(std::min<long long>(block, total - at));
+            arp.setParameters(settings);
+            EngineTransportInfo transport;
+            if (hostFrom >= 0.0)
+            {
+                transport.hostHasTempo = transport.hostHasPpq = transport.hostIsPlaying = true;
+                transport.hostBpm = 120.0;
+                transport.hostPpqAtBlockStart = hostFrom + static_cast<double>(at) / 24000.0;
+            }
+            arp.setTransportInfo(transport);
+            for (; k < keys.size() && keys[k].first < at + n; ++k)
+                arp.onNoteOn(keys[k].second, 0.8f, static_cast<int>(keys[k].first - at));
+            const int written = arp.generateEventsForBlock(n, 48000.0, events.data(), static_cast<int>(events.size()));
+            for (int i = 0; i < written; ++i)
+            {
+                const auto& e = events[static_cast<std::size_t>(i)];
+                if (e.sampleOffset < 0 || e.sampleOffset >= n)
+                    ++out.lost;
+                else
+                    out.events.push_back({ at + e.sampleOffset, static_cast<int>(e.type), e.noteNumber });
+            }
+        }
+        return out;
+    }
+
+    /** The same pattern at 32, 64, 441, 512 and 4096 samples a block: every block size plays what 32 plays, and loses
+        nothing. Returns the 32-sample run. */
+    Played sameAtEveryBlockSize(const ArpParametersV2& settings, long long total, const std::vector<std::pair<long long, int>>& keys,
+                                double hostFrom = -1.0)
+    {
+        const auto first = play(settings, 32, total, keys, hostFrom);
+        expectEquals(first.lost, 0, "block 32: nothing lost");
+        for (const int block : { 64, 441, 512, 4096 })
+        {
+            const auto other = play(settings, block, total, keys, hostFrom);
+            expectEquals(other.lost, 0, "block " + juce::String(block) + ": nothing lost");
+            std::size_t same = 0;
+            while (same < first.events.size() && same < other.events.size() && first.events[same] == other.events[same])
+                ++same;
+            if (same < first.events.size() || same < other.events.size())
+            {
+                const auto say = [](const Played& p, std::size_t i)
+                {
+                    return i < p.events.size() ? juce::String(p.events[i].at) + (p.events[i].type == static_cast<int>(EngineMidiEventType::noteOn) ? " on " : " off ")
+                                                     + juce::String(p.events[i].note)
+                                               : juce::String("none");
+                };
+                logMessage("block " + juce::String(block) + " parts from block 32 at event " + juce::String(static_cast<int>(same)) + ": 32 has "
+                           + say(first, same) + ", " + juce::String(block) + " has " + say(other, same));
+            }
+            expect(other.events == first.events, "block " + juce::String(block) + ": the same events on the same samples as block 32 ("
+                                                     + juce::String(static_cast<int>(other.events.size())) + " against "
+                                                     + juce::String(static_cast<int>(first.events.size())) + ")");
+        }
+        return first;
+    }
+
+    void runTest() override
+    {
+        using Pattern = coolsynth::parameters::ArpPatternChoice;
+        using Ratchet = coolsynth::parameters::ArpRatchetChoice;
+        const std::vector<std::pair<long long, int>> chord { { 0, 60 }, { 0, 64 }, { 0, 67 } };
+        const long long twoSeconds = 96000;
+
+        ArpParametersV2 base;
+        base.enabled = true;
+        base.pattern = Pattern::up;
+        base.rate = coolsynth::parameters::ArpRateChoice::sixteenth;
+        base.gateLength = 0.5f;
+
+        beginTest("a_swung_step_starts_on_the_same_sample_at_every_block_size");
+        {
+            auto s = base;
+            s.swingAmount = 0.5f;
+            const auto played = sameAtEveryBlockSize(s, twoSeconds, chord);
+            // every second step 0.5 x half a step (1500 samples) late
+            std::vector<long long> ons;
+            for (const auto& e : played.events)
+                if (e.type == static_cast<int>(EngineMidiEventType::noteOn))
+                    ons.push_back(e.at);
+            expectEquals(static_cast<int>(ons.size()), 16, "16 steps in two seconds");
+            for (std::size_t i = 0; i < ons.size(); ++i)
+                expectEquals(static_cast<int>(ons[i]), static_cast<int>(i) * 6000 + ((i & 1u) != 0u ? 1500 : 0), "step " + juce::String(static_cast<int>(i)));
+        }
+
+        beginTest("every_ratchet_hit_plays_at_every_block_size");
+        {
+            auto s = base;
+            s.gateLength = 0.9f;
+            s.ratchetCount = Ratchet::x4;
+            s.ratchetChance = 1.0f;
+            const auto played = sameAtEveryBlockSize(s, twoSeconds, chord);
+            expectEquals(played.count(EngineMidiEventType::noteOn), 64, "four hits a step, 16 steps");
+            expectEquals(played.count(EngineMidiEventType::noteOff), 64, "each hit ends");
+        }
+
+        beginTest("swing_and_ratchets_together_on_a_chord_pattern");
+        {
+            auto s = base;
+            s.pattern = Pattern::chord;
+            s.swingAmount = 0.75f;
+            s.ratchetCount = Ratchet::x3;
+            s.ratchetChance = 1.0f;
+            const auto played = sameAtEveryBlockSize(s, twoSeconds, chord);
+            expectEquals(played.count(EngineMidiEventType::noteOn), 16 * 3 * 3, "three notes, three hits, 16 steps");
+        }
+
+        beginTest("gate_ends_that_cross_the_block_edge_fall_on_the_same_samples");
+        {
+            auto s = base;
+            s.rate = coolsynth::parameters::ArpRateChoice::thirtySecond;
+            s.gateLength = 0.95f;
+            sameAtEveryBlockSize(s, twoSeconds, chord);
+        }
+
+        beginTest("a_euclidean_rhythm_with_swing_and_ratchets");
+        {
+            auto s = base;
+            s.rhythm = coolsynth::parameters::ArpRhythmChoice::euclidean;
+            s.euclideanPulses = 5;
+            s.euclideanSteps = 8;
+            s.swingAmount = 0.5f;
+            s.ratchetCount = Ratchet::x2;
+            s.ratchetChance = 1.0f;
+            sameAtEveryBlockSize(s, twoSeconds, chord);
+        }
+
+        beginTest("chance_and_ratchet_chance_draw_the_same_at_every_block_size");
+        {
+            auto s = base;
+            s.pattern = Pattern::random;
+            s.chance = 0.7f;
+            s.swingAmount = 0.3f;
+            s.ratchetCount = Ratchet::x3;
+            s.ratchetChance = 0.4f;
+            sameAtEveryBlockSize(s, twoSeconds * 2, chord);
+        }
+
+        beginTest("with_a_host_playing_from_mid_block_swing_and_ratchets_keep_time");
+        {
+            auto s = base;
+            s.swingAmount = 0.5f;
+            s.ratchetCount = Ratchet::x2;
+            s.ratchetChance = 1.0f;
+            // the song starts 0.1 of a quarter in: the host's first sixteenth falls inside the first block
+            sameAtEveryBlockSize(s, twoSeconds, chord, 0.1);
+        }
+
+        beginTest("a_latched_line_and_the_patterns_last_step_wrap_the_same_way");
+        {
+            auto s = base;
+            s.latch = true;
+            s.pattern = Pattern::upDown;
+            s.octaveRange = 2;
+            s.swingAmount = 0.6f;
+            sameAtEveryBlockSize(s, twoSeconds * 2, { { 0, 60 }, { 3000, 63 }, { 7001, 67 } });
+        }
+
+        beginTest("a_tempo_whose_step_is_not_a_whole_number_of_samples");
+        {
+            // 110 BPM, 1/8 triplets (Mallet Clocks' layer B): a step of 8727.27 samples, carried from block to block
+            auto s = base;
+            s.internalTempoBpm = 110.0f;
+            s.rate = coolsynth::parameters::ArpRateChoice::eighthTriplet;
+            sameAtEveryBlockSize(s, twoSeconds * 4, chord);
+        }
+    }
+};
+
+static ArpeggiatorBlockEdgeTests arpeggiatorBlockEdgeTests;
+
+/*
+    Strum at the block's edge (CoolSynth 0.10.2): chord memory's strummed notes that fall past a block's end wait and
+    sound in the block they fall in, on the same samples at every block size.
+*/
+class ChordStrumBlockEdgeTests final : public juce::UnitTest
+{
+public:
+    ChordStrumBlockEdgeTests() : juce::UnitTest("Chord strum block edge", "Arpeggiator") {}
+
+    static std::vector<std::pair<long long, int>> strum(int block)
+    {
+        coolsynth::synth::v3::ChordMemory memory;
+        memory.prepare(48000.0);
+        coolsynth::synth::v3::ChordSettings settings;
+        settings.type = coolsynth::synth::v3::chordType::minor9;
+        settings.strumMs = 37.0f;
+        std::vector<std::pair<long long, int>> ons;
+        std::vector<EngineMidiEvent> out(static_cast<std::size_t>(coolsynth::synth::v3::ChordMemory::maxEventsPerInput * 4
+                                                                  + coolsynth::synth::v3::ChordMemory::maxPending));
+        std::vector<std::uint16_t> before(out.size());
+        const long long keyAt = 1000;
+        for (long long at = 0; at < 48000; at += block)
+        {
+            std::vector<EngineMidiEvent> in;
+            if (keyAt >= at && keyAt < at + block)
+            {
+                EngineMidiEvent key {};
+                key.type = EngineMidiEventType::noteOn;
+                key.noteNumber = 60;
+                key.value = 0.8f;
+                key.sampleOffset = static_cast<int>(keyAt - at);
+                in.push_back(key);
+            }
+            const int written = memory.process(in, 0, block, settings, out, before);
+            for (int i = 0; i < written; ++i)
+                if (out[static_cast<std::size_t>(i)].type == EngineMidiEventType::noteOn)
+                    ons.emplace_back(at + out[static_cast<std::size_t>(i)].sampleOffset, out[static_cast<std::size_t>(i)].noteNumber);
+        }
+        return ons;
+    }
+
+    void runTest() override
+    {
+        beginTest("strummed_notes_fall_on_the_same_samples_at_every_block_size");
+        const auto first = strum(32);
+        expect(first.size() >= 4, "a minor 9 strums its notes");
+        for (const int block : { 64, 441, 512, 4096 })
+            expect(strum(block) == first, "block " + juce::String(block) + " as block 32");
+    }
+};
+
+static ChordStrumBlockEdgeTests chordStrumBlockEdgeTests;
