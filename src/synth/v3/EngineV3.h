@@ -16,16 +16,12 @@
     clipper. A sound unit (SoundUnit.h) is a whole sound: two parts, their insert slots, the master
     effect slots F1..F6, the mix and the master gain.
 
-    A preset change while notes still sound works as on a Korg Kronos or a Yamaha Montage: the notes
-    held, on the keys or the pedal, go on with the sound they started with, its effects, modulators
-    and mix included, and only new notes take the new preset. The engine keeps four units: the one
-    being played, up to two earlier sounds still ringing, and one fading out. An earlier sound
-    hears only what ends or bends its notes: the release of a key it took, the sustain pedal, the
-    pitch bend, All Notes Off; the mod wheel, pressure and expression reach only the sound being
-    played. Five seconds after its last key and the pedal are up, an earlier sound fades out over
-    half a second; so does the oldest when a third earlier sound would ring, or when the processor
-    is short of time. A sound silent for a quarter of a second ends at once. All Sound Off ends
-    every earlier sound.
+    A sound change (CoolSynth 0.10.4, in place of D158's earlier sounds ringing on): the sound before fades out over
+    killFadeSeconds, a raised cosine, and ends, whatever it was doing: its held and released notes, the notes the
+    pedal holds, its arp (latched or not) and its effects' tails. The new sound starts in another unit from rest, told
+    where the pedal, the bend and the wheels are; a key still down from before plays it when pressed again. Nothing of
+    the sound before ever needs Stop. The engine keeps four units, so quick changes each fade on their own: the one
+    being played and up to three fading out.
 */
 namespace coolsynth::synth::v3
 {
@@ -64,15 +60,9 @@ namespace coolsynth::synth::v3
         static constexpr int guaranteedVoices = SoundUnit::guaranteedVoices;
         static constexpr float silentLevelDb = SoundUnit::silentLevelDb;
 
-        static constexpr int unitCount = 4;            // the sound played, two earlier ones, one fading out
-        static constexpr int earlierSoundsKept = 2;    // like the Montage (the user's choice, D158)
-        static constexpr double holdSeconds = 5.0;     // after an earlier sound's keys and pedal are up (the Kronos default)
-        static constexpr double fadeSeconds = 0.5;     // its fade, and the oldest's when room or time runs out
-        static constexpr double quietSeconds = 0.25;   // silent this long: it ends at once
-        static constexpr float quietLevel = 1.0e-5f;   // -100 dB
-        static constexpr float overloadShare = 0.75f;  // of the block's time: the oldest earlier sound gives way
-        static constexpr float emergencyShare = 0.9f;  // with none left: a released voice of the sound itself (D222)
-        // Stop, All Sound Off, a host's bypass and an earlier sound cut to make room: over this to silence, a raised
+        static constexpr int unitCount = 4;            // the sound played and up to three fading out after quick changes
+        static constexpr float emergencyShare = 0.9f;  // of the block's time: a released voice of the sound itself goes (D222)
+        // Stop, All Sound Off, a host's bypass and the sound before a sound change: over this to silence, a raised
         // cosine (the click fixes' "Kill fades", C6, C7, C20; a cut mid-wave clicks).
         static constexpr double killFadeSeconds = 0.01;
 
@@ -115,7 +105,7 @@ namespace coolsynth::synth::v3
             of at least the block's length at the host's rate, or null for none. A light in the watch's separate mask
             with a buffer given leaves the main mix and is written there, as it would have sounded in the mix (only the
             soft clip is the main's alone); the others' buffers are left as they are. Only the sound being played, its
-            layer A, gives taps: an earlier sound ringing on plays its drums in the main.
+            layer A, gives taps: a sound fading out after a sound change plays its drums in the main.
         */
         void render(juce::AudioBuffer<float>& buffer,
                     std::span<const EngineMidiEvent> events,
@@ -133,7 +123,7 @@ namespace coolsynth::synth::v3
         /** Every random number from its seed, the sound as it is: the transport starting (D222). */
         void reseed() noexcept;
 
-        /** The share of its time the last block took, 0 to 1 or more: an earlier sound gives way when it is high. */
+        /** The share of its time the last block took, 0 to 1 or more: a released voice gives way when it is high. */
         void setLoad(float shareOfBlockTime) noexcept { load = shareOfBlockTime; }
         /** Several sounding units render on several cores (D164: Auto, the default); false: all on the audio thread.
             The output is the same either way, bit for bit. */
@@ -158,7 +148,7 @@ namespace coolsynth::synth::v3
         /** The chord a part of the sound being played just learned, packed (see packLearnedChord), or 0. Reading clears it. */
         [[nodiscard]] std::uint32_t consumeLearnedChord(int partIndex) noexcept { return units[static_cast<std::size_t>(current)]->consumeLearnedChord(partIndex); }
 
-        /** Earlier sounds ringing now (0 to earlierSoundsKept, plus one fading). */
+        /** Sounds before a sound change still fading out (0 to unitCount - 1, each for killFadeSeconds). */
         [[nodiscard]] int earlierSoundsRinging() const noexcept;
         /** The sound count (PartSettings::soundGeneration) of the oldest sound still sounding: what an older sound
             used, such as the user's files, may be let go. */
@@ -196,21 +186,16 @@ namespace coolsynth::synth::v3
         }
 
     private:
-        enum class Phase : std::uint8_t { idle, playing, ringing, fading };
+        // fading: the sound before a sound change, over killFadeSeconds; then it ends, or the newest sound takes the unit
+        enum class Phase : std::uint8_t { idle, playing, fading };
 
         struct UnitState
         {
             Phase phase = Phase::idle;
             std::uint32_t generation = 0; // the sound count it plays
-            std::uint64_t order = 0;      // when it became an earlier sound: the oldest gives way first
             int keysHeld = 0;             // keys it took that are still down
-            bool pedalDown = false;
-            double releasedSeconds = 0.0; // since its keys and pedal came up
-            double quietSeconds = 0.0;    // since it last made a sound
-            float fade = 1.0f;
-            bool cut = false; // fading over killFadeSeconds to make room for a new sound, which then takes the unit
-            float cutLevel = 0.0f; // its fade when cut: the cut runs a raised cosine down from it, `fade` the part left (1 to 0)
-            // an earlier sound's settings, as they were when the preset changed (on the heap: tests keep engines on the stack)
+            float fade = 1.0f;            // a fading unit's raised cosine, the part left (1 to 0)
+            // a fading sound's settings, as they were when the sound changed (on the heap: tests keep engines on the stack)
             std::unique_ptr<EngineSettings> settings = std::make_unique<EngineSettings>();
         };
 
@@ -220,10 +205,8 @@ namespace coolsynth::synth::v3
         void followSoundChange(const EngineSettings& settings) noexcept;
         void routeEvents(std::span<const EngineMidiEvent> events) noexcept;
         void pushEvent(int unit, const EngineMidiEvent& event) noexcept;
-        void startFading(int unit) noexcept;
         void endUnit(int unit) noexcept;
         void takeCutUnit() noexcept;
-        [[nodiscard]] int oldestRinging() const noexcept;
 
         EngineShape engineShape;
         CircuitWatch* watch = nullptr; // the app's, for the drums it separates (D343)
@@ -237,7 +220,6 @@ namespace coolsynth::synth::v3
         std::array<int, unitCount> unitEventCount {};
         std::array<std::int8_t, 128> keyOwner {}; // per key: the unit that took its note-on, or -1
         int current = 0;
-        std::uint64_t changes = 0;
         std::uint32_t generation = 0;
         bool generationPrimed = false;
         std::unique_ptr<EngineSettings> lastSettings = std::make_unique<EngineSettings>();   // the last block's
@@ -262,7 +244,7 @@ namespace coolsynth::synth::v3
         int killDone = 0, killTotal = 480;
         bool soundOffWaiting = false;   // All Sound Off for the sound being played, at the next block's start
         std::vector<float> killGains;   // a block's gains while the fade runs
-        // A new sound waiting for the unit being cut for it (UnitState::cut): its events, kept for its first block.
+        // A new sound waiting for a unit still fading (every unit busy after quick changes): its events, kept for its first block.
         bool switchWaiting = false;
         std::vector<EngineMidiEvent> waitingEvents;
         int waitingCount = 0;
@@ -278,7 +260,7 @@ namespace coolsynth::synth::v3
             float fadeFrom = 1.0f, fadeTo = 1.0f;
             StageTiming timing {};
             float* const* taps = nullptr; // the sound being played: the drums on their own outputs (D343)
-            float cutFrom = -1.0f, cutTo = 0.0f; // a unit being cut: the part of its cut left across the block, else -1
+            float cutFrom = -1.0f, cutTo = 0.0f; // a fading unit: the part of its fade left across the block, else -1
         };
         static void renderUnitTask(void* engine, int index) noexcept;
         std::array<juce::AudioBuffer<float>, unitCount> unitOut;

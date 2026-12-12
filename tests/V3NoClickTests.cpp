@@ -2620,6 +2620,7 @@ public:
         stopFades();
         allSoundOffFades();
         cutSoundFades();
+        soundChangeEndsTheSoundBefore();
         unisonStackPhases();
     }
 
@@ -2797,6 +2798,81 @@ private:
         for (std::size_t i = ix(0.6); i < ix(0.8); ++i)
             last = std::max(last, std::abs(static_cast<double>(x[i])));
         expectGreaterThan(last, 0.01, "the last sound plays its note");
+    }
+
+    /** CoolSynth 0.10.4: a sound change ends the sound before over 10 ms, whatever it was doing, so nothing of it ever
+        needs Stop (D158's earlier sounds rang on while a key or the pedal was down, and five seconds after; a latched
+        arp loaded over in a gap between its steps went on in the new sound). A saw with a 3 s release into a plate and
+        a delay at full feedback, a key held, another on the pedal; the change; the keys and the pedal let go after it;
+        then a key on the new sound. And a latched arp, its keys up, changed to a sound that latches too. (A sine: the
+        click measure is above 3 kHz, where a sine's own sound leaves the change alone to be heard.) */
+    void soundChangeEndsTheSoundBefore()
+    {
+        beginTest("a sound change ends the sound before over 10 ms: held keys, the pedal, release and effect tails, a latched arp");
+        const auto peakIn = [](const std::vector<float>& x, std::size_t from, std::size_t to)
+        {
+            double p = 0.0;
+            for (std::size_t i = from; i < std::min(to, x.size()); ++i)
+                p = std::max(p, std::abs(static_cast<double>(x[i])));
+            return p;
+        };
+        for (const int block : { 1, 64, 512 })
+        {
+            auto engine = std::make_unique<EngineV3>();
+            engine->prepare(kRate, block, 1);
+            EngineSettings before;
+            before.parts[0] = sineSound(PlayMode::poly);
+            before.parts[0].voice.envelopes[0].release = 3.0f;
+            before.master[0] = InsertSettings::of(insertType::reverb, { { 0, 0.9f }, { 1, 0.3f }, { 2, 0.5f } });
+            before.master[1] = InsertSettings::of(insertType::delay, { { 0, 300.0f }, { 1, 0.85f }, { 2, 0.5f } }); // feedback at its top
+            EngineSettings after;
+            after.parts[0] = sineSound(PlayMode::poly);
+            after.parts[0].voice.generators[0].level = 0.4f;
+            for (auto& part : after.parts)
+                part.soundGeneration = before.parts[0].soundGeneration + 1;
+            const auto x = playEngineStages(*engine, { { before, at(0.2), { on(45), on(52), pedal(true) } },
+                                                      { before, at(0.2), { off(45) } },
+                                                      { after, at(0.2), {} },
+                                                      { after, at(0.4), { off(52), pedal(false) } },
+                                                      { after, at(0.3), { on(57) } } }, block);
+            const std::size_t change = ix(0.4);
+            const auto band = highBand(x);
+            const juce::String what = "a block of " + juce::String(block);
+            againstSteady("the change, " + what, loudestMs(band, change - 48, change + 1200), loudestMs(band, ix(0.25), change - 48));
+            // After the 10 ms fade only the output's DC blocker settles (5 Hz, 32 ms: D426's), well under the sound;
+            // from 150 ms on nothing is left at all.
+            const double settling = peakIn(x, change + ix(0.02), change + ix(0.15));
+            const double left = peakIn(x, change + ix(0.15), ix(1.0));
+            logMessage("  " + what + ": 20 to 150 ms after the change " + juce::String(juce::Decibels::gainToDecibels(settling, -240.0), 1)
+                       + " dBFS, then to the new key " + juce::String(juce::Decibels::gainToDecibels(left, -240.0), 1) + " dBFS");
+            expectLessThan(settling, 1.0e-2, "the sound before is gone 20 ms after the change (the blocker's settling only), " + what);
+            expectLessThan(left, 1.0e-4, "nothing is left 150 ms after the change, its keys and pedal let go after it, " + what);
+            expectGreaterThan(peakIn(x, ix(1.02), ix(1.3)), 0.05, "a key after the change plays the new sound, " + what);
+            expectEquals(engine->earlierSoundsRinging(), 0, what);
+        }
+        {
+            auto engine = std::make_unique<EngineV3>();
+            engine->prepare(kRate, 64, 1);
+            EngineSettings latched;
+            latched.parts[0] = sineSound(PlayMode::poly);
+            latched.parts[0].arp.enabled = true;
+            latched.parts[0].arp.latch = true;
+            auto next = latched;
+            next.parts[0].voice.generators[0].level = 0.3f;
+            for (auto& part : next.parts)
+                part.soundGeneration = latched.parts[0].soundGeneration + 1;
+            const auto x = playEngineStages(*engine, { { latched, at(0.1), { on(48), on(55) } },
+                                                      { latched, at(0.4), { off(48), off(55) } },
+                                                      { next, at(1.5), {} } }, 64);
+            const std::size_t change = ix(0.5);
+            expectGreaterThan(peakIn(x, ix(0.2), change), 0.05, "the latched arp plays before the change");
+            const double settling = peakIn(x, change + ix(0.02), change + ix(0.15));
+            const double left = peakIn(x, change + ix(0.15), x.size());
+            logMessage("  a latched arp: 20 to 150 ms after the change " + juce::String(juce::Decibels::gainToDecibels(settling, -240.0), 1)
+                       + " dBFS, then " + juce::String(juce::Decibels::gainToDecibels(left, -240.0), 1) + " dBFS");
+            expectLessThan(settling, 1.0e-2, "the latched line ends with the sound before (the blocker's settling only)");
+            expectLessThan(left, 1.0e-4, "nothing is left 150 ms after the change: the new sound's arp waits for keys");
+        }
     }
 
     /** D433's way B: in Unison play mode every voice of the stack drew the same phases from one stream, so an 8-voice

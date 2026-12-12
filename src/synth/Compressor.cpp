@@ -41,6 +41,13 @@ namespace coolsynth::synth
         }
     }
 
+    float Compressor::staticGainReductionDb(float inDb, float amount) noexcept
+    {
+        // as process() maps the amount: 0 -> threshold 0 dB, ratio 1; 1 -> -24 dB, 6:1
+        const float a = juce::jlimit(0.0f, 1.0f, amount);
+        return computeGainReductionDb(inDb, a * minThresholdDb, kneeWidthDb, 1.0f + a * (maxRatio - 1.0f));
+    }
+
     void Compressor::prepare(double newSampleRate, int /*samplesPerBlock*/, int /*outputChannelCount*/)
     {
         sampleRate = newSampleRate;

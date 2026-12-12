@@ -75,7 +75,7 @@ namespace coolsynth::synth::v3
     */
     struct EngineShape
     {
-        bool earlierSounds = true; // the sounds still ringing after a sound change (D158); without, the one unit plays on
+        bool earlierSounds = true; // units for the sounds fading out after a sound change (0.10.4); without, the one unit plays on
         bool layerB = true;        // the second part
         bool effects = true;       // each part's insert slots and the master slots F1..F6
 

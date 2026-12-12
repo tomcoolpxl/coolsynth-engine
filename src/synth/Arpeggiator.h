@@ -151,7 +151,7 @@ namespace coolsynth::synth
                            int maxEvents) noexcept;
 
         // Returns next pattern note number with octave shift applied, or -1 if working set empty.
-        // Advances patternStepCounter on success.
+        // Advances melodicStepIndex on success.
         int pickNextPatternNote(float& outVelocity, int& outKeyOffset) noexcept;
 
         ArpParametersV2 currentParameters {};
@@ -185,7 +185,6 @@ namespace coolsynth::synth
         bool previousEnabled = false;
 
         // Pattern walker state.
-        int patternStepCounter = 0;
         int emittedStepCounter = 0;
         int randomWalkIndex = 0;
         int melodicStepIndex = 0; // position within the melodic walk; restarts on a new chord

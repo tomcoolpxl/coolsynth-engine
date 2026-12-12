@@ -500,7 +500,7 @@ public:
             return peak;
         };
 
-        beginTest("the_output_peak_is_what_the_engine_wrote_earlier_sounds_tails_included");
+        beginTest("the_output_peak_is_what_the_engine_wrote_the_fading_sound_before_a_change_included");
         {
             auto engine = std::make_unique<EngineV3>();
             engine->prepare(kRate, kBlock, 2);
@@ -518,8 +518,10 @@ public:
 
             auto frame = std::make_unique<LiveFrame>();
             juce::AudioBuffer<float> buffer(2, kBlock);
-            int checked = 0, tailBlocks = 0;
+            int checked = 0, fadeBlocks = 0;
             bool allEqual = true;
+            float afterFade = 0.0f;
+            const int fadeEnds = 10 + static_cast<int>(std::ceil(EngineV3::killFadeSeconds * kRate / kBlock));
             for (int b = 0; b < 120; ++b)
             {
                 std::vector<EngineMidiEvent> events;
@@ -530,28 +532,27 @@ public:
                 else if (b == 60)
                     events = { note(Type::noteOn, 67) };
                 buffer.clear();
-                // The sound changes while the first one rings on its release: an earlier sound, beside the new one.
+                // The sound changes while the first one's key is down: it fades out over 10 ms beside the new one (0.10.4).
                 engine->render(buffer, events, b < 10 ? first : second);
                 expect(tap->read(*frame), "a record each block");
                 allEqual = allEqual && frame->outputPeakLeft == peakOf(buffer, 0) && frame->outputPeakRight == peakOf(buffer, 1);
                 ++checked;
-                // Before the new sound's first key: it is silent itself, and the output is the earlier sound's tail.
-                if (b == 30)
-                {
-                    expectEquals(engine->earlierSoundsRinging(), 1, "the first sound rings on as an earlier sound");
-                    logMessage("block 30: the playing sound's peak " + juce::String(frame->peakLeft, 6) + ", the output's "
-                               + juce::String(frame->outputPeakLeft, 6));
-                }
-                if (b > 20 && b < 60)
-                {
-                    tailBlocks += frame->peakLeft == 0.0f && frame->outputPeakLeft > 1.0e-4f ? 1 : 0;
-                    expectEquals(static_cast<int>(frame->outputClipped), 0, "a quiet sound: the clip did not work");
-                }
+                if (b == 10)
+                    expectEquals(engine->earlierSoundsRinging(), 1, "the first sound fades out beside the new one");
+                // Before the new sound's first key: it is silent itself, and the output is the fading sound's.
+                if (b >= 10 && b < fadeEnds)
+                    fadeBlocks += frame->peakLeft == 0.0f && frame->outputPeakLeft > 1.0e-4f ? 1 : 0;
+                if (b > fadeEnds && b < 60)
+                    afterFade = std::max(afterFade, frame->outputPeakLeft);
+                expectEquals(static_cast<int>(frame->outputClipped), 0, "a quiet sound: the clip did not work");
             }
             expectEquals(checked, 120);
             expect(allEqual, "each block's output peak equals the peak of what the engine wrote, left and right");
-            logMessage(juce::String(tailBlocks) + " of 39 blocks: the playing sound silent, the output the earlier sound's tail");
-            expect(tailBlocks >= 30, "the tail of the earlier sound is in the output's peak, not in the sound's own");
+            logMessage(juce::String(fadeBlocks) + " blocks: the playing sound silent, the output the fading sound's; after the fade "
+                       + juce::String(juce::Decibels::gainToDecibels(afterFade, -240.0f), 1) + " dBFS");
+            expectGreaterOrEqual(fadeBlocks, 1, "the fading sound is in the output's peak, not in the sound's own");
+            expectLessThan(afterFade, 1.0e-4f, "the sound before is gone after its fade, its key still down and its 2 s release");
+            expectEquals(engine->earlierSoundsRinging(), 0);
         }
 
         beginTest("the_clip_flag_is_up_only_while_the_clip_works");

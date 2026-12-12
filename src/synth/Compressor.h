@@ -19,6 +19,10 @@ namespace coolsynth::synth
         static constexpr float minThresholdDb = -24.0f;
         static constexpr float maxRatio = 6.0f;
 
+        /** The static curve at `amount` (0 to 1): the dB taken off a steady level of `inDb`, as process() takes it before
+            its attack and release. The panel's screen draws it from here, so the two never part (CoolSynth TODO 66). */
+        [[nodiscard]] static float staticGainReductionDb(float inDb, float amount) noexcept;
+
         void prepare(double newSampleRate, int samplesPerBlock, int outputChannelCount);
         void reset() noexcept;
         void process(juce::AudioBuffer<float>& buffer,

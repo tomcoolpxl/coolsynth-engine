@@ -98,7 +98,6 @@ namespace coolsynth::synth
         waitingHitCount = 0;
         samplesUntilNextStep = 0.0f;
         internalClockArmed = false;
-        patternStepCounter = 0;
         emittedStepCounter = 0;
         randomWalkIndex = 0;
         melodicStepIndex = 0;
@@ -359,7 +358,9 @@ namespace coolsynth::synth
                 continue;
             }
 
-            const bool swingThisStep = (patternStepCounter & 1) != 0;
+            // swing counts the walk's steps, its first on time: a chord after silence starts on the beat (D416), as the
+            // pattern screen draws it (CoolSynth 0.10.4; the count of every step ever played kept an odd one late)
+            const bool swingThisStep = (melodicStepIndex & 1) != 0;
             const float swingDelaySamples = swingThisStep
                 ? (swingAmount * (stepLengthSamples * 0.5f))
                 : 0.0f;
@@ -376,7 +377,6 @@ namespace coolsynth::synth
                     const int octaveRange = juce::jlimit(1, 3, currentParameters.octaveRange);
                     const int octaveShift = melodicStepIndex % octaveRange;
                     ++melodicStepIndex;
-                    ++patternStepCounter;
 
                     std::array<int, maxArpHeldNotes> chordNotes {};
                     std::array<float, maxArpHeldNotes> chordVelocities {};
@@ -1112,7 +1112,6 @@ namespace coolsynth::synth
         }
 
         ++melodicStepIndex;
-        ++patternStepCounter;
 
         const auto& entry = ordered[static_cast<size_t>(juce::jlimit(0, notesPerOctaveSweep - 1, linearIndex))];
         const int shiftedNote = entry.noteNumber + 12 * octaveShift;

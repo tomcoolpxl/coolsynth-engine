@@ -261,6 +261,13 @@ namespace coolsynth::synth::v3
                 std::int64_t best = nearest(centre);
                 if (best < 0 && lastStart >= 0)
                     best = nearest(static_cast<std::int64_t>(std::llround(aim - period)));
+                // Lost the lock (a vibrato faster than the pictures moves the pitch between two of them by more than the
+                // period now predicts, CoolSynth TODO 66): the latest crossing in the last period, as at a voice's start,
+                // never a start mid-cycle.
+                if (best < 0)
+                    for (std::int64_t i = newest; best < 0 && i >= std::max(oldest + 1, newest - static_cast<std::int64_t>(std::ceil(period))); --i)
+                        if (rising(i))
+                            best = i;
                 start = best >= 0 ? best : std::clamp(centre, oldest, newest);
                 lastStart = start;
             }

@@ -99,9 +99,6 @@ namespace coolsynth::synth::v3
         {
             s.phase = Phase::idle;
             s.keysHeld = 0;
-            s.pedalDown = false;
-            s.releasedSeconds = 0.0;
-            s.quietSeconds = 0.0;
             s.fade = 1.0f;
         }
         current = 0;
@@ -141,17 +138,13 @@ namespace coolsynth::synth::v3
 
     void EngineV3::takeCutUnit() noexcept
     {
-        // The unit cut for the new sound has faded out: the new sound takes it, with the events that came meanwhile
-        // (at most killFadeSeconds late) and the pedal, bend and wheels as they are. Its keys are the ones counted
-        // since; the cut sound's own were let go when the cut began.
+        // The fading unit the new sound waited for has faded out: the new sound takes it, with the events that came
+        // meanwhile (at most killFadeSeconds late) and the pedal, bend and wheels as they are. Its keys are the ones
+        // counted since; the faded sound's own were let go when its fade began.
         auto& s = state[static_cast<std::size_t>(current)];
         units[static_cast<std::size_t>(current)]->panic();
         units[static_cast<std::size_t>(current)]->reseed(); // the new sound from its seeds (D222)
         s.phase = Phase::playing;
-        s.cut = false;
-        s.pedalDown = false;
-        s.releasedSeconds = 0.0;
-        s.quietSeconds = 0.0;
         s.fade = 1.0f;
         s.generation = generation;
         switchWaiting = false;
@@ -181,37 +174,17 @@ namespace coolsynth::synth::v3
         auto& s = state[static_cast<std::size_t>(u)];
         s.phase = Phase::idle;
         s.keysHeld = 0;
-        s.pedalDown = false;
-        s.releasedSeconds = 0.0;
-        s.quietSeconds = 0.0;
         s.fade = 1.0f;
-        s.cut = false;
         for (auto& owner : keyOwner)
             if (owner == u)
                 owner = -1;
-    }
-
-    void EngineV3::startFading(int u) noexcept
-    {
-        if (u >= 0 && state[static_cast<std::size_t>(u)].phase == Phase::ringing)
-            state[static_cast<std::size_t>(u)].phase = Phase::fading;
-    }
-
-    int EngineV3::oldestRinging() const noexcept
-    {
-        int oldest = -1;
-        for (int u = 0; u < unitCount; ++u)
-            if (state[static_cast<std::size_t>(u)].phase == Phase::ringing
-                && (oldest < 0 || state[static_cast<std::size_t>(u)].order < state[static_cast<std::size_t>(oldest)].order))
-                oldest = u;
-        return oldest;
     }
 
     int EngineV3::earlierSoundsRinging() const noexcept
     {
         int count = 0;
         for (const auto& s : state)
-            count += s.phase == Phase::ringing || s.phase == Phase::fading ? 1 : 0;
+            count += s.phase == Phase::fading ? 1 : 0;
         return count;
     }
 
@@ -237,60 +210,42 @@ namespace coolsynth::synth::v3
         for (auto& part : compareScratch->parts)
             part.soundGeneration = lastSettings->parts[0].soundGeneration;
         auto& playing = state[static_cast<std::size_t>(current)];
-        if (! engineShape.earlierSounds
-            || std::memcmp(compareScratch.get(), lastSettings.get(), sizeof(EngineSettings)) == 0
-            || (! units[static_cast<std::size_t>(current)]->isSounding() && playing.keysHeld == 0))
+        if (! engineShape.earlierSounds || std::memcmp(compareScratch.get(), lastSettings.get(), sizeof(EngineSettings)) == 0)
         {
-            // Nothing rings, or nothing changed, or the shape keeps no earlier sounds (D270): the same unit plays on. A
-            // new sound in silence starts from its seeds, as it would in another unit (D222); a sound that rings is
-            // never disturbed.
+            // Nothing changed, or the shape keeps one unit only (D270): the same unit plays on. A sound in silence
+            // starts from its seeds, as it would in another unit (D222). (Before 0.10.4 a sound
+            // with no voice sounding also played on in its unit: a latched arp between its steps and the effects'
+            // tails went on into the new sound, until Stop.)
             if (! units[static_cast<std::size_t>(current)]->isSounding() && playing.keysHeld == 0)
                 units[static_cast<std::size_t>(current)]->reseed();
             playing.generation = incoming;
             return;
         }
 
-        // The sound being played becomes an earlier sound, with the settings it had (D158).
-        playing.phase = Phase::ringing;
-        playing.order = ++changes;
+        // The sound being played fades out over killFadeSeconds, a raised cosine, with the settings it had, and ends: its
+        // notes held, released or on the pedal, its arp and its effects' tails, so nothing of it needs Stop (CoolSynth
+        // 0.10.4; before, D158 let it ring on while its keys or the pedal were down and five seconds after). Its keys are
+        // let go here: their releases, when they come, reach the new sound, which has no note of theirs.
         *playing.settings = *lastSettings;
-        playing.releasedSeconds = 0.0;
-        playing.quietSeconds = 0.0;
+        playing.phase = Phase::fading;
         playing.fade = 1.0f;
+        playing.keysHeld = 0;
+        for (auto& owner : keyOwner)
+            if (owner == current)
+                owner = -1;
 
-        int ringing = 0;
-        for (const auto& s : state)
-            ringing += s.phase == Phase::ringing ? 1 : 0;
-        while (ringing > earlierSoundsKept)
-        {
-            startFading(oldestRinging());
-            --ringing;
-        }
-
-        // A unit for the new sound: an idle one, else the fading one furthest down is cut.
+        // A unit for the new sound: an idle one, else, after quick changes, the fading one furthest down when it has
+        // faded out, its events kept meanwhile (C20: never cut at once).
         int next = -1;
         for (int u = 0; u < unitCount && next < 0; ++u)
             if (state[static_cast<std::size_t>(u)].phase == Phase::idle)
                 next = u;
         if (next < 0)
         {
+            next = current;
             for (int u = 0; u < unitCount; ++u)
-                if (state[static_cast<std::size_t>(u)].phase == Phase::fading
-                    && (next < 0 || state[static_cast<std::size_t>(u)].fade < state[static_cast<std::size_t>(next)].fade))
+                if (state[static_cast<std::size_t>(u)].phase == Phase::fading && state[static_cast<std::size_t>(u)].fade < state[static_cast<std::size_t>(next)].fade)
                     next = u;
-            if (next < 0)
-                next = oldestRinging();
-            // Cut over killFadeSeconds through its unit fade, not at once (C20: up to its level times its fade, in one
-            // sample); the new sound takes the unit when it has faded out, its events kept meanwhile.
-            auto& cut = state[static_cast<std::size_t>(next)];
-            cut.phase = Phase::fading;
-            cut.cut = true;
-            cut.cutLevel = cut.fade; // a raised cosine down from where its own fade had come (the unit fade is linear:
-            cut.fade = 1.0f;         // over 10 ms its corners were -82 dBFS above 3 kHz on a 0.3 sine)
-            cut.keysHeld = 0;
-            for (auto& owner : keyOwner)
-                if (owner == next)
-                    owner = -1;
             current = next;
             switchWaiting = true;
             waitingCount = 0;
@@ -355,7 +310,6 @@ namespace coolsynth::synth::v3
             for (const auto& held : controllers)
                 if (held.seen)
                     pushEvent(current, held.event);
-            state[static_cast<std::size_t>(current)].pedalDown = controllers[controllerSustain].seen && controllers[controllerSustain].event.value >= 0.5f;
             controllersToCurrent = false;
         }
         if (! switchWaiting && waitingCount > 0)
@@ -428,9 +382,6 @@ namespace coolsynth::synth::v3
                     break;
                 case EngineMidiEventType::sustainPedal:
                     toEverySound(event);
-                    for (auto& s : state)
-                        if (s.phase != Phase::idle)
-                            s.pedalDown = event.value >= 0.5f;
                     remember(controllerSustain, event);
                     break;
                 case EngineMidiEventType::pitchBend:
@@ -563,19 +514,13 @@ namespace coolsynth::synth::v3
         }
         routeEvents(events);
 
-        // Short of time: the oldest earlier sound gives way, as on the Kronos. With none left and a dropout near, the
-        // playing sound's quietest released voice fades out, one a block, as Kontakt's overload protection kills
-        // voices (D222). The voice cap keeps this rare; a bounce reads no load, so it never happens there.
-        if (load > overloadShare)
-        {
-            if (const int oldest = oldestRinging(); oldest >= 0)
-                startFading(oldest);
-            else if (load > emergencyShare)
-                (void) units[static_cast<std::size_t>(current)]->shedQuietestReleased();
-        }
+        // Close to a dropout: the playing sound's quietest released voice fades out, one a block, as Kontakt's overload
+        // protection kills voices (D222). The voice cap keeps this rare; a bounce reads no load, so it never happens there.
+        if (load > emergencyShare)
+            (void) units[static_cast<std::size_t>(current)]->shedQuietestReleased();
         load = 0.0f;
 
-        // First the bookkeeping, here: holds, fades and what each sounding unit is to render.
+        // First the bookkeeping, here: the fades and what each sounding unit is to render.
         const double seconds = static_cast<double>(n) / hostRate;
         taskTotal = 0;
         for (int u = 0; u < unitCount; ++u)
@@ -583,28 +528,15 @@ namespace coolsynth::synth::v3
             auto& s = state[static_cast<std::size_t>(u)];
             if (s.phase == Phase::idle)
                 continue;
-            if (s.phase == Phase::ringing)
-            {
-                // Its keys and the pedal up: five seconds more, then it fades.
-                if (s.keysHeld == 0 && ! s.pedalDown)
-                {
-                    s.releasedSeconds += seconds;
-                    if (s.releasedSeconds >= holdSeconds)
-                        startFading(u);
-                }
-                else
-                    s.releasedSeconds = 0.0;
-            }
             const float fadeFrom = s.fade;
-            if (s.phase == Phase::fading)
-                s.fade = std::max(0.0f, s.fade - static_cast<float>(seconds / (s.cut ? killFadeSeconds : fadeSeconds)));
-            // A unit being cut for the new sound plays its own sound to the end of its fade.
+            const bool fading = s.phase == Phase::fading;
+            if (fading)
+                s.fade = std::max(0.0f, s.fade - static_cast<float>(seconds / killFadeSeconds));
+            // A fading unit the new sound waits for plays its own sound to the end of its fade.
             const bool playsTheSound = u == current && ! switchWaiting;
-            // A unit being cut renders at the level it was cut at; its cut's shape is laid on as the units are added up.
-            const bool cutting = s.cut && s.phase == Phase::fading;
-            tasks[static_cast<std::size_t>(taskTotal++)] = { u, playsTheSound ? &settings : s.settings.get(),
-                                                             cutting ? s.cutLevel : fadeFrom, cutting ? s.cutLevel : s.fade, {},
-                                                             playsTheSound ? taps : nullptr, cutting ? fadeFrom : -1.0f, s.fade };
+            // A fading unit renders at full level; its fade's shape is laid on as the units are added up.
+            tasks[static_cast<std::size_t>(taskTotal++)] = { u, playsTheSound ? &settings : s.settings.get(), 1.0f, 1.0f, {},
+                                                             playsTheSound ? taps : nullptr, fading ? fadeFrom : -1.0f, s.fade };
         }
 
         // Then the units: on several cores when more than one sounds (D164), each into its own buffer.
@@ -648,11 +580,8 @@ namespace coolsynth::synth::v3
             const int u = task.unit;
             if (u == current)
                 continue;
-            // An earlier sound ends once faded out, or silent a quarter of a second (its tails gone).
-            auto& s = state[static_cast<std::size_t>(u)];
-            const bool silent = ! units[static_cast<std::size_t>(u)]->isSounding() && units[static_cast<std::size_t>(u)]->lastPeak() < quietLevel;
-            s.quietSeconds = silent ? s.quietSeconds + seconds : 0.0;
-            if (s.fade <= 0.0f || s.quietSeconds >= quietSeconds)
+            // A sound before a change ends once faded out.
+            if (state[static_cast<std::size_t>(u)].fade <= 0.0f)
                 endUnit(u);
         }
         if (switchWaiting && state[static_cast<std::size_t>(current)].fade <= 0.0f)

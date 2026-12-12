@@ -219,6 +219,30 @@ public:
             expectEquals(static_cast<int>(rig.starts[1].first - rig.starts[0].first), 6000, "the next step one step later");
         }
 
+        // CoolSynth 0.10.4 (TODO 66, the arp's start against the pattern screen): swing counted every step ever played, so
+        // after an odd number of steps a new chord's first step came half a swung step late, where the screen and D416
+        // put it on the key.
+        beginTest("a_new_chord_after_silence_starts_unswung");
+        {
+            Rig rig(Pattern::up);
+            rig.settings.swingAmount = 0.5f;
+            rig.blockWith({ { 60, 0 } });
+            while (rig.starts.size() < 3)
+                rig.blocks(1); // three steps: an odd count
+            rig.arp.onNoteOff(60);
+            rig.blocks(60);
+            const auto before = rig.starts.size();
+            const long long key = rig.sample + 37;
+            rig.blockWith({ { 64, 37 } });
+            rig.blocks(30);
+            expect(rig.starts.size() > before, "a note");
+            if (rig.starts.size() > before)
+            {
+                logMessage("key at sample " + juce::String(key) + ", first note at " + juce::String(rig.starts[before].first));
+                expectEquals(static_cast<int>(rig.starts[before].first - key), 0, "the new chord's first step on its key");
+            }
+        }
+
         beginTest("a_second_key_while_notes_are_held_does_not_restart_the_clock");
         {
             Rig rig(Pattern::up);
