@@ -76,6 +76,58 @@ namespace coolsynth::synth::v3
         float ampLevelDb = 0.0f, ampPan = 0.0f;
     };
 
+    /**
+        The level bars and meters (CoolSynth's WP32): linear peaks, absolute sample values, each the largest since the panel
+        last took the record (LiveTap::read), so a one-block spike between two reads is not lost. Stages in the traces'
+        order. A stage not playing, an empty slot and a slot that is not a compressor read 0.
+    */
+    struct LiveMeters
+    {
+        // Per layer, G1 G2 G3 P1 P2 P3 Amp I1 .. I6. G1 to P3: each voice on its own before its Amp, the loudest voice, in
+        // the voice's units; Amp and the inserts: the layer's bus (1.0 is 0 dBFS), Amp after the voices' headroom.
+        std::array<std::array<float, liveLayerTraces>, 2> layerStage {};
+        std::array<std::array<float, 2>, 2> layerFader {}; // per layer, left and right after its level, pan and effects share, wet and dry
+        std::array<float, 6> masterStage {};               // the master bus after F1 .. F6
+        std::array<float, 2> effects {};                   // the master effects' bus after F6, before the dry part joins: left, right
+        std::array<std::array<float, 6>, 2> compressorIn {}; // the compressor's largest input per insert slot
+        std::array<float, 6> masterCompressorIn {};           // and per master slot
+    };
+
+    /** The scope's stage codes (LiveTap::askScope): a layer's G1 .. I6 at layer x 16 + 0 .. 12, the master's F1 .. F6 at
+        32 + 0 .. 5, the main output at 48. */
+    inline constexpr int liveScopeMaster = 32;
+    inline constexpr int liveScopeOutput = 48;
+    inline constexpr int liveScopeColumns = 192; // the scope box's inner width, a column a pixel
+
+    /**
+        The scope (CoolSynth's WP32): two cycles of one stage, synced to the newest voice's pitch, as 192 columns of the
+        smallest and largest sample in each slice. New with the traces, 60 times a second; the previous picture is kept
+        until two cycles of a new voice or stage are written.
+    */
+    struct LiveScope
+    {
+        std::int32_t stage = -1; // the stage code shown
+        std::int32_t note = -1;  // the newest voice's key, -1 with none
+        float hz = 0.0f;         // what the window is synced to; 0 free-running (the newest 10 ms)
+        float peak = 0.0f;       // the window's largest magnitude, in the stage's units
+        std::int32_t who = 0;    // 0 nothing playing, 1 the newest voice, 2 all voices (a bus)
+        std::array<std::int8_t, 2 * liveScopeColumns> minMax {}; // per column its smallest, then its largest: -127..127 of max(peak, 0.001)
+    };
+
+    /**
+        The arp as it plays (CoolSynth's WP30, D504), per layer: read from the arp's own count, nothing added to its work.
+    */
+    inline constexpr int liveArpNotes = 64;
+    struct LiveArp
+    {
+        std::int32_t on = 0;          // the layer's arp is on
+        std::int32_t steps = 0;       // steps played since the arp last started (the walk's count; the first step is 1)
+        std::int32_t length = 0;      // the walk's cycle, in steps, over the notes held now; 0 with none
+        std::int32_t euclidStep = -1; // the Euclidean rhythm's slot just played, -1 when the rhythm is straight
+        std::int32_t noteCount = 0;
+        std::array<std::int8_t, liveArpNotes> notes {}; // held or latched, in the order played
+    };
+
     struct LiveFrame
     {
         std::array<LiveLayer, 2> layers {};
@@ -87,13 +139,28 @@ namespace coolsynth::synth::v3
         float outputPeakLeft = 0.0f, outputPeakRight = 0.0f;
         std::int32_t outputClipped = 0;
         std::array<LiveTrace, 6> masterTraces {}; // WP10: each master effect's waveform, both layers' lowest note
+        // Appended (WP32, then D504): every field above keeps its place.
+        LiveMeters meters {};
+        LiveScope scope {};
+        std::array<LiveArp, 2> arps {};
     };
 
     static_assert(std::is_trivially_copyable_v<LiveFrame>, "the record is copied word by word");
     static_assert(sizeof(LiveFrame) % sizeof(std::uint32_t) == 0, "the record is whole words");
     // 2076 bytes before WP10; its envelopes' progress, the global envelope's stage, the Amp's level and pan and the 32
-    // traces add 4280.
-    static_assert(sizeof(LiveTrace) == 132 && sizeof(LiveFrame) == 6356, "the record's size, as the docs give it");
+    // traces add 4280; WP32's meters 224 and scope 404, D504's two arps 2 x 84.
+    static_assert(sizeof(LiveTrace) == 132 && sizeof(LiveMeters) == 224 && sizeof(LiveScope) == 404 && sizeof(LiveArp) == 84,
+                  "the blocks' sizes, as the docs give them");
+    static_assert(sizeof(LiveFrame) == 7152, "the record's size, as the docs give it");
+    // Every field before WP32 where it was (6356 bytes), the new blocks after it.
+    static_assert(offsetof(LiveFrame, layers) == 0 && offsetof(LiveFrame, master) == 2 * sizeof(LiveLayer)
+                      && offsetof(LiveFrame, peakLeft) == 2 * sizeof(LiveLayer) + 288 && offsetof(LiveFrame, peakRight) == offsetof(LiveFrame, peakLeft) + 4
+                      && offsetof(LiveFrame, outputPeakLeft) == offsetof(LiveFrame, peakLeft) + 8
+                      && offsetof(LiveFrame, outputPeakRight) == offsetof(LiveFrame, peakLeft) + 12
+                      && offsetof(LiveFrame, outputClipped) == offsetof(LiveFrame, peakLeft) + 16
+                      && offsetof(LiveFrame, masterTraces) == offsetof(LiveFrame, peakLeft) + 20
+                      && offsetof(LiveFrame, meters) == 6356 && offsetof(LiveFrame, scope) == 6580 && offsetof(LiveFrame, arps) == 6984,
+                  "the old fields keep their offsets");
 
     class LiveTap final
     {
@@ -125,12 +192,40 @@ namespace coolsynth::synth::v3
                 store(0, wordCount);
             else
             {
+                // the scope is new with the traces (WP32), so it is left as they are
                 store(0, layerTraces[0]);
                 store(layerTraces[0] + layerTraceWords, layerTraces[1]);
                 store(layerTraces[1] + layerTraceWords, masterTraceWord);
-                store(masterTraceWord + masterTraceWords, wordCount);
+                store(masterTraceWord + masterTraceWords, scopeWord);
+                store(scopeWord + scopeWords, wordCount);
             }
             sequence.store(before + 2, std::memory_order_release);
+        }
+
+        /** The screen: the stage to scope (WP32), a code of LiveScope's, or -1 for the newest voice after its Amp in
+            `layerInView`; the layer in view (in bits 8 and up) is also the one a bus stage syncs to. The engine reads it
+            once a block. */
+        void askScope(int code, int layerInView = 0) noexcept
+        {
+            scopeAsk.store((code < 0 ? 0xFF : (code & 0xFF)) | ((layerInView & 1) << 8), std::memory_order_relaxed);
+        }
+        /** The engine: the layer in view, 0 or 1. */
+        [[nodiscard]] int scopeLayer() const noexcept
+        {
+            return ((scopeAsk.load(std::memory_order_relaxed) >> 8) & 0xFF) == 1 ? 1 : 0;
+        }
+        /** The engine: the code asked, with -1 resolved to the layer in view's Amp. */
+        [[nodiscard]] int scopeAsked() const noexcept
+        {
+            const auto asked = scopeAsk.load(std::memory_order_relaxed);
+            const int code = asked & 0xFF;
+            return code == 0xFF ? (((asked >> 8) & 0xFF) == 1 ? 16 : 0) + liveTraceAmp : code;
+        }
+        /** The engine, at a block's start: the panel has taken the last record, so the meters held for it start again
+            (WP32). A lost race keeps a peak one read longer. */
+        [[nodiscard]] bool taken() const noexcept
+        {
+            return takenSequence.load(std::memory_order_acquire) == sequence.load(std::memory_order_relaxed);
         }
 
         /** The screen: copies the newest record. False when nothing new was published since the last read, or after
@@ -151,6 +246,7 @@ namespace coolsynth::synth::v3
                     continue;
                 std::memcpy(&into, scratch.data(), sizeof(LiveFrame));
                 lastRead = before;
+                takenSequence.store(before, std::memory_order_release);
                 return true;
             }
             return false;
@@ -169,12 +265,18 @@ namespace coolsynth::synth::v3
             (offsetof(LiveFrame, layers) + sizeof(LiveLayer) + offsetof(LiveLayer, traces)) / sizeof(std::uint32_t)
         };
         static constexpr std::size_t masterTraceWord = offsetof(LiveFrame, masterTraces) / sizeof(std::uint32_t);
+        static constexpr std::size_t scopeWord = offsetof(LiveFrame, scope) / sizeof(std::uint32_t);
+        static constexpr std::size_t scopeWords = sizeof(LiveScope) / sizeof(std::uint32_t);
         static_assert(layerTraces[0] + layerTraceWords <= layerTraces[1] && layerTraces[1] + layerTraceWords <= masterTraceWord
-                      && masterTraceWord + masterTraceWords <= wordCount && offsetof(LiveLayer, traces) % sizeof(std::uint32_t) == 0,
-                      "the traces in order, on whole words");
-        static_assert(std::atomic<std::uint64_t>::is_always_lock_free && std::atomic<std::uint32_t>::is_always_lock_free);
+                      && masterTraceWord + masterTraceWords <= scopeWord && scopeWord + scopeWords <= wordCount
+                      && offsetof(LiveLayer, traces) % sizeof(std::uint32_t) == 0 && offsetof(LiveFrame, scope) % sizeof(std::uint32_t) == 0,
+                      "the traces and the scope in order, on whole words");
+        static_assert(std::atomic<std::uint64_t>::is_always_lock_free && std::atomic<std::uint32_t>::is_always_lock_free
+                      && std::atomic<std::int32_t>::is_always_lock_free);
 
         std::atomic<bool> wantedFlag { false };
+        std::atomic<std::int32_t> scopeAsk { -1 };          // the panel's, see askScope
+        std::atomic<std::uint64_t> takenSequence { 0 };     // the sequence of the last record read
         std::atomic<std::uint64_t> sequence { 0 };
         std::array<std::atomic<std::uint32_t>, wordCount> words {};
         // The reader's own: the last counter it took a record at, and the copy it checks before handing it over.

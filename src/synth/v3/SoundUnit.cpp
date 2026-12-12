@@ -140,12 +140,14 @@ namespace coolsynth::synth::v3
                     ring.prepare(hostRate);
             for (auto& ring : masterTraces)
                 ring.prepare(hostRate);
+            scopeRing.prepare(hostRate);
         }
         tracesRunning = false;
         work.setSize(2, block, false, true, true);
         for (auto& buffer : partBuffers)
             buffer.setSize(2, block, false, true, true);
         dryBus.setSize(2, block, false, true, true);
+        scopeBus.assign(static_cast<std::size_t>(block), 0.0f);
         masterGain.reset(sampleRate, masterGainRampSeconds);
         glideSamples = static_cast<int>(std::lround(effectValueGlideSeconds * hostRate));
         for (auto& ramps : mixRamps)
@@ -406,6 +408,28 @@ namespace coolsynth::synth::v3
         liveFilled = live != nullptr;
         if (live != nullptr)
             liveFrame = {};
+        // The meters and the scope (WP32): the held meters start again once the panel took the last record, and when live
+        // turns on; the compressors keep their input while live; the scope's stage is read once a block.
+        int scopeCode = -1;
+        if (live != nullptr)
+        {
+            if (! tracesRunning || liveTap->taken())
+                heldMeters = {};
+            if (! tracesRunning)
+                setMetering(true);
+            scopeCode = liveTap->scopeAsked();
+            scopeLayerShown = liveTap->scopeLayer();
+            if (scopeCode != scopeShown || ! tracesRunning)
+            {
+                scopeRing.restart();
+                scopeShown = scopeCode;
+            }
+        }
+        else if (tracesRunning)
+            setMetering(false);
+        // A voice stage (a layer's G1 .. P3 or its Amp) is fed by that layer's newest voice; the others by the buses.
+        const int scopeVoiceLayer = scopeCode >= 0 && scopeCode < liveScopeMaster && scopeCode % 16 <= liveTraceAmp ? scopeCode / 16 : -1;
+
         // The effects' traces (WP10) start again after a block that kept none.
         if (live != nullptr && ! tracesRunning)
         {
@@ -469,6 +493,13 @@ namespace coolsynth::synth::v3
 
             const StageClock stageClock { slowest, p == 0 ? 1 : 2 };
             const bool tapped = p == 0 && separate != 0u;
+            if (live != nullptr)
+            {
+                const bool scoped = static_cast<int>(p) == scopeVoiceLayer;
+                if (scoped)
+                    std::fill_n(scopeBus.data(), n, 0.0f);
+                part.setScope(scoped ? scopeBus.data() : nullptr, scoped ? scopeCode % 16 : -1);
+            }
             part.render(partBuffers[p].getWritePointer(0), partBuffers[p].getWritePointer(1), n,
                         std::span<const EngineMidiEvent>(partEvents[p].data(), static_cast<std::size_t>(partEventCount[p])), patch, transport,
                         tapped ? tapOut : nullptr, live != nullptr);
@@ -484,6 +515,22 @@ namespace coolsynth::synth::v3
             soundOff = part.consumeSoundOff() || soundOff;
             phraseStart = part.consumePhraseStart() || phraseStart;
             rendered[p] = true;
+            if (live != nullptr)
+            {
+                // The voice stages (any one voice, before its Amp) and the Amp: the layer's bus after the headroom.
+                auto& stages = heldMeters.layerStage[p];
+                part.takeStagePeaks(stages.data());
+                auto& amp = stages[static_cast<std::size_t>(liveTraceAmp)];
+                amp = std::max({ amp, livePeakOf(partBuffers[p].getReadPointer(0), partBuffers[p].getReadPointer(1), n) });
+                if (static_cast<int>(p) == scopeVoiceLayer)
+                {
+                    const int from = part.scopeRestart(); // a newer voice: the scope starts again from its first sample
+                    if (from >= 0)
+                        scopeRing.restart();
+                    const int at = std::clamp(from, 0, n);
+                    scopeRing.push(scopeBus.data() + at, n - at, Part::voiceHeadroom);
+                }
+            }
         }
         if (live != nullptr)
             for (std::size_t p = 0; p < held; ++p)
@@ -603,6 +650,22 @@ namespace coolsynth::synth::v3
                 }
                 if (live != nullptr)
                     pushTrace(insertTraces[p][slot], settings.inserts[p][slot].type != insertType::off, partAudio, n);
+                if (live != nullptr)
+                {
+                    // The insert's output and its compressor's input (WP32); a slot switched off reads 0.
+                    const float compressed = inserts[p][slot].takeCompressorPeak();
+                    if (settings.inserts[p][slot].type != insertType::off)
+                    {
+                        const float* il = partAudio.getReadPointer(0);
+                        const float* ir = partAudio.getReadPointer(1);
+                        auto& stage = heldMeters.layerStage[p][static_cast<std::size_t>(liveTraceInsert(static_cast<int>(slot)))];
+                        stage = std::max({ stage, livePeakOf(il, ir, n) });
+                        auto& in = heldMeters.compressorIn[p][slot];
+                        in = std::max(in, compressed);
+                        if (scopeCode == static_cast<int>(p) * 16 + liveTraceInsert(static_cast<int>(slot)))
+                            scopeRing.pushMean(il, ir, n);
+                    }
+                }
             }
 
             const float* pl = partAudio.getReadPointer(0);
@@ -660,6 +723,32 @@ namespace coolsynth::synth::v3
                     const float wl = copy.wetLeft.getNextValue(), wr = copy.wetRight.getNextValue();
                     const float dl = copy.dryLeft.getNextValue(), dr = copy.dryRight.getNextValue();
                     tap[i] *= 0.5f * ((wl + dl) + (wr + dr));
+                }
+            }
+
+            // The layer's fader meter (WP32): after its level, pan and effects share, wet and dry together, from a copy of
+            // the ramps as they stand, as the taps above.
+            if (live != nullptr)
+            {
+                auto& fader = heldMeters.layerFader[p];
+                const bool moving = ramps.wetLeft.isSmoothing() || ramps.wetRight.isSmoothing() || ramps.dryLeft.isSmoothing()
+                                    || ramps.dryRight.isSmoothing();
+                if (! moving)
+                {
+                    // gains that hold: the peak times them (a vector search, WP32's cost)
+                    fader[0] = std::max(fader[0], livePeakOf(pl, pl, n) * std::abs(ramps.wetLeft.getCurrentValue() + ramps.dryLeft.getCurrentValue()));
+                    fader[1] = std::max(fader[1], livePeakOf(pr, pr, n) * std::abs(ramps.wetRight.getCurrentValue() + ramps.dryRight.getCurrentValue()));
+                }
+                else
+                {
+                    auto copy = ramps;
+                    for (int i = 0; i < n; ++i)
+                    {
+                        const float gl = copy.wetLeft.getNextValue() + copy.dryLeft.getNextValue();
+                        const float gr = copy.wetRight.getNextValue() + copy.dryRight.getNextValue();
+                        fader[0] = std::max(fader[0], std::abs(pl[i] * gl));
+                        fader[1] = std::max(fader[1], std::abs(pr[i] * gr));
+                    }
                 }
             }
 
@@ -721,8 +810,27 @@ namespace coolsynth::synth::v3
             }
             if (live != nullptr)
                 pushTrace(masterTraces[slot], settings.master[slot].type != insertType::off, stereo, n);
+            if (live != nullptr)
+            {
+                // The master bus after the slot, and its compressor's input (WP32); a slot switched off reads 0.
+                const float compressed = (*masterSlots)[slot].takeCompressorPeak();
+                if (settings.master[slot].type != insertType::off)
+                {
+                    auto& stage = heldMeters.masterStage[slot];
+                    stage = std::max({ stage, livePeakOf(l, r, n) });
+                    heldMeters.masterCompressorIn[slot] = std::max(heldMeters.masterCompressorIn[slot], compressed);
+                    if (scopeCode == liveScopeMaster + static_cast<int>(slot))
+                        scopeRing.pushMean(l, r, n);
+                }
+            }
         }
         spaceGlide.skip(n);
+        // The Effects fader's meter (WP32): the master effects' bus after F6, before the dry part joins.
+        if (live != nullptr)
+        {
+            heldMeters.effects[0] = std::max(heldMeters.effects[0], livePeakOf(l, l, n));
+            heldMeters.effects[1] = std::max(heldMeters.effects[1], livePeakOf(r, r, n));
+        }
 
         // The traces (WP10), 60 times a second: a layer's own over its lowest note, the master's over both layers'; an
         // empty slot's, and a layer's that did not play, zero. They go into the record only then; the tap keeps the
@@ -823,5 +931,74 @@ namespace coolsynth::synth::v3
             sumRight[i] += b * fade;
         }
         peak = blockPeak;
+
+        if (live != nullptr)
+        {
+            // The meters as held (WP32) and the arps as they play (D504).
+            live->meters = heldMeters;
+            for (std::size_t p = 0; p < held; ++p)
+                parts[p]->fillLiveArp(live->arps[p], n, rendered[p] ? resolved[p] : settings.parts[p]);
+            // What the scope syncs to and shows: a voice stage its layer's newest voice; a bus the newest voice's Amp
+            // pitch in the layer in view (an insert's own layer), else the other's.
+            const auto newestIn = [&](int layer, int stage, int& note) -> float
+            {
+                note = -1;
+                if (layer < 0 || layer >= partsHeld)
+                    return 0.0f;
+                const auto p = static_cast<std::size_t>(layer);
+                note = parts[p]->newestNote();
+                return note >= 0 ? parts[p]->newestHz(stage, rendered[p] ? resolved[p] : settings.parts[p]) : 0.0f;
+            };
+            if (scopeVoiceLayer >= 0)
+            {
+                scopeHzNow = newestIn(scopeVoiceLayer, scopeCode % 16, scopeNoteNow);
+                scopeWhoNow = scopeNoteNow >= 0 ? 1 : 0;
+            }
+            else
+            {
+                const int first = scopeCode >= 0 && scopeCode < liveScopeMaster ? scopeCode / 16 : scopeLayerShown;
+                scopeHzNow = newestIn(first, liveTraceAmp, scopeNoteNow);
+                if (scopeNoteNow < 0)
+                    scopeHzNow = newestIn(1 - first, liveTraceAmp, scopeNoteNow);
+                scopeWhoNow = 2;
+            }
+        }
+    }
+
+    void SoundUnit::setMetering(bool on) noexcept
+    {
+        for (auto& slots : inserts)
+            for (auto& slot : slots)
+                slot.setMetering(on);
+        for (auto& slot : *masterSlots)
+            slot.setMetering(on);
+    }
+
+    void SoundUnit::finishLive(const float* outLeft, const float* outRight, int n) noexcept
+    {
+        if (! liveFilled)
+            return;
+        if (scopeShown == liveScopeOutput)
+            scopeRing.pushMean(outLeft, outRight, n);
+        if (! liveTracesNew)
+            return;
+        // A voice stage with no voice: nothing playing. Otherwise the newest window once two cycles are written since
+        // the voice or the stage changed; until then the picture before.
+        if (scopeWhoNow == 1 || scopeWhoNow == 2 || scopeShown < 0)
+        {
+            if (scopeRing.ready(scopeHzNow))
+            {
+                scopeRing.snapshot(scopeHzNow, scopeHeld);
+                scopeHeld.stage = scopeShown;
+                scopeHeld.note = scopeNoteNow;
+                scopeHeld.who = scopeWhoNow == 2 && scopeNoteNow < 0 && scopeHeld.peak <= 0.0f ? 0 : scopeWhoNow;
+            }
+        }
+        else
+        {
+            scopeHeld = {};
+            scopeHeld.stage = scopeShown;
+        }
+        liveFrame.scope = scopeHeld;
     }
 }

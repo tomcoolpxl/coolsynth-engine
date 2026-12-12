@@ -158,4 +158,146 @@ namespace coolsynth::synth::v3
         std::uint64_t crossingCount = 0;
         float last = 0.0f;
     };
+
+    /*
+        The scope (CoolSynth's WP32): one stage's recent output, mono at the host's rate, and a window of two cycles of
+        the pitch it is synced to, as 192 columns of each slice's smallest and largest sample. The trigger is locked to the
+        period: each window starts a whole number of periods after the last, moved to the nearest rising zero crossing
+        within a quarter period, so a vibrato or a glide moves the window with the pitch and a noisy crossing cannot make
+        it jump. Unpitched (hz 0) it shows the newest 10 ms. Sized in prepare; the audio thread never allocates.
+    */
+    class ScopeRing final
+    {
+    public:
+        static constexpr double keptSeconds = 0.25; // two cycles down to 8 Hz, with room to look back
+        static constexpr double freeSeconds = 0.01;
+
+        /** Message thread. */
+        void prepare(double hostRate)
+        {
+            rate = hostRate;
+            std::size_t size = 1;
+            while (static_cast<double>(size) < keptSeconds * hostRate)
+                size <<= 1;
+            samples.assign(size, 0.0f);
+            mask = size - 1;
+            restart();
+        }
+
+        /** A new voice or stage: what is held is forgotten, and no window is ready until two cycles are written. */
+        void restart() noexcept
+        {
+            since = 0;
+            lastStart = -1;
+        }
+
+        void push(const float* x, int n, float gain) noexcept
+        {
+            for (int i = 0; i < n; ++i)
+                samples[static_cast<std::size_t>(written++) & mask] = x[i] * gain;
+            since += static_cast<std::uint64_t>(n);
+        }
+        void pushMean(const float* left, const float* right, int n) noexcept
+        {
+            for (int i = 0; i < n; ++i)
+                samples[static_cast<std::size_t>(written++) & mask] = 0.5f * (left[i] + right[i]);
+            since += static_cast<std::uint64_t>(n);
+        }
+
+        /** The window's length in samples: two cycles of `hz`, or 10 ms free-running. */
+        [[nodiscard]] std::int64_t windowFor(float hz) const noexcept
+        {
+            const double most = static_cast<double>(samples.size()) * 0.5;
+            const double w = hz > 0.0f ? 2.0 * rate / static_cast<double>(hz) : freeSeconds * rate;
+            return static_cast<std::int64_t>(std::clamp(w, static_cast<double>(liveScopeColumns), most));
+        }
+        /** A whole window written since the last restart. */
+        [[nodiscard]] bool ready(float hz) const noexcept
+        {
+            return ! samples.empty() && static_cast<std::int64_t>(since) >= windowFor(hz);
+        }
+
+        /** The newest window into `out` (its hz, peak and columns; the caller sets the rest). */
+        void snapshot(float hz, LiveScope& out) noexcept
+        {
+            out.hz = hz;
+            out.peak = 0.0f;
+            out.minMax.fill(0);
+            if (samples.empty())
+                return;
+            const auto end = static_cast<std::int64_t>(written);
+            const std::int64_t w = windowFor(hz);
+            const std::int64_t newest = end - w; // the latest start that fits
+            const std::int64_t oldest = end - std::min<std::int64_t>(static_cast<std::int64_t>(samples.size()), static_cast<std::int64_t>(since));
+            std::int64_t start = newest;
+            if (hz > 0.0f)
+            {
+                const double period = rate / static_cast<double>(hz);
+                const auto at = [this](std::int64_t i) { return samples[static_cast<std::size_t>(i) & mask]; };
+                const auto rising = [&](std::int64_t i) { return i - 1 >= oldest && at(i - 1) < 0.0f && at(i) >= 0.0f; };
+                double aim = static_cast<double>(newest);
+                double reach = period; // with no start before: the latest crossing in the last period
+                if (lastStart >= oldest && lastStart <= newest)
+                {
+                    aim = static_cast<double>(lastStart) + std::floor((static_cast<double>(newest - lastStart)) / period) * period;
+                    reach = period * 0.25;
+                }
+                const auto span = static_cast<std::int64_t>(std::ceil(reach));
+                const auto nearest = [&](std::int64_t centre)
+                {
+                    for (std::int64_t d = 0; d <= span; ++d)
+                    {
+                        // the nearest first; with no start before, only back from the newest
+                        if (centre - d >= oldest + 1 && centre - d <= newest && rising(centre - d))
+                            return centre - d;
+                        if (lastStart >= 0 && d > 0 && centre + d >= oldest + 1 && centre + d <= newest && rising(centre + d))
+                            return centre + d;
+                    }
+                    return std::int64_t { -1 };
+                };
+                // The aim, or a period before it: a crossing just after the aim may lie past the newest start that fits
+                // (a rising pitch's crossings come a little later than the period now predicts).
+                const auto centre = static_cast<std::int64_t>(std::llround(aim));
+                std::int64_t best = nearest(centre);
+                if (best < 0 && lastStart >= 0)
+                    best = nearest(static_cast<std::int64_t>(std::llround(aim - period)));
+                start = best >= 0 ? best : std::clamp(centre, oldest, newest);
+                lastStart = start;
+            }
+            else
+                lastStart = -1;
+            start = std::max(start, oldest);
+
+            float peak = 0.0f;
+            for (std::int64_t i = start; i < start + w && i < end; ++i)
+                peak = std::max(peak, std::abs(samples[static_cast<std::size_t>(i) & mask]));
+            out.peak = peak;
+            const float scale = 127.0f / std::max(peak, 0.001f);
+            for (int c = 0; c < liveScopeColumns; ++c)
+            {
+                const std::int64_t from = start + w * c / liveScopeColumns;
+                const std::int64_t to = std::max(from + 1, start + w * (c + 1) / liveScopeColumns);
+                float lo = 0.0f, hi = 0.0f;
+                bool first = true;
+                for (std::int64_t i = from; i < to && i < end; ++i)
+                {
+                    const float v = samples[static_cast<std::size_t>(i) & mask];
+                    lo = first ? v : std::min(lo, v);
+                    hi = first ? v : std::max(hi, v);
+                    first = false;
+                }
+                const auto byte = [scale](float v) { return static_cast<std::int8_t>(std::clamp(std::lround(v * scale), -127L, 127L)); };
+                out.minMax[static_cast<std::size_t>(2 * c)] = byte(lo);
+                out.minMax[static_cast<std::size_t>(2 * c + 1)] = byte(hi);
+            }
+        }
+
+    private:
+        std::vector<float> samples;
+        std::size_t mask = 0;
+        double rate = 48000.0;
+        std::uint64_t written = 0; // every sample ever pushed: the windows' starts count in it
+        std::uint64_t since = 0;   // pushed since the last restart
+        std::int64_t lastStart = -1;
+    };
 }

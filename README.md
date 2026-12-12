@@ -52,7 +52,11 @@ ctest --test-dir coolsynth-engine/build -C Debug --output-on-failure
   effects' values after Space.
   - Since CoolSynth's WP10 it also carries each block's waveform for the glass (`LiveTrace.h`: two cycles of the lowest
     note from a rising zero crossing, every voice summed, 128 points, 60 snapshots a second), how far each envelope is
-    through its stage, the global envelope's stage, and the Amp's level and pan in use. 6356 bytes a record.
+    through its stage, the global envelope's stage, and the Amp's level and pan in use.
+  - Since CoolSynth's WP32, at its end: every stage's peak held until the panel takes the record (the voices' stages
+    before the Amp, the buses after each effect, the layer faders, the effects bus, the compressors' input), the scope
+    (`ScopeRing` in `LiveTrace.h`: two cycles of the newest voice or a bus, period-locked, 192 min/max columns, the stage
+    asked through `LiveTap::askScope`), and each layer's arp as it plays (D504). 7152 bytes a record.
 - A slot's switch (`on` in `GeneratorSettings`, `ProcessorSettings`, `InsertSettings`): off, the slot plays as the
   Off type through its type crossfade, so a source is silent and a filter or effect is passed by, without a click.
 - The arpeggiator takes each key's sample in its block: no step plays a key before it, and on its own clock the

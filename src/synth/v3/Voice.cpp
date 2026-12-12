@@ -805,7 +805,10 @@ namespace coolsynth::synth::v3
         const int traceAt = (offset + traceFirst) / traceStride; // the host sample of the first
         std::array<float, maxSubBlock> traceGains;
         float* const traceGain = traceGains.data(); // indexed per sample: a plain pointer (D423)
-        if (traces != nullptr)
+        // The meters and the scope (WP32), read beside the sound only: null unless live.
+        float* const stagePeaks = globals.stagePeaks;
+        float* const scope = globals.scope != nullptr ? globals.scope + traceAt : nullptr;
+        if (traces != nullptr || scope != nullptr)
             for (int s = traceFirst; s < n; s += traceStride)
                 traceGain[s] = 0.5f * gainAt(s);
 
@@ -879,6 +882,19 @@ namespace coolsynth::synth::v3
                 for (int s = traceFirst; s < n; s += traceStride)
                     *trace++ += (gl[s] + gr[s]) * (start + step * static_cast<float>(s + 1)) * traceGain[s];
             }
+            if (stagePeaks != nullptr && gs.type != generatorType::off)
+            {
+                // what the sum above added: the generator's peak at the larger end of its level ramp, exact while the
+                // level holds (a vector search, WP32's cost)
+                const float levelMost = std::max(std::abs(start + step), std::abs(start + step * static_cast<float>(n)));
+                stagePeaks[i] = std::max(stagePeaks[i], livePeakOf(gl, gr, n) * levelMost);
+            }
+            if (scope != nullptr && globals.scopeStage == static_cast<int>(i) && gs.type != generatorType::off)
+            {
+                float* out = scope;
+                for (int s = traceFirst; s < n; s += traceStride)
+                    *out++ += (gl[s] + gr[s]) * (start + step * static_cast<float>(s + 1)) * traceGain[s];
+            }
             // Each tap at the same level, sample for sample.
             for (int l = 0; taps != nullptr && l < lightCount; ++l)
             {
@@ -912,6 +928,22 @@ namespace coolsynth::synth::v3
                 for (int s = traceFirst; s < n; s += traceStride)
                     *trace++ += (mixL[s] + mixR[s]) * traceGain[s];
             }
+            const auto stage = generators.size() + j;
+            if (stagePeaks != nullptr && ps.type != processorType::off)
+                stagePeaks[stage] = std::max(stagePeaks[stage], livePeakOf(mixL, mixR, n));
+            if (scope != nullptr && globals.scopeStage == static_cast<int>(stage) && ps.type != processorType::off)
+            {
+                float* out = scope;
+                for (int s = traceFirst; s < n; s += traceStride)
+                    *out++ += (mixL[s] + mixR[s]) * traceGain[s];
+            }
+        }
+        // The scope on the voice after its Amp: its output as it goes into the part's bus.
+        if (scope != nullptr && globals.scopeStage == liveTraceAmp)
+        {
+            float* out = scope;
+            for (int s = traceFirst; s < n; s += traceStride)
+                *out++ += (mixL[s] + mixR[s]) * traceGain[s];
         }
 
         float peak = 0.0f; // this voice's own output, for ending a released one early (TODO 10)
@@ -938,6 +970,30 @@ namespace coolsynth::synth::v3
             }
         }
         lastSubBlockPeak = peak;
+    }
+
+    float Voice::scopeHz(int stage, const VoiceSettings& settings) const noexcept
+    {
+        const auto pitched = [](int type)
+        {
+            return type != generatorType::off && type != generatorType::noise && type != generatorType::kick
+                   && type != generatorType::drums808 && type != generatorType::metal808 && type != generatorType::snareClap808;
+        };
+        const float centre = std::pow(2.0f, -note.detuneCents / 1200.0f);
+        if (stage >= 0 && stage < static_cast<int>(generators.size()))
+        {
+            const auto& gs = settings.generators[static_cast<std::size_t>(stage)];
+            return pitched(gs.type) ? cellGenerators[static_cast<std::size_t>(stage)].frequencyHz * centre : 0.0f;
+        }
+        float lowest = 0.0f;
+        for (std::size_t i = 0; i < generators.size(); ++i)
+        {
+            const auto& gs = settings.generators[i];
+            const float hz = cellGenerators[i].frequencyHz;
+            if (gs.on && gs.keyTrack && pitched(gs.type) && cellGenerators[i].level > 0.0f && hz > 0.0f && (lowest == 0.0f || hz < lowest))
+                lowest = hz;
+        }
+        return lowest * centre;
     }
 
     void Voice::fillLive(LiveLayer& into) const noexcept

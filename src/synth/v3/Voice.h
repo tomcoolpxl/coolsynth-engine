@@ -7,7 +7,13 @@
 #include <variant>
 #include <vector>
 
+#include <cmath>
 #include <memory>
+#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__)
+    #include <emmintrin.h>
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
+    #include <arm_neon.h>
+#endif
 
 #include "ChipGenerator.h"
 #include "CircuitWatch.h"
@@ -216,8 +222,46 @@ namespace coolsynth::synth::v3
         // traceStride-th voice sample (the oversampling); null for none.
         float* const* traces = nullptr;
         int traceStride = 1;
+        // While live (CoolSynth's WP32), null otherwise: each voice keeps here its largest sample after each generator
+        // (at its level) and each processor, either side, before its Amp, in the voice's units: G1 G2 G3 P1 P2 P3.
+        float* stagePeaks = nullptr;
+        // Only for the newest voice, while the scope wants one of its stages: the scope's bus at the host's rate from the
+        // render call's start, as the traces (as heard, the two sides' mean), and the stage, 0 .. 5 a slot, 6 the Amp.
+        float* scope = nullptr;
+        int scopeStage = -1;
     };
     inline constexpr int voiceTraceBuses = 6; // G1 G2 G3 P1 P2 P3
+
+    /** The largest magnitude of `n` samples of two channels (the meters, WP32): one inline pass, four at a time on x64
+        and Arm, as the meters run on every voice's every stage. */
+    [[nodiscard]] inline float livePeakOf(const float* a, const float* b, int n) noexcept
+    {
+        int i = 0;
+        float most = 0.0f;
+#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__)
+        const __m128 magnitude = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+        __m128 m = _mm_setzero_ps();
+        for (; i + 4 <= n; i += 4)
+        {
+            m = _mm_max_ps(m, _mm_and_ps(_mm_loadu_ps(a + i), magnitude));
+            m = _mm_max_ps(m, _mm_and_ps(_mm_loadu_ps(b + i), magnitude));
+        }
+        alignas(16) float lanes[4];
+        _mm_store_ps(lanes, m);
+        most = std::max(std::max(lanes[0], lanes[1]), std::max(lanes[2], lanes[3]));
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
+        float32x4_t m = vdupq_n_f32(0.0f);
+        for (; i + 4 <= n; i += 4)
+        {
+            m = vmaxq_f32(m, vabsq_f32(vld1q_f32(a + i)));
+            m = vmaxq_f32(m, vabsq_f32(vld1q_f32(b + i)));
+        }
+        most = vmaxvq_f32(m);
+#endif
+        for (; i < n; ++i)
+            most = std::max(most, std::max(std::abs(a[i]), std::abs(b[i])));
+        return most;
+    }
 
     /** The live tap's copy of what a module is given. */
     inline void keepLiveSlot(LiveSlot& into, const SlotParams& params) noexcept
@@ -316,6 +360,10 @@ namespace coolsynth::synth::v3
         [[nodiscard]] bool isReleased() const noexcept { return released; }
         [[nodiscard]] bool isStealing() const noexcept { return stealRemaining > 0; }
         [[nodiscard]] int currentNote() const noexcept { return pending ? pendingNote.note : note.note; }
+        /** What the scope syncs to on this voice (CoolSynth's WP32), from its last cell: a generator stage (0 .. 2) its
+            own frequency, a processor or the Amp (3 .. 6) the lowest of its generators that are on, heard, key-tracked
+            and pitched; a unison voice's own detune taken off, so a stack syncs to its centre. 0: run free. */
+        [[nodiscard]] float scopeHz(int stage, const VoiceSettings& settings) const noexcept;
         [[nodiscard]] float ampLevel() const noexcept { return envelopes[0].getValue(); }
         /** The live tap (LiveTap.h): this voice's sources, its slots as given in its last sub-block (kept while
             VoiceGlobals::live is on), its own offsets, its envelopes and its LFOs. */

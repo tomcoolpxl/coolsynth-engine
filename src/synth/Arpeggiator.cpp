@@ -765,6 +765,56 @@ namespace coolsynth::synth
         return workingSetSize;
     }
 
+    Arpeggiator::LiveView Arpeggiator::liveView(int blockSamples, double sampleRate) const noexcept
+    {
+        LiveView view;
+        view.steps = melodicStepIndex;
+
+        // The notes as played: the latched line while latch holds one, else the keys held.
+        const bool latched = currentParameters.latch && latchedNoteCount > 0;
+        const HeldEntry* set = latched ? latchedNotes.data() : heldNotes.data();
+        const int size = latched ? latchedNoteCount : heldNoteCount;
+        std::array<HeldEntry, maxArpLatchedNotes> asPlayed {};
+        for (int i = 0; i < size; ++i)
+            asPlayed[static_cast<size_t>(i)] = set[static_cast<size_t>(i)];
+        std::sort(asPlayed.data(), asPlayed.data() + size, [](const HeldEntry& a, const HeldEntry& b) noexcept { return a.order < b.order; });
+        view.noteCount = size;
+        for (int i = 0; i < size; ++i)
+            view.notes[static_cast<size_t>(i)] = asPlayed[static_cast<size_t>(i)].noteNumber;
+
+        // The walk's cycle, as the pattern walks melodicStepIndex (pickNextPatternNote).
+        std::array<HeldEntry, maxArpLatchedNotes> ordered {};
+        const int n = buildOrderedWorkingSet(ordered);
+        const int octaves = juce::jlimit(1, 3, currentParameters.octaveRange);
+        const int total = n * octaves;
+        using Pattern = coolsynth::parameters::ArpPatternChoice;
+        if (n > 0)
+            switch (currentParameters.pattern)
+            {
+                case Pattern::upDown:     view.cycle = total > 1 ? 2 * total - 2 : 1; break;
+                case Pattern::chord:      view.cycle = octaves; break;
+                case Pattern::random:     view.cycle = 1; break;
+                case Pattern::randomWalk: view.cycle = juce::jmax(1, total - 1); break;
+                default:                  view.cycle = total; break;
+            }
+
+        if (currentParameters.rhythm == coolsynth::parameters::ArpRhythmChoice::euclidean && euclideanStepCount > 0)
+        {
+            if (useHostSync(currentTransport))
+            {
+                const double beats = currentTransport.hostPpqAtBlockStart
+                    + static_cast<double>(blockSamples) / juce::jmax(1.0, sampleRate) * currentTransport.hostBpm / 60.0;
+                const int stepsPerBeat = computeStepsPerBeat();
+                const auto step = static_cast<long long>(std::floor(beats * stepsPerBeat - 1.0e-9));
+                const int slotsPerBar = juce::jmax(1, stepsPerBeat * stepsPerBar);
+                view.euclidSlot = static_cast<int>(((step % slotsPerBar) + slotsPerBar) % slotsPerBar) % euclideanStepCount;
+            }
+            else if (melodicStepIndex > 0 || euclideanPosition > 0)
+                view.euclidSlot = (euclideanPosition + euclideanStepCount - 1) % euclideanStepCount;
+        }
+        return view;
+    }
+
     void Arpeggiator::resetPatternWalkState() noexcept
     {
         emittedStepCounter = 0;

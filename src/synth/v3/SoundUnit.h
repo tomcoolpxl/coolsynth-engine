@@ -112,6 +112,10 @@ namespace coolsynth::synth::v3
         [[nodiscard]] LiveFrame* filledLiveFrame() noexcept { return liveFilled ? &liveFrame : nullptr; }
         /** That record took the traces anew; between, the tap keeps the last ones (D423). */
         [[nodiscard]] bool filledLiveTraces() const noexcept { return liveTracesNew; }
+        /** The engine, after its sum and soft clip and before it publishes a record this unit filled: the main output
+            for the scope when it is asked for (WP32, code 48), and the scope's picture in the blocks that take the
+            traces. */
+        void finishLive(const float* outLeft, const float* outRight, int n) noexcept;
         /** Silent and idle at once: voices, held keys, effect tails, the mix's and the master gain's ramps. */
         void panic() noexcept;
         /** Every random number of the sound back to where prepare left it, the beat count at 0: a defined start (D222). */
@@ -300,6 +304,18 @@ namespace coolsynth::synth::v3
         static constexpr double traceSnapshotsPerSecond = 60.0;
         double untilSnapshot = 0.0; // samples
         bool liveTracesNew = false; // the last block took the traces (60 a second): the record carries them
+        // The meters and the scope (WP32), while live. The meters are held from block to block until the panel takes a
+        // record (LiveTap::taken), as the record itself is cleared each block.
+        void setMetering(bool on) noexcept; // every insert's and master slot's compressor input, while live
+        LiveMeters heldMeters {};
+        ScopeRing scopeRing;
+        std::vector<float> scopeBus;  // the newest voice's stage at the host's rate, for one render call
+        LiveScope scopeHeld {};       // the picture shown until a new one is ready
+        int scopeShown = -1;          // the code being fed, -1 before the first live block
+        int scopeLayerShown = 0;
+        float scopeHzNow = 0.0f;      // what the window syncs to, the newest voice's key and who, from this block
+        int scopeNoteNow = -1;
+        int scopeWhoNow = 0;
         static_assert(std::tuple_size_v<decltype(LiveFrame::layers)> == partCount
                       && std::tuple_size_v<decltype(LiveLayer::slots)> == generatorSlotCount + processorSlotCount
                       && std::tuple_size_v<decltype(LiveLayer::inserts)> == insertSlotCount

@@ -1016,6 +1016,434 @@ static V3LiveTraceTests v3LiveTraceTests;
     turn, the best of five runs each; the difference is what filling and publishing the record costs, against the
     block's own time and against a core (a block's period). A measurement, reported; the aim is under 1 % of a core.
 */
+/*
+    The level bars, the meters, the scope and the arp (CoolSynth's WP32, D504): read beside the sound only, so not one
+    sample moves; each stage's level as the chain gives it; a short peak held until the panel takes it; a scope that
+    stands still on a steady note and follows a glide; the compressor's input; the arp's count and notes.
+*/
+class V3LiveMetersTests final : public juce::UnitTest
+{
+public:
+    V3LiveMetersTests() : juce::UnitTest("V3 live meters and scope", "V3") {}
+
+    struct Rig
+    {
+        std::unique_ptr<EngineV3> engine = std::make_unique<EngineV3>();
+        std::unique_ptr<LiveTap> tap = std::make_unique<LiveTap>();
+        std::unique_ptr<LiveFrame> frame = std::make_unique<LiveFrame>();
+        juce::AudioBuffer<float> buffer { 2, kBlock };
+        long long samples = 0;
+        Rig()
+        {
+            engine->prepare(kRate, kBlock, 2);
+            engine->setLiveTap(tap.get());
+            tap->setWanted(true);
+        }
+        void render(const EngineSettings& s, std::vector<EngineMidiEvent> events = {})
+        {
+            buffer.clear();
+            engine->render(buffer, events, s);
+            samples += kBlock;
+        }
+        bool read() { return tap->read(*frame); }
+        void block(const EngineSettings& s, std::vector<EngineMidiEvent> events = {})
+        {
+            render(s, std::move(events));
+            (void) read();
+        }
+    };
+
+    static float db(float x) { return juce::Decibels::gainToDecibels(x, -200.0f); }
+
+    /** A plain sine: VA 1 at `level`, centred, through an SVF wide open, the Amp at sustain 1. */
+    static EngineSettings sineSound(float level, Wave wave = Wave::sine)
+    {
+        EngineSettings s;
+        s.parts[0] = ladderPart(wave);
+        auto& g = s.parts[0].voice.generators[0];
+        g.level = level;
+        g.p[VaGenerator::mix] = vaNorm(VaGenerator::mix, 1.0f);
+        auto& p1 = s.parts[0].voice.processors[0];
+        p1.type = processorType::svf;
+        const auto& d = SvfProcessor::descriptor();
+        for (int i = 0; i < d.usedParams; ++i)
+            p1.p[static_cast<std::size_t>(i)] = unitsToNormalised(d.params[static_cast<std::size_t>(i)], d.params[static_cast<std::size_t>(i)].def);
+        p1.p[SvfProcessor::cutoff] = 1.0f;
+        s.parts[0].voice.env2ToP1 = 0.0f;
+        s.parts[0].voice.velocityToP1 = 0.0f;
+        s.masterGainLinear = 1.0f;
+        return s;
+    }
+
+    /** 300 blocks: a compressor in an insert and in the master, layer A poly of two (a third key steals), layer B
+        unison with glide; with the tap, the scope asked for every kind of stage in turn and a record read every third
+        block. */
+    static std::vector<float> playEverything(bool tapped)
+    {
+        auto engine = std::make_unique<EngineV3>();
+        engine->prepare(kRate, kBlock, 2);
+        auto tap = std::make_unique<LiveTap>();
+        if (tapped)
+        {
+            engine->setLiveTap(tap.get());
+            tap->setWanted(true);
+        }
+        auto s = movingSound(0.4f);
+        s.parts[0].polyphony = 2;
+        s.inserts[0][1] = InsertSettings::of(insertType::compressor, { { 0, 0.8f }, { 1, 1.0f } });
+        s.master[1] = InsertSettings::of(insertType::compressor, { { 0, 0.6f }, { 1, 1.0f } });
+        s.parts[1].playMode = PlayMode::unison;
+        s.parts[1].unisonVoices = 4;
+        s.parts[1].voice.glideSeconds = 0.15f;
+        static constexpr int codes[] = { -1, 0, 1, 3, 6, 7, 8, 16, 19, 22, 23, 32, 33, 48 };
+        std::vector<float> out;
+        auto frame = std::make_unique<LiveFrame>();
+        juce::AudioBuffer<float> buffer(2, kBlock);
+        const juce::ScopedNoDenormals noDenormals;
+        for (int b = 0; b < 300; ++b)
+        {
+            std::vector<EngineMidiEvent> events;
+            if (b == 0)
+                events = { note(Type::noteOn, 48), note(Type::noteOn, 55, 0.8f) };
+            else if (b == 30)
+                events = { note(Type::noteOn, 67, 0.9f) }; // a third key: A steals, B glides
+            else if (b == 80)
+                events = { note(Type::noteOff, 48) };
+            else if (b == 110)
+                events = { note(Type::noteOn, 36, 0.6f) };
+            else if (b == 200)
+                events = { note(Type::noteOff, 55), note(Type::noteOff, 67), note(Type::noteOff, 36) };
+            if (tapped && b % 10 == 0)
+                tap->askScope(codes[(b / 10) % static_cast<int>(std::size(codes))], (b / 10) % 2);
+            buffer.clear();
+            engine->render(buffer, events, s);
+            for (int ch = 0; ch < 2; ++ch)
+                out.insert(out.end(), buffer.getReadPointer(ch), buffer.getReadPointer(ch) + kBlock);
+            if (tapped && b % 3 == 2)
+                (void) tap->read(*frame);
+        }
+        return out;
+    }
+
+    /** Where in its cycle the window shows a saw's drop: the widest column (its smallest and largest sample furthest
+        apart), counted within one cycle of the two the window holds (96 columns). */
+    static int dropColumn(const LiveScope& s)
+    {
+        int best = 0, widest = -1;
+        for (int c = 0; c < liveScopeColumns; ++c)
+        {
+            const int wide = s.minMax[static_cast<std::size_t>(2 * c + 1)] - s.minMax[static_cast<std::size_t>(2 * c)];
+            if (wide > widest)
+            {
+                widest = wide;
+                best = c;
+            }
+        }
+        return best % (liveScopeColumns / 2);
+    }
+    /** How far apart two such places are, round the cycle. */
+    static int dropMoved(int a, int b)
+    {
+        const int d = std::abs(a - b);
+        return std::min(d, liveScopeColumns / 2 - d);
+    }
+
+    void runTest() override
+    {
+        beginTest("the_sound_is_bit_for_bit_the_same_with_the_meters_and_every_kind_of_scope_compressors_unison_glide_and_a_steal");
+        {
+            const auto none = playEverything(false);
+            const auto wanted = playEverything(true);
+            float peak = 0.0f;
+            for (const float x : none)
+                peak = std::max(peak, std::abs(x));
+            expect(peak > 0.05f, "it plays");
+            std::size_t differ = 0;
+            for (std::size_t i = 0; i < none.size() && i < wanted.size(); ++i)
+                differ += none[i] != wanted[i] ? 1 : 0;
+            expect(none.size() == wanted.size() && differ == 0, "the same samples (" + juce::String(static_cast<int>(differ)) + " differ)");
+        }
+
+        beginTest("each_stage_reads_its_level_through_a_known_chain_within_half_a_db");
+        {
+            Rig rig;
+            auto s = sineSound(0.5f);
+            s.inserts[0][0] = InsertSettings::of(insertType::eq); // flat
+            s.mix[0].levelDb = -6.0f;
+            s.mix[0].fx = 0.5f;
+            s.master[0] = InsertSettings::of(insertType::eq);
+            rig.block(s, { note(Type::noteOn, 69) });
+            for (int b = 0; b < 50; ++b)
+                rig.block(s);
+            const auto& m = rig.frame->meters;
+            const float g1 = m.layerStage[0][0], p1 = m.layerStage[0][3], amp = m.layerStage[0][6], i1 = m.layerStage[0][7];
+            const float level = juce::Decibels::decibelsToGain(-6.0f);
+            logMessage("G1 " + juce::String(db(g1), 2) + " dB, P1 " + juce::String(db(p1), 2) + ", Amp " + juce::String(db(amp), 2) + ", I1 "
+                       + juce::String(db(i1), 2) + ", fader " + juce::String(db(m.layerFader[0][0]), 2) + " / " + juce::String(db(m.layerFader[0][1]), 2)
+                       + ", F1 " + juce::String(db(m.masterStage[0]), 2) + ", effects " + juce::String(db(m.effects[0]), 2) + ", out "
+                       + juce::String(db(rig.frame->outputPeakLeft), 2));
+            const auto near = [this](float got, float want, const juce::String& what)
+            {
+                expectWithinAbsoluteError(db(got), db(want), 0.5f, what);
+            };
+            near(g1, 0.5f * std::cos(0.25f * juce::MathConstants<float>::pi), "G1: the sine at level 0.5, centred (equal power)");
+            near(p1, g1, "P1: the SVF wide open passes it");
+            near(amp, p1 * Part::voiceHeadroom, "Amp: the voice at sustain 1, times the voices' headroom");
+            near(i1, amp, "I1: a flat EQ");
+            near(m.layerFader[0][0], i1 * level, "the fader, left: the layer's level, wet and dry together");
+            near(m.layerFader[0][1], i1 * level, "the fader, right");
+            near(m.masterStage[0], i1 * level * 0.5f, "F1: the effects' share of it, a flat EQ");
+            near(m.effects[0], i1 * level * 0.5f, "the effects bus after F6, before the dry joins");
+            near(rig.frame->outputPeakLeft, i1 * level, "the output: wet and dry again");
+            expectEquals(m.layerStage[0][1], 0.0f, "G2 empty: 0");
+            expectEquals(m.layerStage[0][8], 0.0f, "I2 empty: 0");
+            expectEquals(m.compressorIn[0][0], 0.0f, "no compressor: 0");
+        }
+
+        beginTest("a_one_block_spike_between_two_reads_is_in_the_next_read_and_not_the_one_after");
+        {
+            Rig rig;
+            auto s = sineSound(1.0f);
+            auto& amp = s.parts[0].voice.envelopes[0];
+            amp.attack = 0.0005f;
+            amp.decay = 0.002f;
+            amp.sustain = 0.0f;
+            amp.release = 0.002f;
+            for (int b = 0; b < 6; ++b)
+                rig.render(s);
+            expect(rig.read(), "a read before");
+            rig.render(s, { note(Type::noteOn, 69) }); // a blip of a few ms in one block, 6 blocks (1536 samples) before the next read
+            for (int b = 0; b < 5; ++b)
+                rig.render(s);
+            expect(rig.read(), "the next read");
+            const float caught = rig.frame->meters.layerStage[0][6];
+            for (int b = 0; b < 6; ++b)
+                rig.render(s);
+            expect(rig.read(), "the read after");
+            const float after = rig.frame->meters.layerStage[0][6];
+            logMessage("the spike " + juce::String(db(caught), 1) + " dB in the next read, " + juce::String(db(after), 1) + " dB in the one after");
+            expect(caught > 0.05f, "the next read carries the spike");
+            expect(after < caught * 0.01f, "the read after does not");
+        }
+
+        beginTest("the_scope_stands_still_on_a_steady_saw");
+        {
+            Rig rig;
+            auto s = sineSound(0.5f, Wave::saw);
+            s.parts[0].voice.processors[0].type = processorType::off;
+            rig.tap->askScope(liveTraceAmp, 0);
+            rig.block(s, { note(Type::noteOn, 48) });
+            for (int b = 0; b < 30; ++b)
+                rig.block(s);
+            int moved = 0, snapshots = 0, last = -1;
+            for (int b = 0; b < 80 && snapshots < 20; ++b)
+            {
+                rig.block(s);
+                const int column = dropColumn(rig.frame->scope);
+                if (last >= 0)
+                    moved = std::max(moved, dropMoved(column, last));
+                last = column;
+                ++snapshots;
+            }
+            const auto& sc = rig.frame->scope;
+            logMessage("C3 saw: hz " + juce::String(sc.hz, 2) + ", note " + juce::String(sc.note) + ", who " + juce::String(sc.who) + ", peak "
+                       + juce::String(sc.peak, 3) + "; the drop's column moved " + juce::String(moved) + " at most over 20 reads");
+            expectWithinAbsoluteError(sc.hz, 130.81f, 0.5f, "synced to C3");
+            expectEquals(sc.note, 48, "the newest voice's key");
+            expectEquals(sc.who, 1, "the newest voice");
+            expectEquals(sc.stage, liveTraceAmp, "the default: the Amp of layer A");
+            expect(moved <= 1, "the drop stays within a column");
+        }
+
+        beginTest("the_scope_follows_a_glide_from_c3_to_c4");
+        {
+            Rig rig;
+            auto s = sineSound(0.5f, Wave::saw);
+            s.parts[0].voice.processors[0].type = processorType::off;
+            s.parts[0].playMode = PlayMode::legato;
+            s.parts[0].voice.glideSeconds = 0.5f;
+            rig.tap->askScope(0, 0); // G1
+            rig.block(s, { note(Type::noteOn, 48) });
+            for (int b = 0; b < 20; ++b)
+                rig.block(s);
+            rig.block(s, { note(Type::noteOn, 60) });
+            float lastHz = 0.0f;
+            bool rising = true, inRange = true;
+            int jump = 0, last = -1;
+            for (int b = 0; b < 140; ++b)
+            {
+                rig.block(s);
+                const auto& sc = rig.frame->scope;
+                rising = rising && sc.hz >= lastHz * 0.999f;
+                inRange = inRange && sc.hz >= 130.0f && sc.hz <= 262.5f;
+                lastHz = sc.hz;
+                const int column = dropColumn(sc);
+                if (last >= 0)
+                    jump = std::max(jump, dropMoved(column, last));
+                last = column;
+            }
+            logMessage("glide C3 to C4: hz at the end " + juce::String(lastHz, 2) + ", the drop moved " + juce::String(jump) + " columns at most between reads");
+            expect(rising && inRange, "hz rises from C3 to C4 and no further");
+            expect(jump <= 2, "the drop stays within two columns");
+            expectWithinAbsoluteError(lastHz, 261.63f, 261.63f * 0.01f, "at C4 within 1 %");
+        }
+
+        beginTest("noise_runs_free_an_effect_is_all_voices_nothing_playing_is_none");
+        {
+            Rig rig;
+            auto s = sineSound(0.5f);
+            s.parts[0].voice.generators[0].type = generatorType::noise;
+            s.inserts[0][0] = InsertSettings::of(insertType::eq);
+            rig.tap->askScope(0, 0);
+            rig.block(s, { note(Type::noteOn, 60) });
+            for (int b = 0; b < 12; ++b)
+                rig.block(s);
+            expectEquals(rig.frame->scope.hz, 0.0f, "noise: hz 0");
+            expectEquals(rig.frame->scope.who, 1, "noise: the newest voice");
+            rig.tap->askScope(7, 0); // I1
+            for (int b = 0; b < 12; ++b)
+                rig.block(s);
+            expectEquals(rig.frame->scope.who, 2, "an effect: all voices");
+            expectEquals(rig.frame->scope.stage, 7, "the effect's code");
+            rig.tap->askScope(-1, 0);
+            rig.block(s, { note(Type::noteOff, 60) });
+            for (int b = 0; b < 200; ++b)
+                rig.block(s);
+            expectEquals(rig.frame->scope.note, -1, "nothing playing: no key");
+            expectEquals(rig.frame->scope.who, 0, "nothing playing: who 0");
+        }
+
+        beginTest("a_new_note_keeps_the_previous_picture_until_two_cycles_of_it_are_written");
+        {
+            Rig rig;
+            auto s = sineSound(0.5f, Wave::saw);
+            rig.tap->askScope(-1, 0);
+            rig.block(s, { note(Type::noteOn, 48) });
+            for (int b = 0; b < 20; ++b)
+                rig.block(s);
+            expectEquals(rig.frame->scope.note, 48, "C3 shown");
+            rig.block(s, { note(Type::noteOn, 36) }); // C2: two cycles are 1468 samples, nearly six blocks
+            bool kept = rig.frame->scope.note == 48;
+            for (int b = 0; b < 2; ++b)
+            {
+                rig.block(s);
+                kept = kept && rig.frame->scope.note == 48;
+            }
+            for (int b = 0; b < 12; ++b)
+                rig.block(s);
+            expect(kept, "the C3 picture stays while less than two cycles of C2 are written");
+            expectEquals(rig.frame->scope.note, 36, "then C2's");
+        }
+
+        beginTest("the_compressors_input_reads_a_sine_at_minus_6_dbfs_within_a_tenth_of_a_db");
+        {
+            Rig rig;
+            auto s = sineSound(1.0f);
+            s.parts[0].voice.generators[0].pan = -1.0f; // hard left: gain 1, so the bus is 1 x 0.5 = -6.02 dBFS
+            s.inserts[0][0] = InsertSettings::of(insertType::compressor, { { 0, 0.5f }, { 1, 1.0f } });
+            s.inserts[0][1] = InsertSettings::of(insertType::eq);
+            s.master[0] = InsertSettings::of(insertType::compressor, { { 0, 0.5f }, { 1, 1.0f } });
+            rig.block(s, { note(Type::noteOn, 69) });
+            for (int b = 0; b < 50; ++b)
+                rig.block(s);
+            const auto& m = rig.frame->meters;
+            logMessage("the compressor's input " + juce::String(db(m.compressorIn[0][0]), 3) + " dB, the Amp " + juce::String(db(m.layerStage[0][6]), 3)
+                       + " dB, the master compressor's " + juce::String(db(m.masterCompressorIn[0]), 2) + " dB");
+            expectWithinAbsoluteError(db(m.compressorIn[0][0]), -6.02f, 0.1f, "-6 dBFS within 0.1 dB");
+            expectWithinAbsoluteError(db(m.compressorIn[0][0]), db(m.layerStage[0][6]), 0.01f, "the compressor's input is the Amp's output");
+            expectEquals(m.compressorIn[0][1], 0.0f, "the slot after it, an EQ: 0");
+            expect(m.masterCompressorIn[0] > 0.1f, "the master compressor reads its input");
+        }
+
+        beginTest("the_arp_block_follows_the_arps_steps_and_notes_over_a_cycle");
+        {
+            Rig rig;
+            auto s = sineSound(0.5f);
+            auto& arp = s.parts[0].arp;
+            arp.enabled = true;
+            arp.pattern = coolsynth::parameters::ArpPatternChoice::up;
+            arp.rate = coolsynth::parameters::ArpRateChoice::sixteenth; // 6000 samples at 120 BPM
+            arp.octaveRange = 1;
+            rig.render(s, { note(Type::noteOn, 64), note(Type::noteOn, 60), note(Type::noteOn, 67) });
+            bool counted = true;
+            for (int b = 1; b < 120; ++b) // about 5 steps: more than a cycle of three
+            {
+                rig.block(s);
+                const auto& a = rig.frame->arps[0];
+                const auto expected = static_cast<int>(rig.samples - 1) / 6000 + 1; // the first step at the key
+                counted = counted && a.steps == expected;
+            }
+            const auto& a = rig.frame->arps[0];
+            logMessage("after " + juce::String(rig.samples) + " samples: " + juce::String(a.steps) + " steps, cycle " + juce::String(a.length)
+                       + ", notes " + juce::String(a.noteCount));
+            expect(counted, "one step every 6000 samples, from the key");
+            expectEquals(a.on, 1, "on");
+            expectEquals(a.length, 3, "three notes up: a cycle of three");
+            expectEquals(a.noteCount, 3, "three held");
+            expect(a.notes[0] == 64 && a.notes[1] == 60 && a.notes[2] == 67, "in the order played");
+            expectEquals(a.euclidStep, -1, "a straight rhythm");
+            expectEquals(rig.frame->arps[1].on, 0, "layer B's arp off");
+
+            arp.rhythm = coolsynth::parameters::ArpRhythmChoice::euclidean;
+            arp.euclideanPulses = 5;
+            arp.euclideanSteps = 8;
+            std::vector<int> slots;
+            for (int b = 0; b < 400 && slots.size() < 12; ++b)
+            {
+                rig.block(s);
+                const int slot = rig.frame->arps[0].euclidStep;
+                if (slots.empty() || slots.back() != slot)
+                    slots.push_back(slot);
+            }
+            bool walks = slots.size() >= 9;
+            for (std::size_t i = 1; i < slots.size(); ++i)
+                walks = walks && slots[i] == (slots[i - 1] + 1) % 8;
+            expect(walks, "the Euclidean slot walks 0 to 7 a step at a time");
+        }
+
+        beginTest("the_record_keeps_its_old_fields_where_they_were_and_a_reader_still_never_sees_half_a_record");
+        {
+            expectEquals(static_cast<int>(offsetof(LiveFrame, meters)), 6356, "the meters after the old record");
+            expectEquals(static_cast<int>(sizeof(LiveFrame)), 7152, "7152 bytes");
+            // the seqlock with the larger record: a writer publishing records whose words all hold one number, a
+            // reader that must never see two numbers in one record
+            auto tap = std::make_unique<LiveTap>();
+            std::atomic<bool> stop { false };
+            std::thread writer([&]
+            {
+                auto f = std::make_unique<LiveFrame>();
+                for (std::uint32_t k = 1; ! stop.load(); ++k)
+                {
+                    auto* words = reinterpret_cast<std::uint32_t*>(f.get());
+                    std::fill_n(words, sizeof(LiveFrame) / 4, k);
+                    tap->publish(*f, (k & 3u) == 0u);
+                }
+            });
+            auto got = std::make_unique<LiveFrame>();
+            int reads = 0, torn = 0;
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+            while (std::chrono::steady_clock::now() < until)
+                if (tap->read(*got))
+                {
+                    ++reads;
+                    const auto* words = reinterpret_cast<const std::uint32_t*>(got.get());
+                    // the traces and the scope may be older than the rest (they go only with the traces); the rest is one number
+                    const std::uint32_t first = words[0];
+                    const auto meters = offsetof(LiveFrame, meters) / 4;
+                    for (std::size_t w = meters; w < meters + sizeof(LiveMeters) / 4; ++w)
+                        torn += words[w] != first ? 1 : 0;
+                }
+            stop = true;
+            writer.join();
+            logMessage(juce::String(reads) + " reads during writes, " + juce::String(torn) + " torn words");
+            expect(reads > 10, "it reads");
+            expectEquals(torn, 0, "never half a record");
+        }
+    }
+};
+
+static V3LiveMetersTests v3LiveMetersTests;
+
 class V3LiveTapCostTests final : public juce::UnitTest
 {
 public:
@@ -1110,7 +1538,42 @@ public:
             };
             const double off = trimmedMean(offTimes), on = trimmedMean(onTimes);
             const double period = 1.0e6 * block / rate;
-            logMessage("every slot filled, " + juce::String(frame->layers[0].voices + frame->layers[1].voices) + " voices, "
+            const int voicesFirst = frame->layers[0].voices + frame->layers[1].voices;
+            // WP32's case: 16 voices, two compressors (an insert and the master's F1) and the scope on P1, in further
+            // turns: the whole record's cost with the meters and the scope (0.10.1's record cost 18.7 to 19.2 us a
+            // block on this rig with 8 voices; WP32 allows the meters and the scope 10 us more).
+            {
+                settings.inserts[0][0] = InsertSettings::of(insertType::compressor);
+                tap->askScope(3, 0);
+                std::vector<EngineMidiEvent> chord;
+                for (int k = 0; k < 8; ++k)
+                    chord.push_back(note(Type::noteOn, 40 + 3 * k));
+                (void) timed(chord); // 8 keys on both layers: 16 voices
+                for (int b = 0; b < 200; ++b)
+                    (void) timed({});
+                std::vector<double> off16, on16;
+                for (int turn = 0; turn < 160; ++turn)
+                {
+                    const bool wanted = (turn & 1) != 0;
+                    tap->setWanted(wanted);
+                    for (int b = 0; b < 70; ++b)
+                    {
+                        const double us = timed({});
+                        if (b > 0)
+                            (wanted ? on16 : off16).push_back(us);
+                    }
+                    if (wanted)
+                        (void) tap->read(*frame);
+                }
+                const double a = trimmedMean(off16), b = trimmedMean(on16);
+                logMessage("WP32's case, " + juce::String(frame->layers[0].voices + frame->layers[1].voices) + " voices, two compressors, the scope on P1: a block "
+                           + juce::String(a, 2) + " us not wanted, " + juce::String(b, 2) + " us wanted; the record with the meters and the scope costs "
+                           + juce::String(b - a, 2) + " us a block");
+                expect(frame->layers[0].voices + frame->layers[1].voices >= 16, "16 voices");
+                expect(b - a < 60.0, "the record's whole cost stays small (the added part is measured against 0.10.1 above)");
+                settings.inserts[0][0] = InsertSettings::of(insertType::chorus);
+            }
+            logMessage("every slot filled, " + juce::String(voicesFirst) + " voices, "
                        + juce::String(static_cast<int>(sizeof(LiveFrame))) + " bytes a record: a block " + juce::String(off, 2)
                        + " us with the tap not wanted, " + juce::String(on, 2) + " us wanted; the record costs " + juce::String(on - off, 2)
                        + " us a block, " + juce::String(100.0 * (on - off) / period, 3) + " % of a core at 48 kHz and 128 samples ("

@@ -163,6 +163,32 @@ namespace coolsynth::synth::v3
         /** The traces' span (two cycles of the lowest note sounding, or of the last one heard), in host samples. */
         [[nodiscard]] double traceSpan() const noexcept { return traceSpanSamples; }
 
+        /** The meters and the scope (CoolSynth's WP32), set before a live render and read after it. `bus`: the scope's
+            host-rate bus for the render call, that the newest voice (a unison stack summed) adds `stage` into (0 .. 5 a
+            slot, 6 the Amp), as heard; null or -1 for none. */
+        void setScope(float* bus, int stage) noexcept
+        {
+            scopeBus = bus;
+            scopeStage = stage;
+        }
+        /** After a live render: the largest sample of each voice stage G1 .. P3 since the last take (WP32 fork 1 A: any
+            one voice, before its Amp), max-merged into `into` and cleared. */
+        void takeStagePeaks(float* into) noexcept
+        {
+            for (std::size_t k = 0; k < stagePeaks.size(); ++k)
+            {
+                into[k] = std::max(into[k], stagePeaks[k]);
+                stagePeaks[k] = 0.0f;
+            }
+        }
+        /** After a live render: where in it the newest voice last changed (the scope starts again there), else -1. */
+        [[nodiscard]] int scopeRestart() const noexcept { return scopeRestartAt; }
+        /** The newest voice now: its key (-1 with none) and what the scope syncs to on `stage` (Voice::scopeHz). */
+        [[nodiscard]] int newestNote() const noexcept;
+        [[nodiscard]] float newestHz(int stage, const PartSettings& settings) const noexcept;
+        /** The arp as it plays (D504), after a render of `n` samples. */
+        void fillLiveArp(LiveArp& into, int n, const PartSettings& settings) const noexcept;
+
         /** True once after an All Sound Off, so the engine clears its effect tails too. */
         [[nodiscard]] bool consumeSoundOff() noexcept
         {
@@ -287,6 +313,13 @@ namespace coolsynth::synth::v3
         std::array<TraceRing, voiceTraceBuses + 1> traceRings; // G1 G2 G3 P1 P2 P3 Amp
         bool tracesRunning = false;
         double traceSpanSamples = 0.0;
+        // The meters and the scope (WP32), while live: the voice stages' peaks, and the scope's bus, stage and newest voice.
+        std::array<float, voiceTraceBuses> stagePeaks {};
+        float* scopeBus = nullptr;
+        int scopeStage = -1;
+        std::uint64_t scopeOrder = 0; // the newest voice's order at the last span, 0 with none
+        int scopeRestartAt = -1;
+        int chunkBase = 0;            // where the chunk being rendered starts in the render call
         ChordMemory chordMemory;
         std::vector<EngineMidiEvent> chordEvents;     // one chunk's events after chord memory
         std::vector<std::uint16_t> chordInputsBefore; // per chord event: the played events read by then

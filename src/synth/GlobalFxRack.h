@@ -49,6 +49,18 @@ namespace coolsynth::synth
         [[nodiscard]] static double estimateTailLengthSeconds(const DelayParametersV2& delay,
                                                               const ReverbParametersV2& reverb) noexcept;
 
+        /** The compressor's input level for the live record (CoolSynth's WP32): while on, each chunk the compressor
+            runs in keeps the largest sample it is given on either side, which is its detector's largest input (it reads
+            each sample before writing it). A read beside the call only; off, nothing runs. */
+        void setMetering(bool on) noexcept { metering = on; }
+        /** The largest compressor input since the last take, linear; 0 where the compressor did not run. */
+        [[nodiscard]] float takeCompressorPeak() noexcept
+        {
+            const float peak = compressorPeak;
+            compressorPeak = 0.0f;
+            return peak;
+        }
+
     private:
         void processChunk(juce::AudioBuffer<float>& buffer,
                           const DriveParametersV2& drive,
@@ -64,6 +76,9 @@ namespace coolsynth::synth
         void processChorus(juce::AudioBuffer<float>& buffer, const ChorusParametersV2& parameters) noexcept;
         void processDelay(juce::AudioBuffer<float>& buffer, const DelayParametersV2& parameters) noexcept;
         void processReverb(juce::AudioBuffer<float>& buffer, const ReverbParametersV2& parameters) noexcept;
+
+        bool metering = false;
+        float compressorPeak = 0.0f;
 
         GlobalDelay delay;
         Phaser phaser;

@@ -188,6 +188,12 @@ namespace coolsynth::synth
         processChorus(buffer, chorusParameters);
         processDelay(buffer, delayParameters);
         processReverb(buffer, reverbParametersIn);
+        if (metering && compressorParameters.enabled)
+            for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+            {
+                const auto range = juce::FloatVectorOperations::findMinAndMax(buffer.getReadPointer(ch), buffer.getNumSamples());
+                compressorPeak = juce::jmax(compressorPeak, -range.getStart(), range.getEnd());
+            }
         compressor.process(buffer, compressorParameters);
         eq.process(buffer, extra.eq);
         pump.process(buffer, extra.pump); // last: it ducks everything, tails included

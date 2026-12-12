@@ -721,6 +721,7 @@ namespace coolsynth::synth::v3
                 live->outputPeakLeft = peakLeft;
                 live->outputPeakRight = peakRight;
                 live->outputClipped = clippedSamples != clippedBefore ? 1 : 0;
+                units[static_cast<std::size_t>(current)]->finishLive(sl, sr, n); // the scope (WP32)
                 liveTap->publish(*live, units[static_cast<std::size_t>(current)]->filledLiveTraces());
             }
 

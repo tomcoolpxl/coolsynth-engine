@@ -57,6 +57,20 @@ namespace coolsynth::synth
                                    EngineMidiEvent* outEvents,
                                    int maxEvents) noexcept;
 
+        /** The arp as it plays, for the live record (CoolSynth's WP30, D504): read from its own state only, after a
+            block. The steps picked since it last started (the walk's count), the walk's cycle in steps over the notes
+            it plays now (0 with none), the Euclidean slot just played (-1 with a straight rhythm or none yet; with a host
+            playing, the slot the block's end lies in), and its held or latched notes in the order played. */
+        struct LiveView
+        {
+            int steps = 0;
+            int cycle = 0;
+            int euclidSlot = -1;
+            int noteCount = 0;
+            std::array<int, maxArpLatchedNotes> notes {};
+        };
+        [[nodiscard]] LiveView liveView(int blockSamples, double sampleRate) const noexcept;
+
         // Test accessors
         [[nodiscard]] int getHeldNoteCountForTesting() const noexcept { return heldNoteCount; }
         [[nodiscard]] int getLatchedNoteCountForTesting() const noexcept { return latchedNoteCount; }

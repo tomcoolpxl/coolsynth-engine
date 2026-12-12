@@ -326,6 +326,10 @@ namespace coolsynth::synth::v3
             rackUsed = grainUsed = roomUsed = pitchUsed = stutterUsed = false; // prepared silent
         }
 
+        /** The compressor's input level for the live record (CoolSynth's WP32), through the slot's rack. */
+        void setMetering(bool on) noexcept { rack.setMetering(on); }
+        [[nodiscard]] float takeCompressorPeak() noexcept { return rack.takeCompressorPeak(); }
+
         /**
             A type change fades instead of switching at once (D165): the old effect, with the settings it had, gives way
             to the dry signal over 10 ms, then the new one comes in over 10 ms. Its tail is gone; nothing clicks.

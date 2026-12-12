@@ -314,6 +314,8 @@ namespace coolsynth::synth::v3
                       bool live) noexcept
     {
         globals.live = live; // the live tap (LiveTap.h): the voices keep what each slot is given
+        if (live)
+            scopeRestartAt = -1;
         // The traces (WP10) start again after a block that kept none, so a ring never joins old sound to new.
         if (live && ! tracesRunning)
             for (auto& ring : traceRings)
@@ -393,8 +395,11 @@ namespace coolsynth::synth::v3
                 std::fill_n(busOf(l), voiceSamples, 0.0f);
         const auto traceBusOf = [this](int slot) { return traceBus.data() + static_cast<std::size_t>(slot * maxBlock); };
         if (globals.live)
+        {
             for (int k = 0; k < voiceTraceBuses; ++k)
                 std::fill_n(traceBusOf(k), n, 0.0f);
+            chunkBase = offsetBase;
+        }
         updateGlobals(settings);
 
         const bool hostTempo = transport.hostHasTempo && transport.hostBpm > 0.0;
@@ -702,12 +707,33 @@ namespace coolsynth::synth::v3
                 spanTraces[static_cast<std::size_t>(k)] = traceBus.data() + static_cast<std::size_t>(k * maxBlock + start);
         globals.traces = globals.live ? spanTraces.data() : nullptr;
         globals.traceStride = oversampleFactor;
+        // The meters and the scope (WP32), while live: every voice keeps its stages' peaks; the newest voice (a unison
+        // stack, one order) adds the scope's stage, not while it fades out a stolen note.
+        std::uint64_t newestOrder = 0;
+        if (globals.live)
+        {
+            globals.stagePeaks = stagePeaks.data();
+            for (std::size_t i = 0; i < voices.size(); ++i)
+                if (voices[i].isActive())
+                    newestOrder = std::max(newestOrder, state[i].order);
+            if (scopeBus != nullptr && newestOrder != scopeOrder)
+            {
+                scopeRestartAt = chunkBase + start;
+                scopeOrder = newestOrder;
+            }
+        }
 
         for (std::size_t i = 0; i < voices.size(); ++i)
         {
             auto& v = voices[i];
             if (! v.isActive())
                 continue;
+            if (globals.live)
+            {
+                const bool newest = scopeBus != nullptr && scopeStage >= 0 && state[i].order == newestOrder && ! v.isStealing();
+                globals.scope = newest ? scopeBus + chunkBase + start : nullptr;
+                globals.scopeStage = scopeStage;
+            }
             v.render(busLeft.data() + offset, busRight.data() + offset, length, settings.voice, globals, taps);
             if (! v.isActive())
             {
@@ -716,6 +742,42 @@ namespace coolsynth::synth::v3
             }
         }
         globals.traces = nullptr; // the array is this span's
+        globals.stagePeaks = nullptr;
+        globals.scope = nullptr;
+    }
+
+    int Part::newestNote() const noexcept
+    {
+        int newest = -1;
+        for (std::size_t i = 0; i < voices.size(); ++i)
+            if (voices[i].isActive() && (newest < 0 || state[i].order > state[static_cast<std::size_t>(newest)].order))
+                newest = static_cast<int>(i);
+        return newest >= 0 ? voices[static_cast<std::size_t>(newest)].currentNote() : -1;
+    }
+
+    float Part::newestHz(int stage, const PartSettings& settings) const noexcept
+    {
+        int newest = -1;
+        for (std::size_t i = 0; i < voices.size(); ++i)
+            if (voices[i].isActive() && ! voices[i].isStealing()
+                && (newest < 0 || state[i].order > state[static_cast<std::size_t>(newest)].order))
+                newest = static_cast<int>(i);
+        return newest >= 0 ? voices[static_cast<std::size_t>(newest)].scopeHz(stage, settings.voice) : 0.0f;
+    }
+
+    void Part::fillLiveArp(LiveArp& into, int n, const PartSettings& settings) const noexcept
+    {
+        into = {};
+        into.on = settings.arp.enabled ? 1 : 0;
+        if (! settings.arp.enabled)
+            return;
+        const auto view = arpeggiator.liveView(n, hostRate);
+        into.steps = view.steps;
+        into.length = view.cycle;
+        into.euclidStep = view.euclidSlot;
+        into.noteCount = std::min(view.noteCount, liveArpNotes);
+        for (int i = 0; i < into.noteCount; ++i)
+            into.notes[static_cast<std::size_t>(i)] = static_cast<std::int8_t>(std::clamp(view.notes[static_cast<std::size_t>(i)], 0, 127));
     }
 
     void Part::updateGlobals(const PartSettings& settings) noexcept
