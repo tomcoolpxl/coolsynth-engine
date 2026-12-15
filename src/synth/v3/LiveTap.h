@@ -214,6 +214,12 @@ namespace coolsynth::synth::v3
         {
             return ((scopeAsk.load(std::memory_order_relaxed) >> 8) & 0xFF) == 1 ? 1 : 0;
         }
+        /** The engine: nothing chosen, the default (-1): the newest voice after its Amp, then once that voice has ended
+            the main output while the tail is heard (CoolSynth's D563). */
+        [[nodiscard]] bool scopeIsDefault() const noexcept
+        {
+            return (scopeAsk.load(std::memory_order_relaxed) & 0xFF) == 0xFF;
+        }
         /** The engine: the code asked, with -1 resolved to the layer in view's Amp. */
         [[nodiscard]] int scopeAsked() const noexcept
         {

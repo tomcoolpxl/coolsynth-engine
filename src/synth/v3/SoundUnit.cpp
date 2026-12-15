@@ -419,10 +419,12 @@ namespace coolsynth::synth::v3
                 setMetering(true);
             scopeCode = liveTap->scopeAsked();
             scopeLayerShown = liveTap->scopeLayer();
+            scopeDefault = liveTap->scopeIsDefault();
             if (scopeCode != scopeShown || ! tracesRunning)
             {
                 scopeRing.restart();
                 scopeShown = scopeCode;
+                scopeTail = false;
             }
         }
         else if (tracesRunning)
@@ -953,6 +955,19 @@ namespace coolsynth::synth::v3
             {
                 scopeHzNow = newestIn(scopeVoiceLayer, scopeCode % 16, scopeNoteNow);
                 scopeWhoNow = scopeNoteNow >= 0 ? 1 : 0;
+                // D563: the default, its voice ended: the main output, free-running, while the tail (a delay's, a
+                // reverb's, a layer's or the master's) is heard; a new voice takes it back
+                const bool tail = scopeDefault && scopeNoteNow < 0;
+                if (tail != scopeTail)
+                {
+                    scopeRing.restart();
+                    scopeTail = tail;
+                }
+                if (tail)
+                {
+                    scopeHzNow = 0.0f;
+                    scopeWhoNow = 2;
+                }
             }
             else
             {
@@ -978,7 +993,7 @@ namespace coolsynth::synth::v3
     {
         if (! liveFilled)
             return;
-        if (scopeShown == liveScopeOutput)
+        if (scopeShown == liveScopeOutput || scopeTail)
             scopeRing.pushMean(outLeft, outRight, n);
         if (! liveTracesNew)
             return;
@@ -989,9 +1004,11 @@ namespace coolsynth::synth::v3
             if (scopeRing.ready(scopeHzNow))
             {
                 scopeRing.snapshot(scopeHzNow, scopeHeld);
-                scopeHeld.stage = scopeShown;
+                scopeHeld.stage = scopeTail ? liveScopeOutput : scopeShown;
                 scopeHeld.note = scopeNoteNow;
-                scopeHeld.who = scopeWhoNow == 2 && scopeNoteNow < 0 && scopeHeld.peak <= 0.0f ? 0 : scopeWhoNow;
+                // the tail ends where it is no longer heard: below -80 dB, left and right averaged (D563; -60 dB cut a reverb's last second)
+                const float silentBelow = scopeTail ? 0.0001f : 0.0f;
+                scopeHeld.who = scopeWhoNow == 2 && scopeNoteNow < 0 && scopeHeld.peak <= silentBelow ? 0 : scopeWhoNow;
             }
         }
         else

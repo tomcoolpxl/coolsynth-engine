@@ -316,6 +316,8 @@ namespace coolsynth::synth::v3
         float scopeHzNow = 0.0f;      // what the window syncs to, the newest voice's key and who, from this block
         int scopeNoteNow = -1;
         int scopeWhoNow = 0;
+        bool scopeDefault = false;    // the panel chose nothing: the newest voice, then the tail (CoolSynth's D563)
+        bool scopeTail = false;       // the default's voice has ended: the main output fed until silent
         static_assert(std::tuple_size_v<decltype(LiveFrame::layers)> == partCount
                       && std::tuple_size_v<decltype(LiveLayer::slots)> == generatorSlotCount + processorSlotCount
                       && std::tuple_size_v<decltype(LiveLayer::inserts)> == insertSlotCount
