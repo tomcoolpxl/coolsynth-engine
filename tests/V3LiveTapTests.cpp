@@ -318,8 +318,11 @@ public:
                        + juce::String(static_cast<juce::int64>(written.load())) + " published, "
                        + juce::String(reads) + " read whole, " + juce::String(empty) + " reads gave none (nothing new or three tries), "
                        + juce::String(torn) + " torn");
-            // Published back to back, with no block's time between, most reads meet a store and give up after three tries.
-            expect(reads >= 10, "the reader got records");
+            // Published back to back, with no block's time between, most reads meet a store and give up after three tries:
+            // how many get through then is the machine's (5 in a second on a Linux Ryzen 7 3700X, CoolSynth's D561), so only the
+            // runs with a wait between records must deliver; all three must deliver nothing torn and nothing out of order.
+            if (spinsBetween > 0)
+                expect(reads >= 10, "the reader got records");
             expectEquals(static_cast<int>(torn), 0, "no record read holds two different numbers");
             expectEquals(static_cast<int>(backwards), 0, "the records come in order");
             }
