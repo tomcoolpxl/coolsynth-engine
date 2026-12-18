@@ -179,7 +179,6 @@ public:
             { "Sample (generated)", generatorOf(generatorType::sample) },
             { "Grain", generatorOf(generatorType::grain) },
             { "Chip", generatorOf(generatorType::chip) },
-            { "TB-303", generatorOf(generatorType::tb303) },
         };
         for (const auto& [label, generator] : generators)
         {
@@ -274,18 +273,6 @@ public:
             { "Chip, Tri+Saw+Pulse, arp", generatorOf(generatorType::chip, { { ChipGenerator::chip, 3.0f }, { ChipGenerator::wave, 8.0f },
                                                                               { ChipGenerator::duty, 0.4f }, { ChipGenerator::sequence, 5.0f } }) },
             { "Chip, NES noise", generatorOf(generatorType::chip, { { ChipGenerator::wave, 3.0f }, { ChipGenerator::output, 0.0f } }) },
-            // The Kick's hardest: the 808 with every part on, driven, its glide bend at its longest (D251).
-            { "Kick, 808, all on, driven", generatorOf(generatorType::kick, { { KickGenerator::click, 1.0f }, { KickGenerator::noise, 1.0f },
-                                                                               { KickGenerator::shape, 1.0f }, { KickGenerator::drive, 24.0f },
-                                                                               { KickGenerator::tone, 0.5f }, { KickGenerator::decay, 10000.0f },
-                                                                               { KickGenerator::punchTime, 500.0f } }) },
-            { "Kick, 909, all on, driven", generatorOf(generatorType::kick, { { KickGenerator::model, 1.0f }, { KickGenerator::click, 1.0f },
-                                                                               { KickGenerator::noise, 1.0f }, { KickGenerator::shape, 1.0f },
-                                                                               { KickGenerator::drive, 24.0f }, { KickGenerator::decay, 10000.0f } }) },
-            // The TB-303's hardest: full resonance, square, accent, the longest decay.
-            { "TB-303, square, resonant, accented", generatorOf(generatorType::tb303, { { Tb303Generator::waveform, 1.0f }, { Tb303Generator::resonance, 1.0f },
-                                                                                         { Tb303Generator::envMod, 1.0f }, { Tb303Generator::accent, 1.0f },
-                                                                                         { Tb303Generator::decay, 2000.0f } }) },
         };
         BlockCost saw;
         for (const auto& [label, generator] : generators)
@@ -319,102 +306,6 @@ public:
             s.voice.processors[0].p[SvfProcessor::character] = unitsToNormalised(d.params[SvfProcessor::character], 1.0f);
             s.voice.processors[0].p[SvfProcessor::resonance] = unitsToNormalised(d.params[SvfProcessor::resonance], 1.0f);
             line("VA saw + SVF 6581", measure(s), saw);
-        }
-        {
-            // The 808 Drums in the Kit play mode (D252): one voice holds the kit, so its price is that voice's whole
-            // cost, at its 99th percentile, as the Kick's circuits. Its hardest: every instrument struck at once at
-            // full accent with the bass drum's glide at its longest, then the other of each pair (congas, claves)
-            // while the first ring, then the first again. In the other play modes a voice holds the one instrument
-            // its key strikes: each alone, the dearest its price there.
-            auto kitCost = [&](const GeneratorSettings& generator, const std::vector<int>& firstNotes, const std::vector<int>& secondNotes)
-            {
-                BlockCost best { 1.0e9, 1.0e9, 1.0e9 };
-                for (int run = 0; run < 3; ++run)
-                {
-                    constexpr double rate = 48000.0;
-                    constexpr int block = 256;
-                    constexpr int blocks = static_cast<int>(3.0 * rate) / block;
-                    auto s = base();
-                    s.playMode = PlayMode::kit;
-                    s.voice.generators[0] = generator;
-                    auto part = std::make_unique<Part>();
-                    part->prepare(rate, block, 7);
-                    std::vector<float> left(block), right(block);
-                    auto hits = [](const std::vector<int>& notes)
-                    {
-                        std::vector<coolsynth::synth::EngineMidiEvent> events;
-                        for (const int note : notes)
-                        {
-                            coolsynth::synth::EngineMidiEvent e;
-                            e.type = coolsynth::synth::EngineMidiEventType::noteOn;
-                            e.noteNumber = static_cast<uint8_t>(note);
-                            e.value = 1.0f;
-                            events.push_back(e);
-                        }
-                        return events;
-                    };
-                    const auto first = hits(firstNotes), second = hits(secondNotes);
-                    std::vector<double> shares;
-                    for (int b = 0; b < blocks; ++b)
-                    {
-                        std::fill(left.begin(), left.end(), 0.0f);
-                        std::fill(right.begin(), right.end(), 0.0f);
-                        const auto& events = b == blocks / 3 ? second : first;
-                        const bool strike = b == 0 || b == blocks / 3 || b == 2 * blocks / 3;
-                        const auto start = juce::Time::getHighResolutionTicks();
-                        part->render(left.data(), right.data(), block,
-                                     strike ? std::span<const coolsynth::synth::EngineMidiEvent>(events) : std::span<const coolsynth::synth::EngineMidiEvent>(),
-                                     s, {});
-                        shares.push_back(100.0 * juce::Time::highResolutionTicksToSeconds(juce::Time::getHighResolutionTicks() - start) / (block / rate));
-                    }
-                    const auto c = costOf(std::move(shares));
-                    best.average = std::min(best.average, c.average);
-                    best.p99 = std::min(best.p99, c.p99);
-                    best.worst = std::min(best.worst, c.worst);
-                }
-                return best;
-            };
-            const auto drums = generatorOf(generatorType::drums808, { { Tr808DrumsGenerator::accent, 1.0f },
-                                                                      { Tr808DrumsGenerator::punchTime, 500.0f },
-                                                                      { Tr808DrumsGenerator::bdDecay, 1.0f } });
-            // The 808 Metal (D255) likewise: every instrument at once at full accent, the decays at their longest.
-            const auto metal = generatorOf(generatorType::metal808, { { Tr808MetalGenerator::accent, 1.0f },
-                                                                      { Tr808MetalGenerator::cyDecay, 1.0f },
-                                                                      { Tr808MetalGenerator::ohDecay, 1.0f },
-                                                                      { Tr808MetalGenerator::cbDecay, 4.0f },
-                                                                      { Tr808MetalGenerator::chDecay, 4.0f } });
-            // The 808 Snare & Clap (D257) likewise: the snare and the clap at once at full accent, then the snare again
-            // with the maracas over the clap's tail; the snappy at its loudest, every decay at its longest.
-            const auto snareClap = generatorOf(generatorType::snareClap808, { { Tr808SnareClapGenerator::accent, 1.0f },
-                                                                             { Tr808SnareClapGenerator::sdSnappy, 1.0f },
-                                                                             { Tr808SnareClapGenerator::sdDecay, 1.0f },
-                                                                             { Tr808SnareClapGenerator::snappyDecay, 1.0f },
-                                                                             { Tr808SnareClapGenerator::cpDecay, 1.0f },
-                                                                             { Tr808SnareClapGenerator::cpSpread, 1.0f },
-                                                                             { Tr808SnareClapGenerator::maDecay, 1.0f } });
-            const struct { const char* label; const GeneratorSettings* generator; std::vector<int> first, second; } sets[] = {
-                { "808 Drums, kit, all struck", &drums, { 36, 37, 43, 47, 50 }, { 35, 75, 64, 63, 62 } },
-                { "808 Drums, bass drum alone", &drums, { 36 }, { 35 } },
-                { "808 Drums, low tom, conga", &drums, { 43 }, { 64 } },
-                { "808 Drums, mid tom, conga", &drums, { 47 }, { 63 } },
-                { "808 Drums, high tom, conga", &drums, { 50 }, { 62 } },
-                { "808 Drums, rim shot, claves", &drums, { 37 }, { 75 } },
-                { "808 Metal, kit, all struck", &metal, { 49, 46, 56, 42 }, { 51, 44, 56 } },
-                { "808 Metal, cowbell alone", &metal, { 56 }, { 56 } },
-                { "808 Metal, cymbal alone", &metal, { 49 }, { 51 } },
-                { "808 Metal, open hat alone", &metal, { 46 }, { 46 } },
-                { "808 Metal, closed hat alone", &metal, { 42 }, { 44 } },
-                { "808 Snare & Clap, kit, all", &snareClap, { 38, 39 }, { 40, 70 } },
-                { "808 Snare & Clap, snare alone", &snareClap, { 38 }, { 40 } },
-                { "808 Snare & Clap, clap alone", &snareClap, { 39 }, { 39 } },
-                { "808 Snare & Clap, maracas alone", &snareClap, { 70 }, { 70 } },
-            };
-            for (const auto& set : sets)
-            {
-                const auto best = kitCost(*set.generator, set.first, set.second);
-                logMessage(juce::String(set.label).paddedRight(' ', 30) + "average " + juce::String(best.average, 2) + " %, p99 "
-                           + juce::String(best.p99, 2) + " %, slowest " + juce::String(best.worst, 2) + " % (one voice)");
-            }
         }
 
         // Each effect once for the sound, at its defaults, on a loud stereo signal; Pitch in both modes.

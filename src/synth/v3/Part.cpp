@@ -14,13 +14,6 @@ namespace coolsynth::synth::v3
         ChipWaveBank::instance();  // likewise the Chip generator's shapes
         SampleBank::instance();    // likewise the factory samples
         SampleLibrary::instance(); // and the sampled instruments' library (it reads its folder and starts its loader)
-        Tr808BassDrum::warmUp();   // and the Kick's 808 circuit at rest, solved once
-        Tr909BassDrum::warmUp();   // and its 909's
-        Tr808Tom::warmUp();        // and the 808 Drums' toms and congas
-        Tr808RimShot::warmUp();    // and their rim shot and claves
-        Tr808MetalGenerator::warmUp(); // and the 808 Metal's cowbell, cymbal and hats
-        Tr808SnareClapGenerator::warmUp(); // and the 808 Snare & Clap's snare, clap and maracas
-        Tb303Generator::warmUp();  // and the TB-303's band-limited waves
 
         oversampleFactor = oversample ? oversampleFor(hostRate) : 1;
         const double voiceRate = hostRate * oversampleFactor;
@@ -29,7 +22,6 @@ namespace coolsynth::synth::v3
 
         busLeft.assign(static_cast<std::size_t>(maxBlock * oversampleFactor), 0.0f);
         busRight.assign(static_cast<std::size_t>(maxBlock * oversampleFactor), 0.0f);
-        tapBus.assign(static_cast<std::size_t>(CircuitWatch::lightCount * maxBlock * oversampleFactor), 0.0f);
         traceBus.assign(static_cast<std::size_t>(voiceTraceBuses * maxBlock), 0.0f); // at the host's rate
         for (auto& ring : traceRings)
             ring.prepare(hostRate);
@@ -94,10 +86,6 @@ namespace coolsynth::synth::v3
         decimatorRight.reset();
         std::fill(busLeft.begin(), busLeft.end(), 0.0f);
         std::fill(busRight.begin(), busRight.end(), 0.0f);
-        for (auto& d : tapDecimators)
-            d.reset();
-        std::fill(tapBus.begin(), tapBus.end(), 0.0f);
-        tapsLive = 0;
         bendNormalised = 0.0f;
         wheel = 0.0f;
         channelPressure = 0.0f;
@@ -142,12 +130,7 @@ namespace coolsynth::synth::v3
             const auto& v = voices[i];
             if (! v.isActive() || v.isFadingOut() || state[i].keyDown || state[i].sustained)
                 continue;
-            // A kit's voice is let go at every strike, yet its drums ring on: it offers its quietest ringing
-            // instrument, not itself (D258).
-            float l = v.ampLevel();
-            if (currentMode == PlayMode::kit)
-                if (const float instrument = v.quietestInstrumentLevel(); instrument >= 0.0f)
-                    l = instrument;
+            const float l = v.ampLevel();
             if (l < level)
             {
                 level = l;
@@ -161,10 +144,7 @@ namespace coolsynth::synth::v3
     {
         if (index < 0 || index >= static_cast<int>(voices.size()))
             return;
-        auto& v = voices[static_cast<std::size_t>(index)];
-        if (currentMode == PlayMode::kit && v.shedQuietestInstrument())
-            return; // the kit's quietest drum fades, the rest ring on
-        v.fadeOut();
+        voices[static_cast<std::size_t>(index)].fadeOut();
     }
 
     bool Part::anyVoiceActive() const noexcept
@@ -312,7 +292,6 @@ namespace coolsynth::synth::v3
                       std::span<const EngineMidiEvent> events,
                       const PartSettings& settings,
                       const EngineTransportInfo& transport,
-                      float* const* tapOut,
                       bool live) noexcept
     {
         globals.live = live; // the live tap (LiveTap.h): the voices keep what each slot is given
@@ -323,26 +302,11 @@ namespace coolsynth::synth::v3
             for (auto& ring : traceRings)
                 ring.restart();
         tracesRunning = live;
-        // The drums on their own outputs (CoolSynth's D343): the lights given a tap. A light given one anew starts its
-        // decimator from silence, as what it held is from long ago.
-        std::uint32_t separate = 0;
-        if (tapOut != nullptr)
-            for (int l = 0; l < CircuitWatch::lightCount; ++l)
-                if (tapOut[l] != nullptr)
-                {
-                    separate |= 1u << l;
-                    if (((tapsLive >> l) & 1u) == 0u)
-                        tapDecimators[static_cast<std::size_t>(l)].reset();
-                }
-        tapsLive = separate;
 
         if (! prepared)
         {
             std::fill_n(left, numSamples, 0.0f);
             std::fill_n(right, numSamples, 0.0f);
-            for (int l = 0; l < CircuitWatch::lightCount; ++l)
-                if (((separate >> l) & 1u) != 0u)
-                    std::fill_n(tapOut[l], numSamples, 0.0f);
             return;
         }
 
@@ -375,26 +339,17 @@ namespace coolsynth::synth::v3
             std::size_t last = first;
             while (last < events.size() && events[last].sampleOffset < chunkStart + n)
                 ++last;
-            std::array<float*, CircuitWatch::lightCount> chunkTaps;
-            if (separate != 0u)
-                for (int l = 0; l < CircuitWatch::lightCount; ++l)
-                    chunkTaps[static_cast<std::size_t>(l)] = ((separate >> l) & 1u) != 0u ? tapOut[l] + chunkStart : nullptr;
-            renderChunk(left + chunkStart, right + chunkStart, n, events.subspan(first, last - first), chunkStart, settings, transport,
-                        separate != 0u ? chunkTaps.data() : nullptr);
+            renderChunk(left + chunkStart, right + chunkStart, n, events.subspan(first, last - first), chunkStart, settings, transport);
             first = last;
         }
     }
 
     void Part::renderChunk(float* left, float* right, int n, std::span<const EngineMidiEvent> events, int offsetBase,
-                           const PartSettings& settings, const EngineTransportInfo& transport, float* const* tapOut) noexcept
+                           const PartSettings& settings, const EngineTransportInfo& transport) noexcept
     {
         const int voiceSamples = n * oversampleFactor;
         std::fill_n(busLeft.data(), voiceSamples, 0.0f);
         std::fill_n(busRight.data(), voiceSamples, 0.0f);
-        const auto busOf = [this](int light) { return tapBus.data() + static_cast<std::size_t>(light * maxBlock * oversampleFactor); };
-        for (int l = 0; tapOut != nullptr && l < CircuitWatch::lightCount; ++l)
-            if (((tapsLive >> l) & 1u) != 0u)
-                std::fill_n(busOf(l), voiceSamples, 0.0f);
         const auto traceBusOf = [this](int slot) { return traceBus.data() + static_cast<std::size_t>(slot * maxBlock); };
         if (globals.live)
         {
@@ -587,20 +542,6 @@ namespace coolsynth::synth::v3
             if (lowest < 128)
                 traceSpanSamples = TraceRing::spanFor(lowest, hostRate);
         }
-
-        // Each drum on its own output the same way, through its own decimator.
-        for (int l = 0; tapOut != nullptr && l < CircuitWatch::lightCount; ++l)
-        {
-            if (((tapsLive >> l) & 1u) == 0u)
-                continue;
-            float* bus = busOf(l);
-            for (int i = 0; i < voiceSamples; ++i)
-                bus[i] *= voiceHeadroom;
-            if (oversampleFactor == 2)
-                tapDecimators[static_cast<std::size_t>(l)].processBlock(bus, tapOut[l], n);
-            else
-                std::copy(bus, bus + n, tapOut[l]);
-        }
     }
 
     void Part::renderSpan(int start, int count, const PartSettings& settings) noexcept
@@ -704,15 +645,6 @@ namespace coolsynth::synth::v3
         globals.frameCount = frameCount;
         globals.frameCarried = carried;
         globals.takeTurn = &takeTurn;
-        globals.watch = watch;
-
-        // The drums on their own outputs (CoolSynth's D343): each live light's bus from this span on.
-        std::array<float*, CircuitWatch::lightCount> spanTaps;
-        if (tapsLive != 0u)
-            for (int l = 0; l < CircuitWatch::lightCount; ++l)
-                spanTaps[static_cast<std::size_t>(l)] = ((tapsLive >> l) & 1u) != 0u
-                    ? tapBus.data() + static_cast<std::size_t>(l * maxBlock * oversampleFactor + offset) : nullptr;
-        float* const* taps = tapsLive != 0u ? spanTaps.data() : nullptr;
         // The traces' buses (WP10) from this span on, while live.
         std::array<float*, voiceTraceBuses> spanTraces;
         if (globals.live)
@@ -747,7 +679,7 @@ namespace coolsynth::synth::v3
                 globals.scope = newest ? scopeBus + chunkBase + start : nullptr;
                 globals.scopeStage = scopeStage;
             }
-            v.render(busLeft.data() + offset, busRight.data() + offset, length, settings.voice, globals, taps);
+            v.render(busLeft.data() + offset, busRight.data() + offset, length, settings.voice, globals);
             if (! v.isActive())
             {
                 state[i].keyDown = false;
@@ -896,8 +828,6 @@ namespace coolsynth::synth::v3
                 sustainDown = false;
                 decimatorLeft.reset();
                 decimatorRight.reset();
-                for (auto& d : tapDecimators)
-                    d.reset();
                 soundOffPending = true;
                 break;
 
@@ -1123,8 +1053,8 @@ namespace coolsynth::synth::v3
 
     void Part::kitNoteOn(int note, float velocity, bool fromArp, const PartSettings& settings) noexcept
     {
-        // One voice holds the kit: the note strikes its instrument there, and the voice is let go at once, to end
-        // when every instrument has rung out (the kit's generators hold the release while one rings).
+        // One voice plays every note: the note strikes it again, and the voice is let go at once, to end when it has
+        // rung out (a type that holds the release, D207's slices, holds it while it rings).
         NoteStart start;
         start.note = note;
         start.velocity = velocity;

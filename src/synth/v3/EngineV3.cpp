@@ -271,7 +271,7 @@ namespace coolsynth::synth::v3
         const auto u = static_cast<std::size_t>(task.unit);
         e.units[u]->render(l, r, e.taskBlock,
                            std::span<const EngineMidiEvent>(e.unitEvents[u].data(), static_cast<std::size_t>(e.unitEventCount[u])),
-                           *task.settings, *e.taskTransport, task.fadeFrom, task.fadeTo, task.timing, task.taps);
+                           *task.settings, *e.taskTransport, task.fadeFrom, task.fadeTo, task.timing);
     }
 
     std::uint32_t EngineV3::oldestSoundingGeneration() const noexcept
@@ -433,29 +433,9 @@ namespace coolsynth::synth::v3
     void EngineV3::render(juce::AudioBuffer<float>& buffer,
                           std::span<const EngineMidiEvent> events,
                           const EngineSettings& settings,
-                          const EngineTransportInfo& transport,
-                          float* const* tapOut) noexcept
+                          const EngineTransportInfo& transport) noexcept
     {
         const int n = buffer.getNumSamples();
-        // The drums on their own outputs (CoolSynth's D343): the lights the watch separates and a buffer is given for,
-        // silent until the sound being played writes them. With none, no taps go further.
-        constexpr int lightCount = CircuitWatch::lightCount;
-        std::uint32_t separate = 0;
-        if (tapOut != nullptr && watch != nullptr)
-            separate = watch->separateMask() & ((1u << lightCount) - 1u);
-        std::array<float*, lightCount> taps;
-        if (separate != 0u)
-            for (int l = 0; l < lightCount; ++l)
-            {
-                const auto i = static_cast<std::size_t>(l);
-                taps[i] = ((separate >> l) & 1u) != 0u ? tapOut[l] : nullptr;
-                if (taps[i] == nullptr)
-                    separate &= ~(1u << l);
-                else if (n > 0)
-                    std::fill_n(taps[i], n, 0.0f);
-            }
-        float* const* blockTaps = separate != 0u ? taps.data() : nullptr;
-
         if (! prepared || n <= 0)
         {
             buffer.clear();
@@ -466,7 +446,7 @@ namespace coolsynth::synth::v3
         const int maxBlock = sum.getNumSamples();
         if (n <= maxBlock)
         {
-            renderBlock(buffer, events, settings, transport, blockTaps);
+            renderBlock(buffer, events, settings, transport);
             return;
         }
 
@@ -487,20 +467,14 @@ namespace coolsynth::synth::v3
             auto pieceTransport = transport;
             if (pieceTransport.hostHasTempo && pieceTransport.hostBpm > 0.0)
                 pieceTransport.hostPpqAtBlockStart += pieceTransport.hostBpm / 60.0 / hostRate * static_cast<double>(start);
-            std::array<float*, lightCount> pieceTaps;
-            if (separate != 0u)
-                for (std::size_t l = 0; l < pieceTaps.size(); ++l)
-                    pieceTaps[l] = taps[l] != nullptr ? taps[l] + start : nullptr;
-            renderBlock(piece, std::span<const EngineMidiEvent>(pieceEvents.data(), count), settings, pieceTransport,
-                        separate != 0u ? pieceTaps.data() : nullptr);
+            renderBlock(piece, std::span<const EngineMidiEvent>(pieceEvents.data(), count), settings, pieceTransport);
         }
     }
 
     void EngineV3::renderBlock(juce::AudioBuffer<float>& buffer,
                                std::span<const EngineMidiEvent> events,
                                const EngineSettings& settings,
-                               const EngineTransportInfo& transport,
-                               float* const* taps) noexcept
+                               const EngineTransportInfo& transport) noexcept
     {
         const int n = buffer.getNumSamples();
         slowest = {};
@@ -536,7 +510,7 @@ namespace coolsynth::synth::v3
             const bool playsTheSound = u == current && ! switchWaiting;
             // A fading unit renders at full level; its fade's shape is laid on as the units are added up.
             tasks[static_cast<std::size_t>(taskTotal++)] = { u, playsTheSound ? &settings : s.settings.get(), 1.0f, 1.0f, {},
-                                                             playsTheSound ? taps : nullptr, fading ? fadeFrom : -1.0f, s.fade };
+                                                             fading ? fadeFrom : -1.0f, s.fade };
         }
 
         // Then the units: on several cores when more than one sounds (D164), each into its own buffer.
@@ -590,7 +564,7 @@ namespace coolsynth::synth::v3
         // The kill fade, on the whole output after the DC blocker (below); on every silent sample from its end the blocker
         // forgets, so neither its memory nor the sounds still running until the fade's work is done ring on into the
         // silence. Before the blocker, the blocker's own low tail went on past the fade and its reset there was a step
-        // (-81 dBFS above 3 kHz on a -18 dBFS sine). The drums on their own outputs (D343) fade with it.
+        // (-81 dBFS above 3 kHz on a -18 dBFS sine).
         const bool killing = killKind != Kill::none;
         if (killing)
         {
@@ -610,15 +584,9 @@ namespace coolsynth::synth::v3
                 }
                 killGains[static_cast<std::size_t>(i)] = g;
             }
-            if (taps != nullptr)
-                for (int l = 0; l < CircuitWatch::lightCount; ++l)
-                    if (taps[l] != nullptr)
-                        for (int i = 0; i < n; ++i)
-                            taps[l][i] *= killGains[static_cast<std::size_t>(i)];
         }
 
-        // The soft clip is the main's alone: a drum on its own output (D343) leaves as the unit wrote it. Before it the
-        // output's DC blocker (OutputDcBlocker, D426).
+        // The soft clip, and before it the output's DC blocker (OutputDcBlocker, D426).
         const int clippedBefore = clippedSamples;
         for (int i = 0; i < n; ++i)
         {

@@ -1,7 +1,8 @@
-# The CoolSynth engine (D265): the synth, its circuit models and the flight recorder, shared by CoolSynth and
-# CoolSynth 808. It is an INTERFACE target that hands its sources to each program linking it: JUCE's modules are
-# compiled once per program, and a compiled library linking them as well would build them twice (the JUCE forum's
-# advice). Each program builds the engine with its own flags, as before the split.
+# The CoolSynth engine (D265): the synth and the flight recorder, CoolSynth's alone since D593 (the machine apps
+# carry their own copies, from the tag machines-last). It is an INTERFACE target that hands its sources to each
+# program linking it: JUCE's modules are compiled once per program, and a compiled library linking them as well
+# would build them twice (the JUCE forum's advice). Each program builds the engine with its own flags, as before
+# the split.
 #
 # Expects JUCE's CMake functions to be loaded (add_subdirectory of JUCE) before it is included.
 
@@ -68,7 +69,6 @@ target_sources(coolsynth_engine
         "${COOLSYNTH_ENGINE_ROOT}/src/synth/GlobalFxRack.cpp"
         "${COOLSYNTH_ENGINE_ROOT}/src/synth/Phaser.cpp"
         "${COOLSYNTH_ENGINE_ROOT}/src/synth/Compressor.cpp"
-        "${COOLSYNTH_ENGINE_ROOT}/src/synth/StepSequencer.cpp"
         "${COOLSYNTH_ENGINE_ROOT}/src/diagnostics/FlightRecorder.cpp")
 
 target_include_directories(coolsynth_engine INTERFACE "${COOLSYNTH_ENGINE_ROOT}/src")
@@ -94,10 +94,8 @@ if(BUILD_TESTING AND COOLSYNTH_ENGINE_TESTS)
             "${COOLSYNTH_ENGINE_ROOT}/tests/AudioThreadAlarm.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3ChipTests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3DiodeAccentSlideTests.cpp"
-            "${COOLSYNTH_ENGINE_ROOT}/tests/V3CircuitLanesTests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3FmTests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3GeneratorTests.cpp"
-            "${COOLSYNTH_ENGINE_ROOT}/tests/V3KickTests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3LiveGrainTests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3LiveTapTests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3ModalTests.cpp"
@@ -112,18 +110,7 @@ if(BUILD_TESTING AND COOLSYNTH_ENGINE_TESTS)
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3SampleTests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3ShaperTests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3StringTests.cpp"
-            "${COOLSYNTH_ENGINE_ROOT}/tests/V3Tb303CircuitTests.cpp"
-            "${COOLSYNTH_ENGINE_ROOT}/tests/V3Tb303DevilFishTests.cpp"
-            "${COOLSYNTH_ENGINE_ROOT}/tests/V3Tb303LidTests.cpp"
-            "${COOLSYNTH_ENGINE_ROOT}/tests/V3Tb303OutputTests.cpp"
-            "${COOLSYNTH_ENGINE_ROOT}/tests/V3Tb303Tests.cpp"
-            "${COOLSYNTH_ENGINE_ROOT}/tests/V3Tr808DrumsTests.cpp"
-            "${COOLSYNTH_ENGINE_ROOT}/tests/V3Tr808MetalTests.cpp"
-            "${COOLSYNTH_ENGINE_ROOT}/tests/V3Tr808SnareClapTests.cpp"
-            "${COOLSYNTH_ENGINE_ROOT}/tests/V3Tr808Tests.cpp"
-            "${COOLSYNTH_ENGINE_ROOT}/tests/V3Tr909Tests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3VoiceTests.cpp"
-            "${COOLSYNTH_ENGINE_ROOT}/tests/StepSequencerTests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/ArpeggiatorTests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/ReverbTimeTests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/SyncMathWireTests.cpp"

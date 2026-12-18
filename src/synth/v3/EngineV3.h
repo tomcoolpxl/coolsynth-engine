@@ -74,19 +74,9 @@ namespace coolsynth::synth::v3
         [[nodiscard]] const EngineShape& shape() const noexcept { return engineShape; }
 
         void prepare(double sampleRate, int maxBlockSize, int outputChannels);
-        /** False: the voices at the host's own rate, not near 96 kHz (Part::oversampleFor); from the next prepare. The
-            808's Lightest accuracy (CoolSynth's D339). True by default. Message thread. */
+        /** False: the voices at the host's own rate, not near 96 kHz (Part::oversampleFor); from the next prepare
+            (CoolSynth's D339). True by default. Message thread. */
         void setOversampling(bool on) noexcept { oversampling = on; }
-        /** Where the 808's generators report their instruments' levels as they play, for a panel to show (CoolSynth's
-            D313, CircuitWatch.h); null, the default, for none. Set it before playing; the watch outlives the engine's
-            use of it. */
-        void setCircuitWatch(CircuitWatch* w) noexcept
-        {
-            watch = w;
-            for (auto& u : units)
-                if (u != nullptr)
-                    u->setCircuitWatch(w);
-        }
         /** Where the engine publishes its live record once per block while a window wants it (LiveTap.h); null, the
             default, for none. Only the unit playing the sound being played has it; when that unit changes, the tap goes
             with it at the block's start. Set it before playing; the tap outlives the engine's use of it. */
@@ -100,18 +90,10 @@ namespace coolsynth::synth::v3
             units[static_cast<std::size_t>(current)]->setLiveTap(t);
         }
         void releaseResources() noexcept {}
-        /**
-            `tapOut`: the 808's drums on their own outputs (CoolSynth's D343), CircuitWatch::lightCount mono buffers
-            of at least the block's length at the host's rate, or null for none. A light in the watch's separate mask
-            with a buffer given leaves the main mix and is written there, as it would have sounded in the mix (only the
-            soft clip is the main's alone); the others' buffers are left as they are. Only the sound being played, its
-            layer A, gives taps: a sound fading out after a sound change plays its drums in the main.
-        */
         void render(juce::AudioBuffer<float>& buffer,
                     std::span<const EngineMidiEvent> events,
                     const EngineSettings& settings,
-                    const EngineTransportInfo& transport = {},
-                    float* const* tapOut = nullptr) noexcept;
+                    const EngineTransportInfo& transport = {}) noexcept;
         void panic() noexcept;
         /** Stop (and a host's bypass): from the next block's start the whole output fades to silence over
             killFadeSeconds, then every sound ends, as panic() (C6, C20). Audio thread. */
@@ -201,7 +183,7 @@ namespace coolsynth::synth::v3
 
         /** One block no longer than the prepared size. */
         void renderBlock(juce::AudioBuffer<float>& buffer, std::span<const EngineMidiEvent> events,
-                         const EngineSettings& settings, const EngineTransportInfo& transport, float* const* taps) noexcept;
+                         const EngineSettings& settings, const EngineTransportInfo& transport) noexcept;
         void followSoundChange(const EngineSettings& settings) noexcept;
         void routeEvents(std::span<const EngineMidiEvent> events) noexcept;
         void pushEvent(int unit, const EngineMidiEvent& event) noexcept;
@@ -209,7 +191,6 @@ namespace coolsynth::synth::v3
         void takeCutUnit() noexcept;
 
         EngineShape engineShape;
-        CircuitWatch* watch = nullptr; // the app's, for the drums it separates (D343)
         LiveTap* liveTap = nullptr;    // the app's live tap (LiveTap.h), or none
         int liveHolder = 0;            // the unit that has it
         bool oversampling = true;
@@ -259,7 +240,6 @@ namespace coolsynth::synth::v3
             const EngineSettings* settings = nullptr;
             float fadeFrom = 1.0f, fadeTo = 1.0f;
             StageTiming timing {};
-            float* const* taps = nullptr; // the sound being played: the drums on their own outputs (D343)
             float cutFrom = -1.0f, cutTo = 0.0f; // a fading unit: the part of its fade left across the block, else -1
         };
         static void renderUnitTask(void* engine, int index) noexcept;

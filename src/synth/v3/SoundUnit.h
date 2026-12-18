@@ -69,18 +69,15 @@ namespace coolsynth::synth::v3
     };
 
     /**
-        What an engine holds (D270). CoolSynth needs all of it; a program that plays one layer with no effects and
-        never changes its sound, as CoolSynth 808 does, can leave the rest out and take a tenth of the memory (about
-        60 MB at 48 kHz instead of 640). What is left out is never played: its settings are ignored.
+        What an engine holds (D270). CoolSynth needs all of it; a test that plays one layer with no effects and never
+        changes its sound can leave the rest out and take a tenth of the memory (about 60 MB at 48 kHz instead of 640).
+        What is left out is never played: its settings are ignored.
     */
     struct EngineShape
     {
         bool earlierSounds = true; // units for the sounds fading out after a sound change (0.10.4); without, the one unit plays on
         bool layerB = true;        // the second part
         bool effects = true;       // each part's insert slots and the master slots F1..F6
-
-        /** One unit, layer A, no effects. */
-        [[nodiscard]] static constexpr EngineShape singleLayer() noexcept { return { false, false, false }; }
     };
 
     class SoundUnit final
@@ -97,13 +94,6 @@ namespace coolsynth::synth::v3
 
         /** Message thread. Every buffer for blocks up to maxBlockSize; `seed` sets the voices' randomness apart. */
         void prepare(double sampleRate, int maxBlockSize, std::uint32_t seed, bool oversample = true);
-        /** Where the 808's generators report their instruments' levels, both layers (CoolSynth's D313). */
-        void setCircuitWatch(CircuitWatch* w) noexcept
-        {
-            for (auto& p : parts)
-                if (p != nullptr)
-                    p->setCircuitWatch(w);
-        }
         /** The live tap (LiveTap.h): the engine gives it to the unit playing the sound being played, and null to the
             others. A unit that has it and finds it wanted fills its record over the block; the engine adds the main
             output's peak and publishes it (CoolSynth's D382). */
@@ -126,14 +116,11 @@ namespace coolsynth::synth::v3
         /**
             One block of at most the prepared size, with its events, played with `settings`, added into the sum: after
             the unit's own master gain, times a fade that moves from `fadeFrom` to `fadeTo` across the block. The
-            stage times go into `slowest`. `tapOut`, one per CircuitWatch light (null where a light is in the mix;
-            null for none): layer A's drums on their own outputs (CoolSynth's D343), written (not added) at every gain
-            the mix gives them, sample for sample. They pass the inserts and the master slots by: the 808's shape has
-            none.
+            stage times go into `slowest`.
         */
         void render(float* sumLeft, float* sumRight, int numSamples, std::span<const EngineMidiEvent> events,
                     const EngineSettings& settings, const EngineTransportInfo& transport,
-                    float fadeFrom, float fadeTo, StageTiming& slowest, float* const* tapOut = nullptr) noexcept;
+                    float fadeFrom, float fadeTo, StageTiming& slowest) noexcept;
 
         /** A voice is still playing. */
         [[nodiscard]] bool isSounding() const noexcept { return parts[0]->isSounding() || (parts[1] != nullptr && parts[1]->isSounding()); }

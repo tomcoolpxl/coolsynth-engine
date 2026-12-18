@@ -164,16 +164,11 @@ namespace
         return s;
     }
 
-    /** The 808 drums in Kit mode through the same ladder and routes. */
+    /** The same saw in the Kit mode, every note on its one voice (the 808 kit sources that it was made for left the
+        synth's engine, D593; a sound saved in Kit still plays so). */
     PartSettings kitSound(Route route)
     {
-        auto s = restartSound(route, PlayMode::kit);
-        auto& g = s.voice.generators[0];
-        g.type = generatorType::drums808;
-        const auto& d = GeneratorSlot::typeTable().descriptor(g.type);
-        for (int i = 0; i < d.usedParams; ++i)
-            g.p[static_cast<std::size_t>(i)] = unitsToNormalised(d.params[static_cast<std::size_t>(i)], d.params[static_cast<std::size_t>(i)].def);
-        return s;
+        return restartSound(route, PlayMode::kit);
     }
 
     // ---- Pitch moves -----------------------------------------------------------------------------------------------
@@ -360,7 +355,6 @@ public:
         envelopeRestarts();
         sustainMovedDuringTheDecay();
         softerKeyStruckAgain();
-        kitStrikeOnARingingInstrument();
         restartAtTheEndOfARelease();
         pitchJumpsOnASoundingVoice();
         stringPickTap();
@@ -435,7 +429,7 @@ private:
                                + juce::String(ownRamp, 1));
                     expectLessThan(ratchets - ownRamp, 1.0, routeName + ", arp ratchets");
                 }
-                // A Kit strike on the drum still ringing, against the same strike from silence.
+                // A Kit strike on the voice still ringing, against the same strike from silence.
                 {
                     auto part = makePart();
                     const auto settings = kitSound(route);
@@ -528,43 +522,6 @@ private:
                    + "; it settles at " + juce::String(settled, 3));
         expectLessThan(drop, attack, "no step larger than the attack's own");
         expectWithinAbsoluteError(settled, 40.0f / 127.0f, 0.001f, "and it reaches the softer key's level");
-    }
-
-    /** Audit M5: a Kit strike re-attacks env1 for every instrument still ringing in the voice. A loud drum, then a soft
-        kick 50 ms later, env1 velocity 1 and sustain 0.5: the ringing drum's level comes down no faster than its own
-        envelope moves (its attack excepted, the voice's 0.5 ms). */
-    void kitStrikeOnARingingInstrument()
-    {
-        beginTest("a soft Kit strike under a ringing drum moves its level without a step");
-        auto settings = kitSound(Route::env2OnCutoff);
-        settings.voice.env2ToP1 = 0.0f;
-        auto& amp = settings.voice.envelopes[0];
-        amp.attack = 0.002f;
-        amp.decay = 0.03f;
-        amp.sustain = 0.5f;
-        amp.release = 0.3f;
-        amp.velocitySensitivity = 1.0f;
-        auto part = makePart();
-        std::vector<float> level;
-        const auto follow = [&](int samples, std::vector<EngineMidiEvent> events)
-        {
-            for (int i = 0; i < samples; ++i)
-            {
-                play(*part, settings, { { 1, i == 0 ? events : std::vector<EngineMidiEvent> {} } }, 1);
-                level.push_back(part->voiceForTesting(0).ampLevel());
-            }
-        };
-        follow(at(0.05), { on(48, 1.0f) });
-        const auto strike = level.size();
-        follow(at(0.05), { on(36, 40.0f / 127.0f) });
-        float own = 0.0f, atStrike = 0.0f;
-        for (std::size_t i = ix(0.004); i < strike; ++i)
-            own = std::max(own, std::abs(level[i] - level[i - 1]));
-        for (std::size_t i = strike; i < level.size(); ++i)
-            atStrike = std::max(atStrike, std::abs(level[i] - level[i - 1]));
-        logMessage("Kit: a ringing drum at " + juce::String(level[strike - 1], 3) + " struck by a soft kick: its level's largest step "
-                   + juce::String(atStrike, 5) + ", its own decay's " + juce::String(own, 5) + "; then " + juce::String(level.back(), 3));
-        expectLessThan(atStrike, std::max(own, 1.0e-6f) * 1.001f, "the ringing drum's level moves no faster than its own decay");
     }
 
     /** Audit M7: a voice whose amplifier is under 1e-4 is restarted with no steal fade, though the processors can make
@@ -1027,7 +984,7 @@ private:
     /** L5: LoFi Bandwidth and the Drive's Tone switch their low-pass out at 0.999 and brought it back from the state it
         had when it stopped; the low-pass at 20 kHz against none is a step too. Each value swept by a 2 Hz sine across
         its top on a held sound: no millisecond above 3 kHz more than 10 dB over the same render held at 0.98 (they
-        were 59 to 69 dB over). The same kind tested first: Noise Tone, the Modern kick's Tone, LoFi Rate and the
+        were 59 to 69 dB over). The same kind tested first: Noise Tone, LoFi Rate and the
         plate's Low Cut at its bottom (6.7 dB over its held render, the same with its state following: the sweep's own). */
     void bypassPoints()
     {
@@ -1035,8 +992,7 @@ private:
         // In a voice: LFO 1, 2 Hz, on one value of a slot, against the value held.
         struct VoiceCase { const char* name; bool generator; int type; int parameter; float centre, depth; int note; double seconds; };
         for (const VoiceCase c : { VoiceCase { "the Drive's Tone", false, processorType::drive, DriveProcessor::tone, 0.985f, 0.015f, 57, 1.5 },
-                                   VoiceCase { "Noise Tone", true, generatorType::noise, NoiseGenerator::tone, 0.95f, 0.05f, 57, 1.5 },
-                                   VoiceCase { "Kick Tone", true, generatorType::kick, KickGenerator::tone, 0.95f, 0.05f, 36, 1.0 } })
+                                   VoiceCase { "Noise Tone", true, generatorType::noise, NoiseGenerator::tone, 0.95f, 0.05f, 57, 1.5 } })
         {
             const auto render = [&](bool swept)
             {
@@ -1050,8 +1006,6 @@ private:
                     for (int i = 0; i < d.usedParams; ++i)
                         slot[static_cast<std::size_t>(i)] = unitsToNormalised(d.params[static_cast<std::size_t>(i)], d.params[static_cast<std::size_t>(i)].def);
                 }
-                if (c.type == generatorType::kick && c.generator) // the 808's Tone is its circuit's VR5: the Modern kick's one-pole
-                    slot[KickGenerator::model] = unitsToNormalised(KickGenerator::descriptor().params[KickGenerator::model], 2.0f);
                 slot[static_cast<std::size_t>(c.parameter)] = swept ? c.centre : 0.98f;
                 if (swept)
                 {
@@ -1759,16 +1713,10 @@ private:
         return out;
     }
 
-    /** The key each generator type is played on: the drums' own instruments, the rest an A. */
-    static int keyFor(int type)
+    /** The key each generator type is played on: an A. */
+    static int keyFor(int)
     {
-        switch (type)
-        {
-            case generatorType::kick: case generatorType::drums808: return 36;
-            case generatorType::metal808: return 42;
-            case generatorType::snareClap808: return 38;
-            default: return 57;
-        }
+        return 57;
     }
 
     static PartSettings generatorSound(int type)
@@ -2046,7 +1994,6 @@ private:
                                    ListCase { "Noise White to Brown", true, generatorType::noise, NoiseGenerator::type, 0.0f, 4.0f },
                                    ListCase { "Noise Pink to Band", true, generatorType::noise, NoiseGenerator::type, 1.0f, 2.0f },
                                    ListCase { "Chip output Chip to Clean", true, generatorType::chip, ChipGenerator::output, 0.0f, 1.0f },
-                                   ListCase { "Kick model 808 to Modern", true, generatorType::kick, KickGenerator::model, 0.0f, 2.0f },
                                    ListCase { "Ladder LP24 to HP12", false, processorType::ladder, LadderProcessor::mode, 0.0f, 3.0f },
                                    ListCase { "SVF LP to HP", false, processorType::svf, SvfProcessor::mode, 0.0f, 1.0f },
                                    ListCase { "SVF Clean to SID 6581", false, processorType::svf, SvfProcessor::character, 0.0f, 1.0f },

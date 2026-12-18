@@ -1,9 +1,13 @@
 # CoolSynth engine
 
-The sound engine of CoolSynth and CoolSynth 808: the V3 synthesizer, its circuit models of the TR-808, TR-909 and
-TB-303, the arpeggiator and effects, the beat sync, and the flight recorder they log to. C++20 on JUCE 9.
+The sound engine of CoolSynth: the V3 synthesizer, its arpeggiator and effects, the beat sync, and the flight
+recorder they log to. C++20 on JUCE 9.
 
 It moved here from CoolSynth's repository on 2026-11-23, with its history (CoolSynth's decision D265).
+
+It is CoolSynth's engine and nothing else (CoolSynth's D593). The circuit models of the TR-808, TR-909 and TB-303,
+the 808 kit's play, its circuit watch and step sequencer left it in December 2026: each machine app carries its own
+copy in its own repository. The tag `machines-last` marks the last commit that holds them.
 
 ## Using it
 
@@ -21,8 +25,8 @@ target_link_libraries(MyApp PRIVATE coolsynth_engine)
 - `cmake/CoolSynthFlags.cmake` holds the settings every CoolSynth program shares: the C++ runtime, and a Debug
   build compiled optimised so it plays in real time.
 - `COOLSYNTH_ENGINE_TESTS` (on by default) builds the engine's own test program, `CoolSynthEngineTests`.
-- `EngineV3` holds the whole engine by default, about 640 MB at 48 kHz. A program that plays one layer with no
-  effects passes `EngineShape::singleLayer()` and holds about 35 MB (CoolSynth's D270).
+- `EngineV3` holds the whole engine by default, about 640 MB at 48 kHz. An `EngineShape` with the other sounds,
+  layer B and the effects left out holds about 35 MB (CoolSynth's D270).
 
 ## Building and testing it on its own
 
@@ -41,11 +45,10 @@ ctest --test-dir coolsynth-engine/build -C Debug --output-on-failure
 
 ## Where things are
 
-- `src/synth/v3`: the engine, its generators, processors and effects; `src/synth`: the arpeggiator, the global
-  effects and the step sequencer of CoolSynth 808 (`StepSequencer`); `src/diagnostics`: the flight recorder and the
-  audio-thread allocation alarm.
-- `src/synth/v3/Tb303Lid.h`: the TB-303 voice's lid tap, every drawn part's current and node's voltage under the
-  names of CoolSynth 303's Under the Lid drawing.
+- `src/synth/v3`: the engine, its generators, processors and effects; `src/synth`: the arpeggiator and the global
+  effects; `src/diagnostics`: the flight recorder and the audio-thread allocation alarm.
+- A source type's number is saved in every sound: fixed for good. Types 11 to 15, the machine sources that left,
+  keep their places as silent stand-ins (`RetiredGenerator`), and new types come only at the end.
 - `src/synth/v3/LiveTap.h`: the live tap, a record of what the playing sound just did (sources, what each slot was
   given, envelopes, effect values, peaks), published once per block for a window to read (CoolSynth's D375, WP02);
   since D382 the engine publishes it after its sum and soft clip, with the main output's peak and a clip flag, and the
@@ -67,7 +70,5 @@ ctest --test-dir coolsynth-engine/build -C Debug --output-on-failure
   audio thread. The design is CoolSynth's `docs/research/beat-sync-protocol.md`.
 - `tools/beatsync-probe`: a console peer that joins the session and logs every datagram, the timeline and the clock
   offset (`BeatSyncProbe`, built when the engine is built on its own; `--loopback`, `--seconds N`, `--no-pings`).
-- `tools/tr808`, `tools/kick808`, `tools/kick909`, `tools/tb303`: the ngspice netlists the circuit models are checked against, and
-  their render scripts; `tests/data`: the renders the tests compare with.
 - The design and research notes the code cites (`docs/design/DESIGN_V3.md`, `docs/research/...`) stay in
   CoolSynth's repository: https://github.com/tomcoolpxl/CoolSynth/tree/main/docs

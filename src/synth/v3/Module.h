@@ -74,7 +74,6 @@ namespace coolsynth::synth::v3
     enum class Combine : int { off = 0, sync, ring, fm, am, live };
 
     class LiveBuffer; // LiveBuffer.h: a voice's recording of the generator before a live Grain slot
-    class CircuitWatch; // CircuitWatch.h: the 808's instruments' levels, for a panel (CoolSynth's D313)
 
     /**
         What a generator hands the next one for its combine mode, in its own output time.
@@ -101,10 +100,6 @@ namespace coolsynth::synth::v3
         int userSound = -1;               // generators: a handle of the user's own sound (UserLibrary), or -1
         LiveBuffer* live = nullptr;       // a Grain slot with combine Live: the voice's recording to write and read
         std::uint32_t* takeTurn = nullptr; // a sampled instrument's takes come round in turn: the part's own count (D162 rule 3)
-        CircuitWatch* watch = nullptr;     // the 808's generators: where their instruments' levels go; null, none (D313)
-        // The 808's generators: the voice's taps, one per CircuitWatch light, for the drums on their own outputs
-        // (CoolSynth's D343); a separated light's is written every sample, a null one (or null taps) is in the mix.
-        float* const* taps = nullptr;
         // Set by the slot: what this module was given in its last sub-block (at its first, these values), so a module
         // can ramp a value across the sub-block instead of stepping it (the click fixes). Null (a module driven on its
         // own): no ramp.
@@ -273,31 +268,7 @@ namespace coolsynth::synth::v3
                 emplaceImpl(variant, index, std::index_sequence_for<Ts...> {});
             }
 
-            /** True when the type, with these knob values, starts every note from silence by itself (a circuit at
-                rest), so the voice may open its amplifier at once (D251). Types that do not say do not. */
-            static bool startsFromRest(int index, const float* params) noexcept
-            {
-                return startsFromRestImpl(index, params, std::index_sequence_for<Ts...> {});
-            }
-
         private:
-            template <typename T>
-            static bool startsFromRestOf(const float* params) noexcept
-            {
-                if constexpr (requires { T::startsFromRest(params); })
-                    return T::startsFromRest(params);
-                else
-                    return false;
-            }
-
-            template <std::size_t... I>
-            static bool startsFromRestImpl(int index, const float* params, std::index_sequence<I...>) noexcept
-            {
-                bool result = false;
-                ((static_cast<int>(I) == index ? static_cast<void>(result = startsFromRestOf<Ts>(params)) : void()), ...);
-                return result;
-            }
-
             template <std::size_t... I>
             static void emplaceImpl(std::variant<Ts...>& variant, int index, std::index_sequence<I...>) noexcept
             {
@@ -330,8 +301,6 @@ namespace coolsynth::synth::v3
 
         static const ModuleDescriptor& descriptorFor(int typeIndex) { return Types::descriptor(typeIndex); }
         static SlotTypeTable typeTable() noexcept { return { typeCount, &Types::descriptor }; }
-        /** The type with these knob values starts every note from silence by itself (D251). */
-        static bool startsFromRest(int typeIndex, const float* params) noexcept { return Types::startsFromRest(typeIndex, params); }
 
         /** Message thread. Sizes both arenas and the scratch, applies a pending type at once, prepares the active module. */
         void prepare(double newSampleRate, int newMaxSubBlock, std::uint32_t seed = 0)
@@ -471,32 +440,6 @@ namespace coolsynth::synth::v3
             }, instances[active].module);
         }
 
-        /** The kit types (the 808 families): their quietest ringing instrument's level, -1 when none rings or the type
-            is no kit. Asked by the overload's emergency (D222, D258). */
-        [[nodiscard]] float quietestInstrumentLevel() const noexcept
-        {
-            return std::visit([](const auto& module)
-            {
-                if constexpr (requires { module.quietestInstrumentLevel(); })
-                    return module.quietestInstrumentLevel();
-                else
-                    return -1.0f;
-            }, instances[active].module);
-        }
-
-        /** The kit types: their quietest ringing instrument fades out over the steal fade, the others ring on (D258).
-            False when none rings or the type is no kit. */
-        bool shedQuietestInstrument() noexcept
-        {
-            return std::visit([](auto& module)
-            {
-                if constexpr (requires { module.shedQuietestInstrument(); })
-                    return module.shedQuietestInstrument();
-                else
-                    return false;
-            }, instances[active].module);
-        }
-
         /** Generator slots: true when the module can make no sound until a new note (a one-shot recording that has
             ended, an empty slot) and no other type is on its way in. Types that do not say are never silent. */
         [[nodiscard]] bool silentUntilNextNote() const noexcept
@@ -527,7 +470,7 @@ namespace coolsynth::synth::v3
         [[nodiscard]] bool typeSettled() const noexcept { return fadeRemaining <= 0 && pendingType.load(std::memory_order_relaxed) < 0; }
 
         /** The layer in legato: the voice slides to another key without a restart. The types that take it hear the key
-            and its velocity (the TB-303's slide, which keeps its envelopes and takes the new note's accent, D242). */
+            and its velocity. */
         void legato(int noteNumber, float velocity) noexcept
         {
             lastNote.noteNumber = noteNumber;

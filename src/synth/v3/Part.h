@@ -29,10 +29,10 @@
     above the polyphony limit finish what they play and are not used again. Mono and legato play
     one voice from a note stack with last, low or high priority and return to a held key on
     release; legato keeps the envelopes running across overlapping keys. Unison stacks 2 to 8
-    voices on one note, spread in pitch and across the stereo field. Kit (D252) plays a drum kit on
-    one voice, the one that holds the kit's generators (the 808 Drums): each note strikes its
-    instrument in it, note-offs are ignored and nothing is stolen, and the voice lets go once every
-    instrument has rung out. Glide can be limited to overlapping keys.
+    voices on one note, spread in pitch and across the stereo field. Kit (D252) plays every note on
+    one voice: each note strikes it again, note-offs are ignored and nothing is stolen, and the
+    voice lets go once it has rung out. It was made for the 808 kit sources, which left in CoolSynth
+    0.21.0 (D593); a sound saved in it still plays so. Glide can be limited to overlapping keys.
 
     The global LFOs, the step modulator, the chaos source and the smoothed macros run whether or
     not anything sounds, one value per voice sub-block; the LFOs and the step modulator restart
@@ -119,36 +119,30 @@ namespace coolsynth::synth::v3
         /** The voices run near 96 kHz whatever the host's rate (D258): twice the host's up to 48 kHz, the host's own
             from 88.2 kHz, where twice would only double the work. */
         [[nodiscard]] static constexpr int oversampleFor(double hostSampleRate) noexcept { return hostSampleRate < 70000.0 ? 2 : 1; }
-        // prepare's `oversample` false runs the voices at the host's own rate whatever it is (the 808's Lightest
-        // accuracy, CoolSynth's D339): cheaper, the circuits' highs less exact.
+        // prepare's `oversample` false runs the voices at the host's own rate whatever it is (D339): cheaper, the
+        // highs less exact.
         static constexpr float voiceHeadroom = 0.5f;
 
         /** Message thread. Allocates the voice bus for blocks up to maxBlockSize; longer blocks are split. */
         void prepare(double hostSampleRate, int maxBlockSize, std::uint32_t seed, bool oversample = true);
-        /** Where the 808's generators report their instruments' levels (CoolSynth's D313); null, none. */
-        void setCircuitWatch(CircuitWatch* w) noexcept { watch = w; }
 
         /** Panic: silence, empty note stack, controllers at rest. */
         void reset() noexcept;
         /** Every random number of the layer back to where prepare left it: a defined start (D222). */
         void reseed() noexcept;
         /** The live emergency (D222): the quietest voice whose key is up and not held by the pedal, and its level;
-            -1 if there is none. fadeOutVoice lets it go over the steal fade. In the Kit mode the voice offers its
-            quietest ringing instrument instead, and only that instrument fades (D258). */
+            -1 if there is none. fadeOutVoice lets it go over the steal fade. */
         [[nodiscard]] int quietestReleased(float& level) const noexcept;
         void fadeOutVoice(int index) noexcept;
 
-        /** Writes (not adds) the part's host-rate output. Event offsets are relative to this call. `tapOut`, one per
-            CircuitWatch light (null where a light is in the mix; null for none): the 808's drums on their own
-            outputs, written too, at the host's rate (CoolSynth's D343). `live`: a window wants this block's live
-            record, so the voices keep what each slot is given (LiveTap.h). */
+        /** Writes (not adds) the part's host-rate output. Event offsets are relative to this call. `live`: a window
+            wants this block's live record, so the voices keep what each slot is given (LiveTap.h). */
         void render(float* left,
                     float* right,
                     int numSamples,
                     std::span<const EngineMidiEvent> events,
                     const PartSettings& settings,
                     const EngineTransportInfo& transport,
-                    float* const* tapOut = nullptr,
                     bool live = false) noexcept;
 
         /** The live tap (LiveTap.h), after a render: the newest sounding voice's sources, slots, offsets, envelopes and
@@ -253,7 +247,7 @@ namespace coolsynth::synth::v3
         static constexpr int maxHeldNotes = 32;
 
         void renderChunk(float* left, float* right, int n, std::span<const EngineMidiEvent> events, int offsetBase,
-                         const PartSettings& settings, const EngineTransportInfo& transport, float* const* tapOut) noexcept;
+                         const PartSettings& settings, const EngineTransportInfo& transport) noexcept;
         void renderSpan(int start, int count, const PartSettings& settings) noexcept;
         void handleEvent(const EngineMidiEvent& event, const PartSettings& settings) noexcept;
         void updateGlobals(const PartSettings& settings) noexcept;
@@ -302,11 +296,6 @@ namespace coolsynth::synth::v3
 
         std::vector<float> busLeft, busRight;
         HalfBandDecimator2x decimatorLeft, decimatorRight;
-        // The drums on their own outputs (CoolSynth's D343): a bus per light at the voices' rate, its own decimator,
-        // and the lights given a tap in this render call (a bit each; only those are worked on).
-        std::vector<float> tapBus;
-        std::array<HalfBandDecimator2x, CircuitWatch::lightCount> tapDecimators;
-        std::uint32_t tapsLive = 0;
         // The glass's traces (WP10), while the live tap is wanted: a bus per generator and processor slot at the voice
         // rate, each voice adding into it, and a ring per slot and the Amp at the host's rate.
         std::vector<float> traceBus;
@@ -326,7 +315,6 @@ namespace coolsynth::synth::v3
         Arpeggiator arpeggiator;
         VoiceGlobals globals;
         std::uint32_t takeTurn = 0; // the takes of a sampled instrument come round in turn, counted per part (D162 rule 3)
-        CircuitWatch* watch = nullptr; // the app's watch on the 808's circuits (D313)
         std::array<Lfo, globalLfoCount> globalLfos;
         std::vector<GlobalFrame> frames;
         GlobalFrame currentFrame {}; // the grid's frame now playing (TODO 50): its sources as worked out at its start

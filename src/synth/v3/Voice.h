@@ -16,7 +16,6 @@
 #endif
 
 #include "ChipGenerator.h"
-#include "CircuitWatch.h"
 #include "DiodeProcessor.h"
 #include "Envelope.h"
 #include "LiveBuffer.h"
@@ -24,7 +23,6 @@
 #include "Fm4Generator.h"
 #include "FmGenerator.h"
 #include "GrainGenerator.h"
-#include "KickGenerator.h"
 #include "LadderProcessor.h"
 #include "Lfo.h"
 #include "ModMatrix.h"
@@ -38,10 +36,6 @@
 #include "ShaperProcessors.h"
 #include "StringGenerator.h"
 #include "SvfProcessor.h"
-#include "Tb303Generator.h"
-#include "Tr808DrumsGenerator.h"
-#include "Tr808MetalGenerator.h"
-#include "Tr808SnareClapGenerator.h"
 #include "VaGenerator.h"
 #include "WavetableGenerator.h"
 
@@ -75,10 +69,14 @@
 */
 namespace coolsynth::synth::v3
 {
+    // A type's number is its place here, saved in every patch and project: fixed for good. New types come only at the
+    // end; a type that leaves keeps its place as a RetiredGenerator, and its number is never given to another type.
+    // 11 to 15 are the machine sources that left in CoolSynth 0.21.0 (CoolSynth's D590, D593): the Kick, the TB-303 and
+    // the 808 kit's three; their code is at the engine's tag machines-last.
     using GeneratorTypes = std::variant<OffGenerator, VaGenerator, NoiseGenerator, FmGenerator, Fm4Generator, WavetableGenerator,
                                         StringGenerator, ModalGenerator, SampleGenerator, GrainGenerator, ChipGenerator,
-                                        KickGenerator, Tb303Generator, Tr808DrumsGenerator, Tr808MetalGenerator,
-                                        Tr808SnareClapGenerator>; // new types only at the end
+                                        RetiredGenerator<11>, RetiredGenerator<12>, RetiredGenerator<13>, RetiredGenerator<14>,
+                                        RetiredGenerator<15>>; // new types only at the end
     using ProcessorTypes = std::variant<OffProcessor, LadderProcessor, SvfProcessor, CrusherProcessor, FolderProcessor, DriveProcessor,
                                         FormantProcessor, CombProcessor, DiodeProcessor>; // new types only at the end
     using GeneratorSlot = Slot<GeneratorTypes>;
@@ -97,11 +95,11 @@ namespace coolsynth::synth::v3
         inline constexpr int sample = 8;
         inline constexpr int grain = 9;
         inline constexpr int chip = 10; // D230
-        inline constexpr int kick = 11; // D232
-        inline constexpr int tb303 = 12; // D242
-        inline constexpr int drums808 = 13; // D252
-        inline constexpr int metal808 = 14; // D254
-        inline constexpr int snareClap808 = 15; // D256
+        inline constexpr int kick = 11; // D232; retired (D590): plays as Off, the number never reused
+        inline constexpr int tb303 = 12; // D242; retired (D590): plays as Off, the number never reused
+        inline constexpr int drums808 = 13; // D252; retired (D593), as the Kick
+        inline constexpr int metal808 = 14; // D254; retired (D593)
+        inline constexpr int snareClap808 = 15; // D256; retired (D593)
     }
     namespace processorType
     {
@@ -125,11 +123,12 @@ namespace coolsynth::synth::v3
     static_assert(std::is_same_v<std::variant_alternative_t<generatorType::sample, GeneratorTypes>, SampleGenerator>);
     static_assert(std::is_same_v<std::variant_alternative_t<generatorType::grain, GeneratorTypes>, GrainGenerator>);
     static_assert(std::is_same_v<std::variant_alternative_t<generatorType::chip, GeneratorTypes>, ChipGenerator>);
-    static_assert(std::is_same_v<std::variant_alternative_t<generatorType::kick, GeneratorTypes>, KickGenerator>);
-    static_assert(std::is_same_v<std::variant_alternative_t<generatorType::tb303, GeneratorTypes>, Tb303Generator>);
-    static_assert(std::is_same_v<std::variant_alternative_t<generatorType::drums808, GeneratorTypes>, Tr808DrumsGenerator>);
-    static_assert(std::is_same_v<std::variant_alternative_t<generatorType::metal808, GeneratorTypes>, Tr808MetalGenerator>);
-    static_assert(std::is_same_v<std::variant_alternative_t<generatorType::snareClap808, GeneratorTypes>, Tr808SnareClapGenerator>);
+    static_assert(std::is_same_v<std::variant_alternative_t<generatorType::kick, GeneratorTypes>, RetiredGenerator<generatorType::kick>>);
+    static_assert(std::is_same_v<std::variant_alternative_t<generatorType::tb303, GeneratorTypes>, RetiredGenerator<generatorType::tb303>>);
+    static_assert(std::is_same_v<std::variant_alternative_t<generatorType::drums808, GeneratorTypes>, RetiredGenerator<generatorType::drums808>>);
+    static_assert(std::is_same_v<std::variant_alternative_t<generatorType::metal808, GeneratorTypes>, RetiredGenerator<generatorType::metal808>>);
+    static_assert(std::is_same_v<std::variant_alternative_t<generatorType::snareClap808, GeneratorTypes>, RetiredGenerator<generatorType::snareClap808>>);
+    static_assert(std::variant_size_v<GeneratorTypes> == 16); // the host's Type list: its length is fixed for good
     static_assert(std::is_same_v<std::variant_alternative_t<processorType::ladder, ProcessorTypes>, LadderProcessor>);
     static_assert(std::is_same_v<std::variant_alternative_t<processorType::svf, ProcessorTypes>, SvfProcessor>);
     static_assert(std::is_same_v<std::variant_alternative_t<processorType::folder, ProcessorTypes>, FolderProcessor>);
@@ -241,7 +240,6 @@ namespace coolsynth::synth::v3
         int frameCount = 0;
         int frameCarried = 0; // voice samples of frames[0] played before the render call: a sample at offset o is in frame (frameCarried + o) / maxSubBlock
         std::uint32_t* takeTurn = nullptr;   // the part's count of takes played: each part its own, no global (D162)
-        CircuitWatch* watch = nullptr;       // the app's watch on the 808's circuits, or none (CoolSynth's D313)
         bool live = false;                   // a window wants this block's live record: keep what each slot is given (LiveTap.h)
         // While live (WP10): one bus per generator and processor slot, at the host's rate from the render call's start,
         // that each voice adds its slot outputs into, as heard (after the slot's level and the voice's amplifier), every
@@ -377,10 +375,6 @@ namespace coolsynth::synth::v3
             not already fading. */
         void fadeOut() noexcept;
         [[nodiscard]] bool isFadingOut() const noexcept { return fadingOut; }
-        /** A kit voice (D258): the level of the quietest instrument ringing in any of its generators, -1 if none. */
-        [[nodiscard]] float quietestInstrumentLevel() const noexcept;
-        /** A kit voice: that instrument fades out, the voice and its other instruments ring on (D258). */
-        bool shedQuietestInstrument() noexcept;
         void kill() noexcept { reset(); }
         /** Let go and waiting for a slice to end before releasing (D207). */
         [[nodiscard]] bool isReleaseWaiting() const noexcept { return releaseWaiting; }
@@ -390,11 +384,8 @@ namespace coolsynth::synth::v3
         /** Key pressure and the expression pedal reach the matrix smoothed over about this long. */
         static constexpr float pressureSmoothingSeconds = 0.01f;
 
-        /** Adds the voice into left and right; and into `taps` (one per CircuitWatch light, null where a light is in
-            the mix; null for none) the 808's drums on their own outputs, as they would have sounded in the mix
-            (CoolSynth's D343). */
-        void render(float* left, float* right, int numSamples, const VoiceSettings& settings, const VoiceGlobals& globals,
-                    float* const* taps = nullptr) noexcept;
+        /** Adds the voice into left and right. */
+        void render(float* left, float* right, int numSamples, const VoiceSettings& settings, const VoiceGlobals& globals) noexcept;
 
         [[nodiscard]] bool isActive() const noexcept;
         [[nodiscard]] bool isReleased() const noexcept { return released; }
@@ -453,8 +444,7 @@ namespace coolsynth::synth::v3
             read once, as one sub-block of that length would read them, whatever host blocks it is played in. */
         void beginCell(int offset, int length, const VoiceSettings& settings, const VoiceGlobals& globals) noexcept;
         /** `n` samples of the cell from `cellDone` on, with the values beginCell read. */
-        void renderPiece(float* left, float* right, int offset, int n, const VoiceSettings& settings, const VoiceGlobals& globals,
-                         float* const* taps) noexcept;
+        void renderPiece(float* left, float* right, int offset, int n, const VoiceSettings& settings, const VoiceGlobals& globals) noexcept;
         void advancePitch(int n, const VoiceSettings& settings) noexcept;
         /** While a glide set in the sound moves the pitch: the sub-block that moves it glideStepSemitones at most. */
         [[nodiscard]] int glideSubBlock(const VoiceSettings& settings) const noexcept;
@@ -475,9 +465,6 @@ namespace coolsynth::synth::v3
         bool vcaSnap = true;
         std::array<Envelope::Parameters, envelopeCount> appliedEnvelopes {};
         std::array<float, maxSubBlock> ampBuffer {}, mixLeft {}, mixRight {};
-        // The drums on their own outputs (CoolSynth's D343), a sub-block per light: what a generator writes, then the
-        // voice's sum of them at their levels. On the heap, from prepare: a voice is kept in an array.
-        std::vector<float> tapMemory;
         ModSources sources;
         std::array<LiveSlot, generatorSlotCount + processorSlotCount> liveSlots {}; // what each slot was given, while live
 

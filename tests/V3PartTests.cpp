@@ -401,16 +401,16 @@ public:
                 expectLessThan(atRestart - own, 6.0, juce::String(c.name) + ": no tick at the restart");
             }
 
-            // The Kit: the 808 drums hold the voice while a drum rings, so a strike on a ringing kit restarts it. Its
-            // bass drum struck soft, then hard 100 ms later while the amplifier has decayed to 0.3 of the first peak:
-            // the amplifier climbs to the new peak from where it is. Followed sample by sample, its first step up must
-            // be a small part of its mean step (the attack's curve starts at 2.6 times it).
+            // The Kit: every note on its one voice, so a strike on a ringing voice restarts it. A saw struck soft, then
+            // hard 100 ms later while the amplifier has fallen to 0.3 of the first peak or below: the amplifier climbs to
+            // the new peak from where it is. Followed sample by sample, its first step up must be a small part of its
+            // mean step (the attack's curve starts at 2.6 times it).
             {
                 auto part = makePart();
                 PartSettings settings;
                 settings.playMode = PlayMode::kit;
                 auto& g = settings.voice.generators[0];
-                g.type = generatorType::drums808;
+                g.type = generatorType::va;
                 g.level = 0.5f;
                 const auto& d = GeneratorSlot::typeTable().descriptor(g.type);
                 for (int i = 0; i < d.usedParams; ++i)
@@ -730,7 +730,7 @@ public:
             expect(peak > 0.3f);
         }
 
-        // D270: a program that plays one layer with no effects (CoolSynth 808) holds one unit, one part, no slots.
+        // D270: an engine that plays one layer with no effects holds one unit, one part, no slots.
         beginTest("a_single_layer_engine_sounds_as_the_whole_one_and_ignores_what_it_leaves_out");
         {
             auto renderAll = [&](EngineV3& engine, const EngineSettings& s, std::vector<EngineMidiEvent> events, int blocks)
@@ -747,7 +747,7 @@ public:
                 return out;
             };
             auto whole = std::make_unique<EngineV3>();
-            auto lean = std::make_unique<EngineV3>(EngineShape::singleLayer());
+            auto lean = std::make_unique<EngineV3>(EngineShape { false, false, false });
             whole->prepare(kRate, kBlock, 2);
             lean->prepare(kRate, kBlock, 2);
 

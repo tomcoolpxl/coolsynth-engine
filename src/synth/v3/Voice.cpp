@@ -22,7 +22,8 @@ namespace coolsynth::synth::v3
 
         /** How a list or a mode inside a slot changes under a sounding note (the click fixes' "Lists and modes", each
             measured on an open sound): those that stepped crossfade the slot's old settings into the new through the
-            type crossfade; a kick's model fades the ringing kick out, the new model sounding from the next strike. */
+            type crossfade; fadeOut fades the old one out, the new sounding from the next strike (the Kick's model had it,
+            until the Kick left, D590). */
         ListChange listChange(bool generator, int type, int parameter) noexcept
         {
             if (generator)
@@ -33,7 +34,6 @@ namespace coolsynth::synth::v3
                     case generatorType::wavetable: return parameter == WavetableGenerator::unison ? ListChange::crossfade : ListChange::atOnce;
                     case generatorType::fm4:
                         return parameter >= Fm4Generator::wave1 && parameter <= Fm4Generator::wave4 ? ListChange::crossfade : ListChange::atOnce;
-                    case generatorType::kick: return parameter == KickGenerator::model ? ListChange::fadeOut : ListChange::atOnce;
                     default: return ListChange::atOnce;
                 }
             }
@@ -54,7 +54,6 @@ namespace coolsynth::synth::v3
     void Voice::prepare(double newSampleRate, std::uint32_t seed)
     {
         sampleRate = static_cast<float>(std::max(1000.0, newSampleRate));
-        tapMemory.assign(static_cast<std::size_t>(2 * CircuitWatch::lightCount * maxSubBlock), 0.0f);
         if (liveBuffer == nullptr)
             liveBuffer = std::make_unique<LiveBuffer>();
         liveBuffer->prepare(newSampleRate);
@@ -301,7 +300,7 @@ namespace coolsynth::synth::v3
         polyPressure = 0.0f; // another key now: its own pressure starts at 0
         retarget(start.note, start.detuneCents, start.glideFrom >= 0);
         for (auto& g : generators)
-            g.slot.legato(start.note, start.velocity); // a TB-303 slides, and hears the key's accent (D242)
+            g.slot.legato(start.note, start.velocity); // a type that slides hears the key and its velocity
     }
 
     void Voice::fadeOut() noexcept
@@ -311,28 +310,6 @@ namespace coolsynth::synth::v3
         stealRemaining = stealTotal;
         fadingOut = true;
         cellDone = 0; // the fade's cells start here
-    }
-
-    float Voice::quietestInstrumentLevel() const noexcept
-    {
-        float quietest = -1.0f;
-        for (const auto& g : generators)
-            if (const float l = g.slot.quietestInstrumentLevel(); l >= 0.0f && (quietest < 0.0f || l < quietest))
-                quietest = l;
-        return quietest;
-    }
-
-    bool Voice::shedQuietestInstrument() noexcept
-    {
-        GeneratorState* best = nullptr;
-        float quietest = -1.0f;
-        for (auto& g : generators)
-            if (const float l = g.slot.quietestInstrumentLevel(); l >= 0.0f && (quietest < 0.0f || l < quietest))
-            {
-                quietest = l;
-                best = &g;
-            }
-        return best != nullptr && best->slot.shedQuietestInstrument();
     }
 
     void Voice::release(float velocity) noexcept
@@ -473,20 +450,6 @@ namespace coolsynth::synth::v3
             if (modDestination::isEnvelopeTime(settings.matrix.slots[static_cast<std::size_t>(i)].destination))
                 noteSlots[static_cast<std::size_t>(noteSlotCount++)] = settings.matrix.slots[static_cast<std::size_t>(i)];
 
-        // A voice whose generators all start each note from silence by themselves (the kicks' circuits) need not fade
-        // its amplifier in: that guard would fade in their click (D251). An empty slot is silent.
-        bool fromRest = false;
-        for (std::size_t i = 0; i < generators.size(); ++i)
-        {
-            const auto& s = settings.generators[i];
-            const int type = std::clamp(s.type, 0, GeneratorSlot::typeCount - 1);
-            if (type == generatorType::off || ! s.on)
-                continue;
-            fromRest = GeneratorSlot::startsFromRest(type, s.p.data());
-            if (! fromRest)
-                break;
-        }
-
         accentAmount = std::clamp(settings.accentAmount, 0.0f, 1.0f); // D588
         env2DecaySeconds = settings.envelopes[1].decay * settings.envelopes[1].times;
         for (std::size_t i = 0; i < envelopes.size(); ++i)
@@ -494,9 +457,7 @@ namespace coolsynth::synth::v3
             auto parameters = settings.envelopes[i];
             if (i == 0)
             {
-                // The amplifier never switches on or off in less than a click-free time, but for a note from silence
-                // on generators that start from rest: there the attack knob's bottom (its 0.5 ms) is at once.
-                parameters.attackFromSilence = fromRest ? (parameters.attack <= minAmpAttackSeconds ? 0.0f : parameters.attack) : -1.0f;
+                // The amplifier never switches on or off in less than a click-free time.
                 parameters.attack = std::max(parameters.attack, minAmpAttackSeconds);
                 parameters.release = std::max(parameters.release, minAmpReleaseSeconds);
             }
@@ -525,8 +486,7 @@ namespace coolsynth::synth::v3
         }
     }
 
-    void Voice::render(float* left, float* right, int numSamples, const VoiceSettings& settings, const VoiceGlobals& globals,
-                       float* const* taps) noexcept
+    void Voice::render(float* left, float* right, int numSamples, const VoiceSettings& settings, const VoiceGlobals& globals) noexcept
     {
         if (! isActive())
             return;
@@ -553,7 +513,7 @@ namespace coolsynth::synth::v3
             }
             const int n = std::min(cellLength - cellDone, numSamples - done);
 
-            renderPiece(left + done, right + done, done, n, settings, globals, taps);
+            renderPiece(left + done, right + done, done, n, settings, globals);
             cellDone += n;
             done += n;
 
@@ -830,8 +790,7 @@ namespace coolsynth::synth::v3
         }
     }
 
-    void Voice::renderPiece(float* left, float* right, int offset, int n, const VoiceSettings& settings, const VoiceGlobals& globals,
-                            float* const* taps) noexcept
+    void Voice::renderPiece(float* left, float* right, int offset, int n, const VoiceSettings& settings, const VoiceGlobals& globals) noexcept
     {
         const int at = cellDone; // where in the cell this piece starts
 
@@ -880,29 +839,6 @@ namespace coolsynth::synth::v3
             for (int s = traceFirst; s < n; s += traceStride)
                 traceGain[s] = 0.5f * gainAt(s);
 
-        // The drums on their own outputs (CoolSynth's D343), the lights whose taps are given (`taps` from the render
-        // call's start, so `offset` on): a scratch per light for each generator in turn, and the voice's sum of them.
-        constexpr int lightCount = CircuitWatch::lightCount;
-        std::array<float*, lightCount> scratch;
-        std::array<float*, lightCount> voiceTaps;
-        std::uint32_t separate = 0;
-        if (taps != nullptr)
-        {
-            scratch.fill(nullptr);
-            for (int l = 0; l < lightCount; ++l)
-            {
-                const auto i = static_cast<std::size_t>(l);
-                voiceTaps[i] = tapMemory.data() + static_cast<std::size_t>((lightCount + l) * maxSubBlock);
-                if (taps[i] == nullptr)
-                    continue;
-                separate |= 1u << l;
-                scratch[i] = tapMemory.data() + static_cast<std::size_t>(l * maxSubBlock);
-                std::fill_n(voiceTaps[i], n, 0.0f);
-            }
-            if (separate == 0u)
-                taps = nullptr;
-        }
-
         GeneratorLink previous {};
         for (std::size_t i = 0; i < generators.size(); ++i)
         {
@@ -913,15 +849,6 @@ namespace coolsynth::synth::v3
             params.cellDone = at;
             params.live = i == cellLiveSlot ? liveBuffer.get() : nullptr;
             params.takeTurn = globals.takeTurn;
-            params.watch = globals.watch;
-            if (taps != nullptr)
-            {
-                // only the 808's generators write their lights: the rest of the scratch must read 0
-                for (int l = 0; l < lightCount; ++l)
-                    if (((separate >> l) & 1u) != 0u)
-                        std::fill_n(scratch[static_cast<std::size_t>(l)], n, 0.0f);
-                params.taps = scratch.data();
-            }
 
             g.slot.setLink(params.combine != Combine::off ? previous : GeneratorLink {});
             g.slot.process(g.left.data(), g.right.data(), n, params);
@@ -963,24 +890,7 @@ namespace coolsynth::synth::v3
                 for (int s = traceFirst; s < n; s += traceStride)
                     *out++ += (gl[s] + gr[s]) * (start + step * static_cast<float>(s + 1)) * traceGain[s];
             }
-            // Each tap at the same level, sample for sample.
-            for (int l = 0; taps != nullptr && l < lightCount; ++l)
-            {
-                if (((separate >> l) & 1u) == 0u)
-                    continue;
-                const float* in = scratch[static_cast<std::size_t>(l)];
-                float* out = voiceTaps[static_cast<std::size_t>(l)];
-                float tapLevel = start;
-                for (int s = 0; s < n; ++s)
-                {
-                    tapLevel += step;
-                    out[s] += in[s] * tapLevel;
-                }
-            }
         }
-
-        // The processors run on the mix alone: the taps pass them by. The 808's kit runs none, so its drums sound on
-        // their own outputs as in the mix.
 
         for (std::size_t j = 0; j < processors.size(); ++j)
         {
@@ -1023,20 +933,6 @@ namespace coolsynth::synth::v3
             right[s] += outRight;
             peak = std::max(peak, std::max(std::abs(outLeft), std::abs(outRight)));
         }
-        // The taps at the same gain into the part's (D343); they count as the voice's output too.
-        for (int l = 0; taps != nullptr && l < lightCount; ++l)
-        {
-            if (((separate >> l) & 1u) == 0u)
-                continue;
-            const float* in = voiceTaps[static_cast<std::size_t>(l)];
-            float* out = taps[l] + offset;
-            for (int s = 0; s < n; ++s)
-            {
-                const float tap = in[s] * gainAt(s);
-                out[s] += tap;
-                peak = std::max(peak, std::abs(tap));
-            }
-        }
         lastSubBlockPeak = peak;
     }
 
@@ -1044,8 +940,7 @@ namespace coolsynth::synth::v3
     {
         const auto pitched = [](int type)
         {
-            return type != generatorType::off && type != generatorType::noise && type != generatorType::kick
-                   && type != generatorType::drums808 && type != generatorType::metal808 && type != generatorType::snareClap808;
+            return type != generatorType::off && type != generatorType::noise && type < generatorType::kick; // 11 on: retired, silent
         };
         const float centre = std::pow(2.0f, -note.detuneCents / 1200.0f);
         if (stage >= 0 && stage < static_cast<int>(generators.size()))
