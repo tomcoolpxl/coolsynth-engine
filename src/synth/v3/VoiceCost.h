@@ -59,7 +59,7 @@ namespace coolsynth::synth::v3::voiceCost
         // the voice's own (the clap 19.6 and 17.2, the snare 16.2 and 15.3).
         0.04f, 0.12f,
         //  Off   Ladder SVF  Crush Folder Drive Formant Comb  Diode
-        { 0.0f, 0.56f, 0.17f, 0.04f, 0.23f, 0.48f, 0.23f, 0.28f, 0.50f }, // Diode: D588, to be measured
+        { 0.0f, 0.56f, 0.17f, 0.04f, 0.23f, 0.48f, 0.23f, 0.28f, 0.64f }, // Diode (D588): 1.15 x the Ladder, VA saw + Diode 11.20 % against + Ladder 10.47 %, the saw alone 5.80
         //  Off   Drive LoFi  Phaser Flanger Chorus Delay Reverb Comp  EQ    Pump  Grain Room  Pitch Stutter
         { 0.0f, 0.80f, 0.65f, 0.53f, 0.45f, 0.28f, 0.39f, 0.77f, 0.23f, 0.10f, 0.10f, 0.40f, 0.86f, 3.79f, 0.36f },
         5.54f,
