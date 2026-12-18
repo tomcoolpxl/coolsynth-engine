@@ -83,6 +83,7 @@ namespace coolsynth::synth::v3
 
     void Part::reset() noexcept
     {
+        accentCharge = 0.0f; // D588
         for (auto& v : voices)
             v.kill();
         state.fill({});
@@ -121,6 +122,7 @@ namespace coolsynth::synth::v3
 
     void Part::reseed() noexcept
     {
+        accentCharge = 0.0f; // D588: a defined start
         for (auto& v : voices)
             v.reseed();
         for (auto& l : globalLfos)
@@ -605,6 +607,12 @@ namespace coolsynth::synth::v3
     {
         const int offset = start * oversampleFactor;
         const int length = count * oversampleFactor;
+        if (accentCharge > 0.0f) // the accents' charge runs down with the time played (D588)
+        {
+            accentCharge *= std::exp(-static_cast<float>(count) / (accentChargeSeconds * static_cast<float>(hostRate)));
+            if (accentCharge < 1.0e-4f)
+                accentCharge = 0.0f;
+        }
 
         // The global sources for this span, one frame per voice sub-block.
         if (! macrosPrimed)
@@ -816,7 +824,7 @@ namespace coolsynth::synth::v3
                 if (settings.playMode == PlayMode::poly)
                     polyNoteOn(note, std::clamp(event.value, 0.0f, 1.0f), event.fromArp, settings);
                 else if (settings.playMode == PlayMode::kit)
-                    kitNoteOn(note, std::clamp(event.value, 0.0f, 1.0f), event.fromArp);
+                    kitNoteOn(note, std::clamp(event.value, 0.0f, 1.0f), event.fromArp, settings);
                 else
                     monoNoteOn(note, std::clamp(event.value, 0.0f, 1.0f), event.fromArp, settings);
                 startGain = 1.0f; // a note the part starts on its own (a held key coming back) plays whole
@@ -916,6 +924,16 @@ namespace coolsynth::synth::v3
         return glide ? lastNote : -1;
     }
 
+    void Part::markAccent(NoteStart& start, const PartSettings& settings) noexcept
+    {
+        const float amount = settings.voice.accentAmount;
+        if (amount <= 0.0f || start.velocity < settings.voice.accentThreshold - 1.0e-6f)
+            return;
+        start.accent = true;
+        start.accentBuild = 1.0f + accentBuildPerCharge * std::min(accentCharge, accentChargeMost);
+        accentCharge += 1.0f;
+    }
+
     void Part::polyNoteOn(int note, float velocity, bool fromArp, const PartSettings& settings) noexcept
     {
         const bool overlapping = heldCount > 0;
@@ -926,7 +944,14 @@ namespace coolsynth::synth::v3
         start.velocity = velocity;
         start.gain = startGain;
         start.glideFrom = glideSource(settings, overlapping);
+        // Slide (D588): a note over a held one glides from it in the slide's fixed time, whatever Glide is.
+        if (settings.voice.slideSeconds > 0.0f && overlapping && lastNote >= 0)
+        {
+            start.glideFrom = lastNote;
+            start.slideSeconds = settings.voice.slideSeconds;
+        }
         start.fromArp = fromArp;
+        markAccent(start, settings);
         const auto order = ++counter;
 
         // A key that is still sounding takes its own voice again, so repeated notes never stack.
@@ -1061,6 +1086,10 @@ namespace coolsynth::synth::v3
         monoVoiceCount = count;
 
         const bool glide = settings.voice.glideSeconds > 0.0f && monoNote >= 0 && (! settings.glideLegatoOnly || overlapping);
+        const bool slide = settings.voice.slideSeconds > 0.0f && monoNote >= 0 && overlapping; // D588: Slide rules here
+        NoteStart accent;
+        accent.velocity = velocity;
+        markAccent(accent, settings); // once for the key, whatever the unison
         const auto order = ++counter;
         for (int i = 0; i < count; ++i)
         {
@@ -1069,7 +1098,10 @@ namespace coolsynth::synth::v3
             start.note = note;
             start.velocity = velocity;
             start.gain = gain; // the key's own share: a key coming back plays as it was struck
-            start.glideFrom = glide ? monoNote : -1;
+            start.glideFrom = glide || slide ? monoNote : -1;
+            start.slideSeconds = slide ? settings.voice.slideSeconds : 0.0f;
+            start.accent = accent.accent;
+            start.accentBuild = accent.accentBuild;
             start.detuneCents = settings.unisonDetuneCents * u * (count > 1 ? 1.0f : 0.0f);
             start.pan = std::clamp(settings.unisonSpread * u, -1.0f, 1.0f);
             start.unisonIndex = i;
@@ -1089,7 +1121,7 @@ namespace coolsynth::synth::v3
         lastNote = note;
     }
 
-    void Part::kitNoteOn(int note, float velocity, bool fromArp) noexcept
+    void Part::kitNoteOn(int note, float velocity, bool fromArp, const PartSettings& settings) noexcept
     {
         // One voice holds the kit: the note strikes its instrument there, and the voice is let go at once, to end
         // when every instrument has rung out (the kit's generators hold the release while one rings).
@@ -1098,6 +1130,7 @@ namespace coolsynth::synth::v3
         start.velocity = velocity;
         start.gain = startGain;
         start.fromArp = fromArp;
+        markAccent(start, settings);
         auto& v = voices[0];
         v.strikeKit(start);
         v.release(0.0f);

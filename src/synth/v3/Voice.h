@@ -17,6 +17,7 @@
 
 #include "ChipGenerator.h"
 #include "CircuitWatch.h"
+#include "DiodeProcessor.h"
 #include "Envelope.h"
 #include "LiveBuffer.h"
 #include "LiveTap.h"
@@ -79,7 +80,7 @@ namespace coolsynth::synth::v3
                                         KickGenerator, Tb303Generator, Tr808DrumsGenerator, Tr808MetalGenerator,
                                         Tr808SnareClapGenerator>; // new types only at the end
     using ProcessorTypes = std::variant<OffProcessor, LadderProcessor, SvfProcessor, CrusherProcessor, FolderProcessor, DriveProcessor,
-                                        FormantProcessor, CombProcessor>; // new types only at the end
+                                        FormantProcessor, CombProcessor, DiodeProcessor>; // new types only at the end
     using GeneratorSlot = Slot<GeneratorTypes>;
     using ProcessorSlot = Slot<ProcessorTypes>;
 
@@ -112,6 +113,7 @@ namespace coolsynth::synth::v3
         inline constexpr int drive = 5;
         inline constexpr int formant = 6;
         inline constexpr int comb = 7;
+        inline constexpr int diode = 8; // CoolSynth's D588
     }
     static_assert(std::is_same_v<std::variant_alternative_t<generatorType::va, GeneratorTypes>, VaGenerator>);
     static_assert(std::is_same_v<std::variant_alternative_t<generatorType::noise, GeneratorTypes>, NoiseGenerator>);
@@ -133,6 +135,7 @@ namespace coolsynth::synth::v3
     static_assert(std::is_same_v<std::variant_alternative_t<processorType::folder, ProcessorTypes>, FolderProcessor>);
     static_assert(std::is_same_v<std::variant_alternative_t<processorType::drive, ProcessorTypes>, DriveProcessor>);
     static_assert(std::is_same_v<std::variant_alternative_t<processorType::comb, ProcessorTypes>, CombProcessor>);
+    static_assert(std::is_same_v<std::variant_alternative_t<processorType::diode, ProcessorTypes>, DiodeProcessor>);
 
     inline constexpr int generatorSlotCount = 3;
     inline constexpr int processorSlotCount = 3;
@@ -214,6 +217,14 @@ namespace coolsynth::synth::v3
         // 0..1: how much the part's GLFO1 depth follows the mod wheel, the same law (CoolSynth's D582); the part reads
         // it, for every voice and the effect routes alike
         float wheelToGlfo1 = 0.0f;
+        // Accent (CoolSynth's D588, the TB-303's accent as a voice setting): 0..1, 0 off. A note struck at or above
+        // accentThreshold (a velocity, 0..1) is louder, sends more of Env 2 where EG int's Target points, with Env 2's
+        // decay shortened, and accents close together build up (the part keeps the charge). See Voice.cpp's accent laws.
+        float accentAmount = 0.0f;
+        float accentThreshold = 100.0f / 127.0f;
+        // Slide (D588, the TB-303's slide): seconds, 0 off. A note that overlaps the one before glides from it in this
+        // fixed time whatever the interval, instead of by Glide's time and mode; Glide rules the other notes.
+        float slideSeconds = 0.0f;
         MatrixSettings matrix {};
     };
 
@@ -300,6 +311,9 @@ namespace coolsynth::synth::v3
         int unisonCount = 1;
         bool fromArp = false;
         float gain = 1.0f;         // the note's share in a velocity split between the layers (D190)
+        bool accent = false;       // struck at or above the layer's accent threshold (D588); the part decides
+        float accentBuild = 1.0f;  // the accents before it, still charged: 1 alone, up to accentBuildMost (D588)
+        float slideSeconds = 0.0f; // > 0: a slide into this note, in this fixed time, in place of Glide's (D588)
     };
 
     class Voice final
@@ -321,6 +335,14 @@ namespace coolsynth::synth::v3
         // EG int's Target switched under a note (CoolSynth's D582): the old target's share out and the new one's in, in a
         // straight line over this, so the cutoff and the pitch never jump.
         static constexpr float env2TargetGlideSeconds = 0.01f;
+        // Accent's laws (CoolSynth's D588), each times the layer's Accent amount a: the level times 1 + a (+6 dB at
+        // full, the 303's accent adding its envelope to the VCA's current); Env 2's dose times 1 + accentEnvelopeGain
+        // a build (EG int tripled at full, the 303's accent sweep beside its Env Mod); Env 2's times towards
+        // accentDecaySeconds at most (the 303's decay pot shorted out on an accent). The level glides over
+        // accentLevelSeconds when a slid-into note changes it.
+        static constexpr float accentEnvelopeGain = 2.0f;
+        static constexpr float accentDecaySeconds = 0.2f;
+        static constexpr float accentLevelSeconds = 0.003f;
 
         /** Message thread. sampleRate is the voice rate (twice the host rate in the engine). */
         void prepare(double sampleRate, std::uint32_t seed);
@@ -505,6 +527,21 @@ namespace coolsynth::synth::v3
         // a note moving it across in a straight line over env2TargetGlideSeconds; a fresh note takes the target as it is.
         std::array<float, env2Target::count> env2Weights { 1.0f, 0.0f, 0.0f };
         bool env2WeightsPrimed = false;
+        // Accent (D588): the layer's amount and Env 2's decay as last applied, read when a note starts its envelopes;
+        // the accent's level as it glides, primed at a fresh note.
+        float accentAmount = 0.0f;
+        float env2DecaySeconds = 0.2f;
+        float accentLevel = 1.0f;
+        bool accentLevelPrimed = false;
+        [[nodiscard]] float accentLevelTarget() const noexcept { return note.accent ? 1.0f + accentAmount : 1.0f; }
+        /** The glide in force: a slide's fixed time, or Glide's time, mode and down factor. */
+        struct GlideNow
+        {
+            float seconds = 0.0f;
+            bool byRate = false;
+            float downFactor = 1.0f;
+        };
+        [[nodiscard]] GlideNow glideNow(const VoiceSettings& settings) const noexcept;
         float driftStage = 0.0f;
         float driftValue = 0.0f;
         float driftTarget = 0.0f;

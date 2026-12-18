@@ -191,7 +191,7 @@ public:
             { "VA saw + Ladder", processorType::ladder }, { "VA saw + SVF", processorType::svf },
             { "VA saw + Crusher", processorType::crusher }, { "VA saw + Folder", processorType::folder },
             { "VA saw + Drive", processorType::drive }, { "VA saw + Formant", processorType::formant },
-            { "VA saw + Comb", processorType::comb },
+            { "VA saw + Comb", processorType::comb }, { "VA saw + Diode", processorType::diode },
         };
         for (const auto& [label, type] : processors)
         {
@@ -301,7 +301,7 @@ public:
             { "VA saw + Ladder", processorType::ladder }, { "VA saw + SVF", processorType::svf },
             { "VA saw + Crusher", processorType::crusher }, { "VA saw + Folder", processorType::folder },
             { "VA saw + Drive", processorType::drive }, { "VA saw + Formant", processorType::formant },
-            { "VA saw + Comb", processorType::comb },
+            { "VA saw + Comb", processorType::comb }, { "VA saw + Diode", processorType::diode },
         };
         for (const auto& [label, type] : processors)
         {

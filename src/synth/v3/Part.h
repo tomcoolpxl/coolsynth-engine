@@ -266,7 +266,7 @@ namespace coolsynth::synth::v3
         void monoNoteOn(int note, float velocity, bool fromArp, const PartSettings& settings) noexcept;
         void monoNoteOff(int note, float releaseVelocity, const PartSettings& settings) noexcept;
         void playMono(int note, float velocity, float gain, bool overlapping, bool fromArp, const PartSettings& settings) noexcept;
-        void kitNoteOn(int note, float velocity, bool fromArp) noexcept;
+        void kitNoteOn(int note, float velocity, bool fromArp, const PartSettings& settings) noexcept;
         [[nodiscard]] int pickVoice(int limit) const noexcept;
 
     public:
@@ -350,6 +350,15 @@ namespace coolsynth::synth::v3
         std::uint64_t counter = 0;
         int lastNote = -1;
         int monoNote = -1;
+        // Accent's build-up (D588): the charge left by the accents before, one per accent, falling by e every
+        // accentChargeSeconds; an accent opens 1 + accentBuildPerCharge x the charge (at most accentChargeMost) times
+        // as far. The TB-303's accent sweep: a 1 uF capacitor that does not empty between close accents (Whittle).
+        static constexpr float accentChargeSeconds = 0.25f;
+        static constexpr float accentBuildPerCharge = 0.25f;
+        static constexpr float accentChargeMost = 2.0f;
+        float accentCharge = 0.0f;
+        /** A note's accent and its build-up, from the layer's Accent and threshold; an accent adds to the charge. */
+        void markAccent(NoteStart& start, const PartSettings& settings) noexcept;
         int monoVoiceCount = 0;
         PlayMode currentMode = PlayMode::poly;
         bool sustainDown = false;

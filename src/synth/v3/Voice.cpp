@@ -267,7 +267,13 @@ namespace coolsynth::synth::v3
     {
         const float keyOctaves = (static_cast<float>(note.note) - 60.0f) / 12.0f;
         for (std::size_t i = 0; i < envelopes.size(); ++i)
-            envelopes[i].noteOn(note.velocity, keyOctaves, timeFactors[i], overSound);
+        {
+            float factor = timeFactors[i];
+            // An accent (D588): Env 2's times towards accentDecaySeconds for its decay, by the amount; never longer.
+            if (i == 1 && note.accent && accentAmount > 0.0f)
+                factor *= 1.0f + accentAmount * (std::min(1.0f, accentDecaySeconds / std::max(1.0e-4f, env2DecaySeconds)) - 1.0f);
+            envelopes[i].noteOn(note.velocity, keyOctaves, factor, overSound);
+        }
     }
 
     void Voice::legato(const NoteStart& start) noexcept
@@ -281,10 +287,17 @@ namespace coolsynth::synth::v3
         {
             pendingNote.note = start.note;
             pendingNote.detuneCents = start.detuneCents;
+            pendingNote.accent = start.accent;
+            pendingNote.accentBuild = start.accentBuild;
+            pendingNote.slideSeconds = start.slideSeconds;
             return;
         }
         note.note = start.note;
         note.detuneCents = start.detuneCents;
+        // A slid-into note brings its own accent (D588): its level glides there, its dose rides the envelope as it is.
+        note.accent = start.accent;
+        note.accentBuild = start.accentBuild;
+        note.slideSeconds = start.slideSeconds;
         polyPressure = 0.0f; // another key now: its own pressure starts at 0
         retarget(start.note, start.detuneCents, start.glideFrom >= 0);
         for (auto& g : generators)
@@ -370,6 +383,7 @@ namespace coolsynth::synth::v3
         lfoRestartOverSound = false;
         lfoRateScale = { 1.0f, 1.0f };
         vcaSnap = true;
+        accentLevelPrimed = false; // D588
 
         NoteContext context;
         context.noteNumber = start.note;
@@ -473,6 +487,8 @@ namespace coolsynth::synth::v3
                 break;
         }
 
+        accentAmount = std::clamp(settings.accentAmount, 0.0f, 1.0f); // D588
+        env2DecaySeconds = settings.envelopes[1].decay * settings.envelopes[1].times;
         for (std::size_t i = 0; i < envelopes.size(); ++i)
         {
             auto parameters = settings.envelopes[i];
@@ -675,6 +691,11 @@ namespace coolsynth::synth::v3
 
         evaluateMatrix(settings.matrix, sources, matrixOffsets);
 
+        // An accented note (D588) sends more of Env 2: EG int times 1 + accentEnvelopeGain x amount x its build-up.
+        float egInt = settings.env2ToP1;
+        if (note.accent && accentAmount > 0.0f)
+            egInt *= 1.0f + accentEnvelopeGain * accentAmount * note.accentBuild;
+
         // EG int's Target (CoolSynth's D582, the Korg minilogue xd's EG): Env 2 times env2ToP1 on P1's first parameter
         // (below), or on the pitch as a matrix row of that amount would put it: every generator's own pitch, so a source
         // that does not follow the keys moves too, or generator 2's alone. Cutoff alone keeps the sound bit for bit.
@@ -695,7 +716,7 @@ namespace coolsynth::synth::v3
                     w = k == target ? std::min(1.0f, w + step) : std::max(0.0f, w - step);
                 }
             }
-            const float semitones = settings.env2ToP1 * env2 * matrixPitchSemitones;
+            const float semitones = egInt * env2 * matrixPitchSemitones;
             if (const float all = env2Weights[env2Target::pitch]; all > 0.0f)
                 for (auto& g : matrixOffsets.generators)
                     g.pitchSemitones += all * semitones;
@@ -711,7 +732,23 @@ namespace coolsynth::synth::v3
         const float noteHz = dsp::pitchToHz(pitch);
 
         // The VCA ramps across the cell from the previous cell's gain, so a gating LFO does not click.
-        const float vcaTarget = std::clamp(1.0f + matrixOffsets.vca, 0.0f, 1.0f);
+        float vcaTarget = std::clamp(1.0f + matrixOffsets.vca, 0.0f, 1.0f);
+        // An accent (D588) raises the level; a slid-into note's change glides over accentLevelSeconds.
+        {
+            const float wanted = accentLevelTarget();
+            if (! accentLevelPrimed)
+            {
+                accentLevel = wanted;
+                accentLevelPrimed = true;
+            }
+            else if (accentLevel != wanted)
+            {
+                const float most = static_cast<float>(length) / (accentLevelSeconds * sampleRate);
+                accentLevel += std::clamp(wanted - accentLevel, -most, most);
+            }
+            if (accentLevel != 1.0f)
+                vcaTarget *= accentLevel;
+        }
         cellVcaFrom = vcaSnap ? vcaTarget : vcaGain;
         vcaSnap = false;
         vcaGain = vcaTarget;
@@ -775,10 +812,10 @@ namespace coolsynth::synth::v3
             p.slot.beginSubBlock();
             SlotOffsets offsets = matrixOffsets.processors[j];
             if (j == 0)
-                offsets.p[0] += settings.env2ToP1 * env2 * env2Weights[env2Target::cutoff] + settings.velocityToP1 * note.velocity;
+                offsets.p[0] += egInt * env2 * env2Weights[env2Target::cutoff] + settings.velocityToP1 * note.velocity;
             // Brightness opens or closes every filter of the sound together (D176); both filters' cutoff is their
             // first parameter, and they ramp it per sample.
-            if (const int type = settings.processors[j].type; type == processorType::ladder || type == processorType::svf)
+            if (const int type = settings.processors[j].type; type == processorType::ladder || type == processorType::svf || type == processorType::diode)
                 offsets.p[0] += brightness;
             const auto& ps = settings.processors[j];
             SlotParams params = buildSlotParams(p.slot.descriptor(), p.base, offsets);
@@ -1063,7 +1100,8 @@ namespace coolsynth::synth::v3
             pitchSliding = currentPitch != targetPitch;
             return;
         }
-        if (settings.glideSeconds <= 0.0f || glideSpan <= 0.0f)
+        const GlideNow glide = glideNow(settings);
+        if (glide.seconds <= 0.0f || glideSpan <= 0.0f)
         {
             currentPitch = targetPitch;
             return;
@@ -1071,19 +1109,20 @@ namespace coolsynth::synth::v3
         const float remaining = targetPitch - currentPitch;
         // By rate, the pitch covers an octave in the glide time (an analogue slew: a wider interval takes longer);
         // by time, the whole interval. A downward glide may be slower, as on a Minimoog.
-        const float seconds = settings.glideSeconds * (remaining < 0.0f ? std::clamp(settings.glideDownFactor, 0.25f, 4.0f) : 1.0f);
-        const float step = (settings.glideByRate ? 12.0f : glideSpan) * static_cast<float>(n) / (seconds * sampleRate);
+        const float seconds = glide.seconds * (remaining < 0.0f ? std::clamp(glide.downFactor, 0.25f, 4.0f) : 1.0f);
+        const float step = (glide.byRate ? 12.0f : glideSpan) * static_cast<float>(n) / (seconds * sampleRate);
         currentPitch = std::abs(remaining) <= step ? targetPitch : currentPitch + std::copysign(step, remaining);
     }
 
     int Voice::glideSubBlock(const VoiceSettings& settings) const noexcept
     {
-        if (settings.glideSeconds <= 0.0f || glideSpan <= 0.0f)
+        const GlideNow glide = glideNow(settings);
+        if (glide.seconds <= 0.0f || glideSpan <= 0.0f)
             return maxSubBlock;
         // The step advancePitch takes, per voice sample.
         const float remaining = targetPitch - currentPitch;
-        const float seconds = settings.glideSeconds * (remaining < 0.0f ? std::clamp(settings.glideDownFactor, 0.25f, 4.0f) : 1.0f);
-        const float perSample = (settings.glideByRate ? 12.0f : glideSpan) / (seconds * sampleRate);
+        const float seconds = glide.seconds * (remaining < 0.0f ? std::clamp(glide.downFactor, 0.25f, 4.0f) : 1.0f);
+        const float perSample = (glide.byRate ? 12.0f : glideSpan) / (seconds * sampleRate);
         if (perSample <= 0.0f)
             return maxSubBlock;
         // A power of two, so the cells divide the 32-sample grid: a host block of 16 samples or any power of two above
@@ -1093,6 +1132,14 @@ namespace coolsynth::synth::v3
         while (cell * 2 <= most)
             cell *= 2;
         return cell;
+    }
+
+    Voice::GlideNow Voice::glideNow(const VoiceSettings& settings) const noexcept
+    {
+        // A slide (D588): the note's own fixed time, a straight line whatever the interval, the same up and down.
+        if (note.slideSeconds > 0.0f)
+            return { note.slideSeconds, false, 1.0f };
+        return { settings.glideSeconds, settings.glideByRate, settings.glideDownFactor };
     }
 
     void Voice::advanceDrift(int n) noexcept

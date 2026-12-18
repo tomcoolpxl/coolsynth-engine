@@ -33,7 +33,7 @@ namespace coolsynth::synth::v3::voiceCost
         float voice = 0.0f;                                    // an empty voice: envelopes, matrix, the decimator
         std::array<float, 16> generator {};                    // by generatorType, one copy
         float vaCopy = 0.0f, wavetableCopy = 0.0f;             // each unison copy past the first
-        std::array<float, 8> processor {};                     // by processorType
+        std::array<float, 9> processor {};                     // by processorType
         std::array<float, insertType::count> effect {};        // by insertType, once for the sound
         float spectralPitch = 0.0f;                            // Pitch in its spectral mode, instead of its heads
         float svf6581 = 0.0f;                                  // the SVF in its SID 6581 character, instead of Clean's
@@ -58,8 +58,8 @@ namespace coolsynth::synth::v3::voiceCost
         // 808 Snare & Clap likewise (D257): its dearest alone, the maracas, 36.8 and 28.2 in two runs, their mean less
         // the voice's own (the clap 19.6 and 17.2, the snare 16.2 and 15.3).
         0.04f, 0.12f,
-        //  Off   Ladder SVF  Crush Folder Drive Formant Comb
-        { 0.0f, 0.56f, 0.17f, 0.04f, 0.23f, 0.48f, 0.23f, 0.28f },
+        //  Off   Ladder SVF  Crush Folder Drive Formant Comb  Diode
+        { 0.0f, 0.56f, 0.17f, 0.04f, 0.23f, 0.48f, 0.23f, 0.28f, 0.50f }, // Diode: D588, to be measured
         //  Off   Drive LoFi  Phaser Flanger Chorus Delay Reverb Comp  EQ    Pump  Grain Room  Pitch Stutter
         { 0.0f, 0.80f, 0.65f, 0.53f, 0.45f, 0.28f, 0.39f, 0.77f, 0.23f, 0.10f, 0.10f, 0.40f, 0.86f, 3.79f, 0.36f },
         5.54f,
