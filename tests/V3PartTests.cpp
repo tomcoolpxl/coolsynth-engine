@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <optional>
+#include <span>
 #include <set>
 #include <vector>
 
+#include "diagnostics/AudioThreadAlarm.h"
 #include "synth/v3/EngineV3.h"
 
 namespace
@@ -820,6 +823,99 @@ public:
             const auto b = renderAll(*used, sampled, { on(72) }, 10);
             expect(peakAbs(a) > 0.05f, "the take sounds");
             expect(a == b, "the same take as a fresh engine's");
+        }
+
+        wheelOnLayerLfo1();
+    }
+
+private:
+    // Wheel on GLFO1 (CoolSynth's D582, the panel's Layer LFO 1), wheelToLfo1's law: 1 - amount + amount x wheel.
+    void wheelOnLayerLfo1()
+    {
+        const auto settingsWith = [](float wheelAmount, bool routed)
+        {
+            auto s = basicPart(Wave::sine);
+            s.globalLfos[0].rateHz = 5.0f;
+            s.voice.wheelToGlfo1 = wheelAmount;
+            s.voice.env2Target = env2Target::pitch2; // the other new setting along, for the alarm and determinism below
+            s.voice.env2ToP1 = 0.1f;
+            if (routed)
+                s.voice.matrix.add({ ModSource::glfo1, modDestination::pitch, 2.0f / matrixPitchSemitones, ModSource::none, ModCurve::linear });
+            return s;
+        };
+        const auto play = [](const PartSettings& s, std::optional<float> wheelAt)
+        {
+            auto part = makePart();
+            std::vector<EngineMidiEvent> events;
+            if (wheelAt.has_value())
+                events.push_back(event(Type::modWheel, 0, *wheelAt));
+            events.push_back(on(57));
+            return render(*part, s, 48000, events);
+        };
+        const auto largest = [](const Rendered& a, const Rendered& b)
+        {
+            float most = 0.0f;
+            for (std::size_t i = 0; i < a.left.size(); ++i)
+                most = std::max({ most, std::abs(a.left[i] - b.left[i]), std::abs(a.right[i] - b.right[i]) });
+            return most;
+        };
+
+        beginTest("wheel_on_layer_lfo_1_at_0_changes_nothing");
+        {
+            const auto plain = play(settingsWith(0.0f, true), std::nullopt);
+            const auto wheelUp = play(settingsWith(0.0f, true), 1.0f);
+            expect(peakAbs(plain.left) > 0.1f, "it sounds");
+            expect(plain.left == wheelUp.left && plain.right == wheelUp.right, "at 0 the wheel moves nothing, sample for sample");
+        }
+
+        beginTest("wheel_on_layer_lfo_1_at_100_closed_with_the_wheel_down_whole_with_it_up");
+        {
+            const auto dry = play(settingsWith(1.0f, false), 0.0f);
+            const auto down = play(settingsWith(1.0f, true), 0.0f);
+            const auto moving = play(settingsWith(0.0f, true), std::nullopt);
+            logMessage("wheel down against no route: " + juce::String(largest(dry, down), 9) + " at most; the LFO moving against no route: "
+                       + juce::String(largest(dry, moving), 4));
+            expect(largest(dry, down) < 1.0e-6f, "the wheel down: Layer LFO 1 moves nothing");
+            expect(largest(dry, moving) > 0.05f, "the LFO set moves the pitch");
+
+            auto asSet = makePart(), byWheel = makePart();
+            (void) render(*asSet, settingsWith(0.0f, true), 50400, { on(57) }); // 5.25 cycles: near a peak
+            (void) render(*byWheel, settingsWith(1.0f, true), 50400, { event(Type::modWheel, 0, 1.0f), on(57) });
+            const float a = asSet->lastFrameForTesting().values[0], b = byWheel->lastFrameForTesting().values[0];
+            expect(std::abs(a - b) < 1.0e-6f && std::abs(a) > 0.0f, "the wheel up: the LFO whole, " + juce::String(a, 6) + " and " + juce::String(b, 6));
+            expect(std::abs(asSet->effectSources().get(ModSource::glfo1) - byWheel->effectSources().get(ModSource::glfo1)) < 1.0e-6f,
+                   "the effect routes read it the same");
+
+            auto half = makePart();
+            (void) render(*half, settingsWith(1.0f, true), 50400, { event(Type::modWheel, 0, 0.5f), on(57) });
+            expect(std::abs(half->lastFrameForTesting().values[0] - 0.5f * a) < 1.0e-5f, "the wheel half up: half the depth");
+        }
+
+        beginTest("wheel_and_eg_target_play_the_same_twice_and_allocate_nothing_on_the_audio_thread");
+        {
+            auto s = settingsWith(0.6f, true);
+            s.voice.generators[1] = s.voice.generators[0];
+            const auto a = play(s, 0.7f);
+            const auto b = play(s, 0.7f);
+            expect(a.left == b.left && a.right == b.right, "the same twice, sample for sample");
+
+            auto part = makePart();
+            (void) render(*part, s, kBlock * 4, { event(Type::modWheel, 0, 0.3f), on(57) });
+            const bool watching = coolsynth::diag::watchBlockingCalls();
+            coolsynth::diag::resetAudioAllocations();
+            std::vector<float> left(kBlock), right(kBlock);
+            {
+                const coolsynth::diag::AudioBlockScope block;
+                for (int i = 0; i < 200; ++i)
+                {
+                    const std::array<EngineMidiEvent, 1> wheel { event(Type::modWheel, 0, static_cast<float>(i % 10) / 9.0f) };
+                    s.voice.env2Target = i % env2Target::count; // the target switched under the note
+                    part->render(left.data(), right.data(), kBlock, std::span<const EngineMidiEvent>(wheel), s, {});
+                }
+            }
+            expectEquals(coolsynth::diag::audioAllocations.count.load(), 0, "no allocation");
+            if (watching)
+                expectEquals(coolsynth::diag::audioBlockingCalls.count.load(), 0, "no lock, wait, sleep or file");
         }
     }
 };

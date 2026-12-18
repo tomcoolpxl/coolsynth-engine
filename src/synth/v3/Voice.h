@@ -184,13 +184,25 @@ namespace coolsynth::synth::v3
         bool on = true; // switched off it is passed by (the Off type, through the type crossfade), its settings kept (D415)
     };
 
+    /** What env2ToP1 (the panel's EG int) moves (CoolSynth's D582, the Korg minilogue xd's EG Target): P1's first
+        parameter (a filter's cutoff), every generator's pitch, or generator 2's pitch alone. Saved in patches: new
+        targets only at the end. On pitch, 1 is matrixPitchSemitones (48), as a matrix row's amount. */
+    namespace env2Target
+    {
+        inline constexpr int cutoff = 0;
+        inline constexpr int pitch = 1;
+        inline constexpr int pitch2 = 2;
+        inline constexpr int count = 3;
+    }
+
     /** Everything a voice reads from the patch, once per block. */
     struct VoiceSettings
     {
         std::array<GeneratorSettings, generatorSlotCount> generators {};
         std::array<ProcessorSettings, processorSlotCount> processors {};
         std::array<Envelope::Parameters, envelopeCount> envelopes {}; // 1 drives the amplifier
-        float env2ToP1 = 0.0f;     // -1..1, normalised offset on the first parameter of P1 (a filter's cutoff)
+        float env2ToP1 = 0.0f;     // -1..1, normalised offset on the first parameter of P1 (a filter's cutoff), or on pitch (env2Target)
+        int env2Target = env2Target::cutoff; // what env2ToP1 moves; a switch under a note glides over env2TargetGlideSeconds
         float velocityToP1 = 0.0f; // -1..1, same destination, times the note velocity
         float brightness = 0.0f;   // normalised offset on every Ladder and SVF cutoff: knob 7, Brightness (D176)
         float glideSeconds = 0.0f; // constant time, whatever the interval (or the time for an octave: glideByRate)
@@ -199,6 +211,9 @@ namespace coolsynth::synth::v3
         float driftCents = 0.0f;   // depth of the slow per-voice pitch drift
         std::array<LfoSettings, localLfoCount> lfos {};
         float wheelToLfo1 = 0.0f;  // 0..1: how much LFO1's depth follows the mod wheel
+        // 0..1: how much the part's GLFO1 depth follows the mod wheel, the same law (CoolSynth's D582); the part reads
+        // it, for every voice and the effect routes alike
+        float wheelToGlfo1 = 0.0f;
         MatrixSettings matrix {};
     };
 
@@ -303,6 +318,9 @@ namespace coolsynth::synth::v3
         static constexpr float glideStepSemitones = 0.02f;
         // A combine mode switched under a note: the old mode's amount out and the new one's in over this each (audit L3).
         static constexpr float combineFadeSeconds = 0.005f;
+        // EG int's Target switched under a note (CoolSynth's D582): the old target's share out and the new one's in, in a
+        // straight line over this, so the cutoff and the pitch never jump.
+        static constexpr float env2TargetGlideSeconds = 0.01f;
 
         /** Message thread. sampleRate is the voice rate (twice the host rate in the engine). */
         void prepare(double sampleRate, std::uint32_t seed);
@@ -483,6 +501,10 @@ namespace coolsynth::synth::v3
         float expressionValue = 0.0f;  // the expression source, smoothed
         float wheelValue = 0.0f;       // the mod wheel, smoothed the same way (audit L10)
         bool pressurePrimed = false;   // a fresh note takes both values as they are, without a ramp
+        // How much of env2ToP1 goes to each target (cutoff, pitch, pitch 2; CoolSynth's D582): one at a time, a switch under
+        // a note moving it across in a straight line over env2TargetGlideSeconds; a fresh note takes the target as it is.
+        std::array<float, env2Target::count> env2Weights { 1.0f, 0.0f, 0.0f };
+        bool env2WeightsPrimed = false;
         float driftStage = 0.0f;
         float driftValue = 0.0f;
         float driftTarget = 0.0f;

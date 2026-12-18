@@ -122,6 +122,7 @@ namespace coolsynth::synth::v3
         envelopeHold = 0;
         polyPressure = 0.0f;
         pressurePrimed = false;
+        env2WeightsPrimed = false;
         silentSamples = 0;
         cellDone = 0;
     }
@@ -172,6 +173,7 @@ namespace coolsynth::synth::v3
         envelopeHold = generatorLatencySamples;
         polyPressure = 0.0f;     // a fresh note: no pressure of its own yet,
         pressurePrimed = false;  // and the keyboard's pressure and the pedal as they are now
+        env2WeightsPrimed = false; // and EG int's target as it is now (D582)
         if (liveBuffer != nullptr)
             liveBuffer->clear(); // a live grain cloud starts from this note, not the last one's tail
         ModSources base = globals.sources;
@@ -672,6 +674,35 @@ namespace coolsynth::synth::v3
         sources.set(ModSource::env3, env3);
 
         evaluateMatrix(settings.matrix, sources, matrixOffsets);
+
+        // EG int's Target (CoolSynth's D582, the Korg minilogue xd's EG): Env 2 times env2ToP1 on P1's first parameter
+        // (below), or on the pitch as a matrix row of that amount would put it: every generator's own pitch, so a source
+        // that does not follow the keys moves too, or generator 2's alone. Cutoff alone keeps the sound bit for bit.
+        {
+            const int target = std::clamp(settings.env2Target, 0, env2Target::count - 1);
+            if (! env2WeightsPrimed)
+            {
+                env2Weights = {};
+                env2Weights[static_cast<std::size_t>(target)] = 1.0f;
+                env2WeightsPrimed = true;
+            }
+            else
+            {
+                const float step = static_cast<float>(length) / (env2TargetGlideSeconds * static_cast<float>(sampleRate));
+                for (int k = 0; k < env2Target::count; ++k)
+                {
+                    auto& w = env2Weights[static_cast<std::size_t>(k)];
+                    w = k == target ? std::min(1.0f, w + step) : std::max(0.0f, w - step);
+                }
+            }
+            const float semitones = settings.env2ToP1 * env2 * matrixPitchSemitones;
+            if (const float all = env2Weights[env2Target::pitch]; all > 0.0f)
+                for (auto& g : matrixOffsets.generators)
+                    g.pitchSemitones += all * semitones;
+            if (const float second = env2Weights[env2Target::pitch2]; second > 0.0f)
+                matrixOffsets.generators[1].pitchSemitones += second * semitones;
+        }
+
         for (std::size_t i = 0; i < lfoRateScale.size(); ++i)
             lfoRateScale[i] = std::exp2(std::clamp(matrixOffsets.lfoRateOctaves[i], -8.0f, 8.0f));
 
@@ -744,7 +775,7 @@ namespace coolsynth::synth::v3
             p.slot.beginSubBlock();
             SlotOffsets offsets = matrixOffsets.processors[j];
             if (j == 0)
-                offsets.p[0] += settings.env2ToP1 * env2 + settings.velocityToP1 * note.velocity;
+                offsets.p[0] += settings.env2ToP1 * env2 * env2Weights[env2Target::cutoff] + settings.velocityToP1 * note.velocity;
             // Brightness opens or closes every filter of the sound together (D176); both filters' cutoff is their
             // first parameter, and they ramp it per sample.
             if (const int type = settings.processors[j].type; type == processorType::ladder || type == processorType::svf)

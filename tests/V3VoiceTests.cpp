@@ -304,6 +304,8 @@ public:
             expect(early > 2.0f * late);
         }
 
+        envelopeTarget();
+
         beginTest("release_ends_the_voice_and_an_idle_voice_adds_nothing");
         {
             auto settings = basicSettings(Wave::saw);
@@ -633,6 +635,122 @@ public:
                 expect(20.0f * std::log10(atAttack / held) > -0.5f, "full level by the attack's end");
                 expect(20.0f * std::log10(atHalf / held) < -1.0f, "not full long before it");
             }
+        }
+    }
+
+private:
+    // EG int's Target (CoolSynth's D582): Cutoff, Pitch (every source), Pitch 2 (source 2 alone); 1 is 48 semitones.
+    void envelopeTarget()
+    {
+        const auto hzOf = [](const VoiceSettings& settings, int note)
+        {
+            auto voice = makeVoice();
+            voice->start(noteAt(note));
+            const auto out = renderVoice(*voice, settings, 48000);
+            return measureFrequency(out.left, 9600, out.left.size());
+        };
+
+        beginTest("eg_target_pitch_moves_every_source_pitch_2_the_second_alone_cutoff_no_pitch");
+        {
+            auto settings = basicSettings(Wave::sine); // Env 2 held at 1: EG int 25 % is 12 semitones
+            settings.env2ToP1 = 0.25f;
+            settings.env2Target = env2Target::cutoff;
+            expect(std::abs(cents(hzOf(settings, 57), 220.0)) < 2.0, "Cutoff: the pitch stays");
+            settings.env2Target = env2Target::pitch;
+            expect(std::abs(cents(hzOf(settings, 57), 440.0)) < 2.0, "Pitch: source 1 an octave up");
+            settings.env2Target = env2Target::pitch2;
+            expect(std::abs(cents(hzOf(settings, 57), 220.0)) < 2.0, "Pitch 2: source 1 stays");
+            settings.generators[0].level = 0.0f;
+            settings.generators[1] = vaGenerator(Wave::sine);
+            expect(std::abs(cents(hzOf(settings, 57), 440.0)) < 2.0, "Pitch 2: source 2 an octave up");
+            settings.env2Target = env2Target::pitch;
+            expect(std::abs(cents(hzOf(settings, 57), 440.0)) < 2.0, "Pitch: source 2 an octave up too");
+            settings.generators[1].keyTrack = false; // a source that does not follow the keys moves as well
+            settings.env2Target = env2Target::cutoff;
+            const double fixedHz = hzOf(settings, 57);
+            settings.env2Target = env2Target::pitch;
+            expect(std::abs(cents(hzOf(settings, 57), 2.0 * fixedHz)) < 2.0, "Pitch: an untracked source an octave up");
+            settings.env2ToP1 = -0.25f;
+            settings.generators[1].keyTrack = true;
+            expect(std::abs(cents(hzOf(settings, 57), 110.0)) < 2.0, "negative EG int: an octave down");
+        }
+
+        beginTest("eg_target_pitch_leaves_the_cutoff_where_it_is");
+        {
+            auto withTarget = basicSettings(Wave::saw);
+            withTarget.processors[0] = ladder(400.0f, 0.0f);
+            withTarget.env2ToP1 = 0.25f;
+            withTarget.env2Target = env2Target::pitch;
+            auto reference = basicSettings(Wave::saw);
+            reference.processors[0] = ladder(400.0f, 0.0f);
+            reference.generators[0].pitchSemitones = 12.0f;
+            const auto levelOf = [](const VoiceSettings& s)
+            {
+                auto voice = makeVoice();
+                voice->start(noteAt(33));
+                const auto out = renderVoice(*voice, s, 28800);
+                return rms(out.left, 9600, 28800);
+            };
+            const float a = levelOf(withTarget), b = levelOf(reference);
+            logMessage("Pitch target through a 400 Hz ladder " + juce::String(20.0f * std::log10(a / b), 3) + " dB from the same note set an octave up");
+            expect(std::abs(20.0f * std::log10(a / b)) < 0.2f, "the cutoff not moved");
+        }
+
+        beginTest("eg_int_at_zero_is_silent_on_every_target");
+        {
+            auto settings = basicSettings(Wave::saw);
+            settings.generators[1] = vaGenerator(Wave::saw, 0.5f);
+            settings.generators[1].pitchSemitones = 7.0f;
+            settings.processors[0] = ladder(800.0f, 0.3f);
+            Envelope::Parameters sweep;
+            sweep.attack = 0.01f;
+            sweep.decay = 0.2f;
+            sweep.sustain = 0.2f;
+            settings.envelopes[1] = sweep;
+            settings.env2ToP1 = 0.0f;
+            std::vector<float> first;
+            for (int target = 0; target < env2Target::count; ++target)
+            {
+                settings.env2Target = target;
+                auto voice = makeVoice();
+                voice->start(noteAt(48));
+                const auto out = renderVoice(*voice, settings, 24000);
+                if (target == 0)
+                    first = out.left;
+                else
+                {
+                    int differ = 0;
+                    for (std::size_t i = 0; i < out.left.size(); ++i)
+                        differ += out.left[i] != first[i] ? 1 : 0;
+                    expectEquals(differ, 0, "EG int 0: target " + juce::String(target) + " the same as Cutoff, sample for sample");
+                }
+            }
+        }
+
+        beginTest("eg_target_switched_under_a_note_glides_without_a_step_and_plays_the_same_twice");
+        {
+            auto settings = basicSettings(Wave::sine);
+            settings.env2ToP1 = 0.25f;
+            std::array<std::vector<float>, 2> runs;
+            for (auto& run : runs)
+            {
+                settings.env2Target = env2Target::cutoff;
+                auto voice = makeVoice();
+                voice->start(noteAt(57));
+                append(run, renderVoice(*voice, settings, 9600).left);
+                settings.env2Target = env2Target::pitch;
+                append(run, renderVoice(*voice, settings, 9600).left);
+            }
+            const auto& out = runs[0];
+            expect(runs[0] == runs[1], "the same twice, sample for sample");
+            const double during = measureFrequency(out, 9600, 9600 + 480);
+            const double after = measureFrequency(out, 14400, out.size());
+            logMessage("switched to Pitch: " + juce::String(during, 1) + " Hz over its first 10 ms, " + juce::String(after, 1) + " Hz after");
+            expect(during > 240.0 && during < 420.0, "it glides: " + juce::String(during, 1) + " Hz");
+            expect(std::abs(cents(after, 440.0)) < 2.0, "then an octave up");
+            const float steady = maxStep(out, 14400, out.size());
+            const float across = maxStep(out, 9000, 10600);
+            expect(across <= steady * 1.02f, "no step where it switched: " + juce::String(across, 5) + " against " + juce::String(steady, 5));
         }
     }
 };

@@ -653,6 +653,11 @@ namespace coolsynth::synth::v3
             const std::array<float, 3> played { wheel, channelPressure, expressionPedal };
             for (std::size_t k = 0; k < played.size(); ++k)
                 playedValues[k] += (played[k] - playedValues[k]) * macroCoefficient;
+            // Wheel on GLFO1 (CoolSynth's D582, the panel's Layer LFO 1), the law of the voice's wheelToLfo1: at 0 the LFO
+            // as set, at 1 the wheel alone opens it; by the smoothed wheel, for every voice and the effect routes alike.
+            // At 0 nothing is multiplied, so a sound without it is the same bit for bit.
+            if (const float amount = std::clamp(settings.voice.wheelToGlfo1, 0.0f, 1.0f); amount > 0.0f)
+                frame.values[0] *= 1.0f - amount + amount * playedValues[0];
         };
         if (frameDone >= Voice::maxSubBlock)
         {
