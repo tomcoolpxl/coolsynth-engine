@@ -421,6 +421,7 @@ public:
                 amp.sustain = 0.3f;
                 amp.release = 0.3f;
                 amp.velocitySensitivity = 1.0f;
+                amp.oneShot = true; // the voice is let go at each strike: a one-shot envelope rings its attack and decay out
                 settings.voice.envelopes = { amp, amp, amp };
                 render(*part, settings, 4800, { on(36, 0.5f) });
                 const float before = part->voiceForTesting(0).ampLevel();
@@ -437,7 +438,9 @@ public:
                 std::size_t firstRise = 0;
                 while (firstRise + 1 < level.size() && level[firstRise + 1] <= level[firstRise])
                     ++firstRise;
-                const float firstStep = level[firstRise + 1] - level[firstRise];
+                const bool rises = firstRise + 1 < level.size();
+                expect(rises, "kit: the amplifier climbs after the second strike");
+                const float firstStep = rises ? level[firstRise + 1] - level[firstRise] : 0.0f;
                 const float meanStep = (level[top] - level[firstRise]) / static_cast<float>(std::max<std::size_t>(1, top - firstRise));
                 logMessage("kit: struck again at an amplifier of " + juce::String(before, 3) + ", climbing to " + juce::String(level[top], 3)
                            + " over " + juce::String(static_cast<int>(top - firstRise)) + " samples; its first step " + juce::String(firstStep, 5)
