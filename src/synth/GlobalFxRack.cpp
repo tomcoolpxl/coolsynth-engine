@@ -44,6 +44,8 @@ namespace coolsynth::synth
         const auto channelCount = static_cast<size_t>(juce::jmax(1, outputChannelCount));
         driveUpsamplers.assign(channelCount, HalfBandUpsampler2x {});
         driveDecimators.assign(channelCount, HalfBandDecimator2x {});
+        driveUpsamplers4.assign(driveFactor == 4.0 ? channelCount : 0, HalfBandUpsampler4x {});
+        driveDecimators4.assign(driveFactor == 4.0 ? channelCount : 0, HalfBandDecimator4x {});
         driveToneStates.assign(channelCount, 0.0f);
 
         chorus.prepare(sampleRate);
@@ -98,6 +100,10 @@ namespace coolsynth::synth
         for (auto& upsampler : driveUpsamplers)
             upsampler.reset();
         for (auto& decimator : driveDecimators)
+            decimator.reset();
+        for (auto& upsampler : driveUpsamplers4)
+            upsampler.reset();
+        for (auto& decimator : driveDecimators4)
             decimator.reset();
         std::fill(driveToneStates.begin(), driveToneStates.end(), 0.0f);
         driveAmountPrimed = false;
@@ -281,7 +287,7 @@ namespace coolsynth::synth
         const auto toneOf = [this](float a) noexcept
         {
             const float toneCutoffHz = 20000.0f - 12000.0f * a;
-            return 1.0f - std::exp(-2.0f * juce::MathConstants<float>::pi * toneCutoffHz / static_cast<float>(currentSampleRate * 2.0));
+            return 1.0f - std::exp(-2.0f * juce::MathConstants<float>::pi * toneCutoffHz / static_cast<float>(currentSampleRate * driveFactor));
         };
         // The amount moves per sample while a route or a knob moves it (C15): held for a block it stepped the gain.
         const bool amountMoving = driveAmountSmoothed.isSmoothing();
@@ -306,6 +312,29 @@ namespace coolsynth::synth
             auto& upsampler = driveUpsamplers[static_cast<size_t>(channel)];
             auto& decimator = driveDecimators[static_cast<size_t>(channel)];
             float& tone = driveToneStates[static_cast<size_t>(channel)];
+
+            if (driveFactor == 4.0 && static_cast<size_t>(channel) < driveUpsamplers4.size())
+            {
+                // High quality (0.27.0): the same shape, tone and mix at 4x, through the two half-band stages.
+                auto& up4 = driveUpsamplers4[static_cast<size_t>(channel)];
+                auto& down4 = driveDecimators4[static_cast<size_t>(channel)];
+                for (int sample = 0; sample < numSamples; ++sample)
+                {
+                    const float mix = mixRampScratch[static_cast<size_t>(sample)];
+                    float four[4] {};
+                    up4.process(samples[sample], four);
+                    const float gainNow = amountMoving ? drivePreGainScratch[static_cast<size_t>(sample)] : preGain;
+                    const float normalizerNow = amountMoving ? std::tanh(gainNow) : normalizer;
+                    const float toneNow = amountMoving ? driveToneScratch[static_cast<size_t>(sample)] : toneCoefficient;
+                    for (auto& x : four)
+                    {
+                        tone += (applyDriveShape(x, gainNow, normalizerNow) - tone) * toneNow;
+                        x += (tone - x) * mix;
+                    }
+                    samples[sample] = down4.process(four);
+                }
+                continue;
+            }
 
             for (int sample = 0; sample < numSamples; ++sample)
             {

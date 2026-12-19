@@ -116,25 +116,34 @@ namespace coolsynth::synth::v3
             sent.fill(-1);
     }
 
-    void SoundUnit::prepare(double sampleRate, int maxBlockSize, std::uint32_t seed, bool oversample)
+    void SoundUnit::prepare(double sampleRate, int maxBlockSize, std::uint32_t seed, bool oversample, bool high)
     {
         const int block = std::max(1, maxBlockSize);
         hostRate = std::max(1000.0, sampleRate);
-        parts[0]->prepare(sampleRate, block, seed, oversample);
+        parts[0]->prepare(sampleRate, block, seed, oversample, high);
         if (parts[1] != nullptr)
-            parts[1]->prepare(sampleRate, block, seed ^ 0xB0000u, oversample);
+            parts[1]->prepare(sampleRate, block, seed ^ 0xB0000u, oversample, high);
         // A key struck again under a new transpose is a note-off and a note-on; a mode change adds one event.
         for (auto& events : partEvents)
             events.assign(static_cast<std::size_t>(2 * coolsynth::synth::maxEngineEventsPerBlock + 2), {});
+        for (auto& events : pieceEvents)
+            events.assign(static_cast<std::size_t>(2 * coolsynth::synth::maxEngineEventsPerBlock + 2), {});
+        // The followers' cell: one frame in host samples at this quality (16 at Standard under 70 kHz, 8 at High).
+        followerCell = std::max(1, Voice::maxSubBlock / parts[0]->oversampling());
+        for (auto& f : followers)
+            f.prepare(hostRate, followerCell);
+        followerValues = {};
+        cellPeaks = {};
+        followerPhase = 0;
         // Each effect slot its own random numbers (D221), from the sound's seed and the slot's place (D162).
         std::uint32_t place = 0;
         if (unitShape.effects)
         {
             for (auto& slots : inserts)
                 for (auto& slot : slots)
-                    slot.prepare(sampleRate, block, seed * 0x9E3779B1u + 0x51A70000u + ++place);
+                    slot.prepare(sampleRate, block, seed * 0x9E3779B1u + 0x51A70000u + ++place, high);
             for (auto& slot : *masterSlots)
-                slot.prepare(sampleRate, block, seed * 0x9E3779B1u + 0x4A570000u + ++place);
+                slot.prepare(sampleRate, block, seed * 0x9E3779B1u + 0x4A570000u + ++place, high);
             for (int p = 0; p < partsHeld; ++p)
                 for (auto& ring : insertTraces[static_cast<std::size_t>(p)])
                     ring.prepare(hostRate);
@@ -233,6 +242,11 @@ namespace coolsynth::synth::v3
         freeBeats = 0.0;
         mixSnap = {};
         fadingLayer = -1;
+        for (auto& f : followers)
+            f.reset();
+        followerValues = {};
+        cellPeaks = {};
+        followerPhase = 0;
     }
 
     void SoundUnit::endLayer(int layer) noexcept
@@ -257,6 +271,8 @@ namespace coolsynth::synth::v3
         tailing[p] = false;
         tailQuiet[p] = 0;
         mixSnap[p] = true;
+        followers[p].reset(); // the new sound's follower starts from silence (0.27.0)
+        followerValues[p] = 0.0f;
         if (fadingLayer == layer)
             fadingLayer = -1;
     }
@@ -294,6 +310,47 @@ namespace coolsynth::synth::v3
             return false;
         parts[static_cast<std::size_t>(bestPart)]->fadeOutVoice(bestVoice);
         return true;
+    }
+
+    bool SoundUnit::readsFollower(const PartSettings& settings) noexcept
+    {
+        const auto& matrix = settings.voice.matrix;
+        for (int i = 0; i < std::min(matrix.count, static_cast<int>(matrix.slots.size())); ++i)
+        {
+            const auto& row = matrix.slots[static_cast<std::size_t>(i)];
+            if (row.source == ModSource::follower || row.via == ModSource::follower)
+                return true;
+        }
+        for (const auto& route : settings.effectRoutes)
+            if (route.source == ModSource::follower || route.via == ModSource::follower)
+                return true;
+        return false;
+    }
+
+    void SoundUnit::followAlong(int start, int length, const std::array<bool, partCount>& rendered, const EngineSettings& settings) noexcept
+    {
+        // The cells this stretch crosses: each layer's peak over the part of a cell in it, and at a cell's end both
+        // detectors move on from their input's peak (0.27.0). A layer that did not render is silence.
+        for (int at = start; at < start + length;)
+        {
+            const int span = std::min(start + length - at, followerCell - followerPhase);
+            for (std::size_t p = 0; p < partCount; ++p)
+                if (rendered[p])
+                    cellPeaks[p] = std::max(cellPeaks[p], livePeakOf(partBuffers[p].getReadPointer(0) + at, partBuffers[p].getReadPointer(1) + at, span));
+            at += span;
+            followerPhase += span;
+            if (followerPhase < followerCell)
+                continue;
+            followerPhase = 0;
+            for (std::size_t f = 0; f < partCount; ++f)
+            {
+                const auto& s = settings.parts[f].follower;
+                const std::size_t from = s.input == FollowerSettings::otherLayer ? 1 - f : f;
+                followers[f].endCell(cellPeaks[from], s);
+                followerValues[f] = followers[f].value(s);
+            }
+            cellPeaks = {};
+        }
     }
 
     SoundUnit::MixGains SoundUnit::gainsFor(const PartMix& mix) noexcept
@@ -499,6 +556,7 @@ namespace coolsynth::synth::v3
         std::array<bool, partCount> rendered {};
         bool soundOff = false;
         bool phraseStart = false;
+        std::array<bool, partCount> renders {};
         for (std::size_t p = 0; p < held; ++p)
         {
             auto& part = *parts[p];
@@ -508,6 +566,7 @@ namespace coolsynth::synth::v3
                 part.traceGap(); // its traces start again when it plays again (WP10)
                 continue;
             }
+            renders[p] = true;
 
             auto& patch = resolved[p];
             patch = settings.parts[p];
@@ -516,18 +575,75 @@ namespace coolsynth::synth::v3
             else if (patch.playMode == PlayMode::unison)
                 patch.unisonVoices = std::max(2, voices[p]); // unison needs two; the cap's one would be mono
             patch.tuneSemitones = settings.mix[p].fineCents * 0.01f;
-
-            const StageClock stageClock { slowest, p == 0 ? 1 : 2 };
+            if (live != nullptr && static_cast<int>(p) == scopeVoiceLayer)
+                std::fill_n(scopeBus.data(), n, 0.0f);
+        }
+        // Where in this block each layer's newest voice last changed (the scope starts again there), or -1.
+        std::array<int, partCount> scopeFrom { -1, -1 };
+        const auto renderLayer = [&](std::size_t p, int start, int length, std::span<const EngineMidiEvent> partSpan,
+                                     const EngineTransportInfo& at)
+        {
+            auto& part = *parts[p];
+            part.setFollower(followerValues[p]);
             if (live != nullptr)
             {
                 const bool scoped = static_cast<int>(p) == scopeVoiceLayer;
-                if (scoped)
-                    std::fill_n(scopeBus.data(), n, 0.0f);
-                part.setScope(scoped ? scopeBus.data() : nullptr, scoped ? scopeCode % 16 : -1);
+                part.setScope(scoped ? scopeBus.data() + start : nullptr, scoped ? scopeCode % 16 : -1);
             }
-            part.render(partBuffers[p].getWritePointer(0), partBuffers[p].getWritePointer(1), n,
-                        std::span<const EngineMidiEvent>(partEvents[p].data(), static_cast<std::size_t>(partEventCount[p])), patch, transport,
-                        live != nullptr);
+            part.render(partBuffers[p].getWritePointer(0) + start, partBuffers[p].getWritePointer(1) + start, length, partSpan,
+                        resolved[p], at, live != nullptr);
+            if (live != nullptr && part.scopeRestart() >= 0)
+                scopeFrom[p] = start + part.scopeRestart();
+        };
+        // CoolSynth 0.27.0: while a routing reads an envelope follower, the layers render interleaved in pieces that end
+        // at each of the followers' cells, so every frame reads the follower as it stood at its cell's start, whatever the
+        // host's block. With none read (every sound before 0.27.0), each layer renders its whole block, as before.
+        const bool pieces = (renders[0] && readsFollower(resolved[0])) || (renders[1] && readsFollower(resolved[1]));
+        if (! pieces)
+        {
+            for (std::size_t p = 0; p < held; ++p)
+                if (renders[p])
+                {
+                    const StageClock stageClock { slowest, p == 0 ? 1 : 2 };
+                    renderLayer(p, 0, n, std::span<const EngineMidiEvent>(partEvents[p].data(), static_cast<std::size_t>(partEventCount[p])), transport);
+                }
+            followAlong(0, n, renders, settings); // the followers' values for the panel, and for a routing that comes
+        }
+        else
+        {
+            const StageClock stageClock { slowest, 1 };
+            std::array<int, partCount> nextEvent {};
+            for (int start = 0; start < n;)
+            {
+                const int length = std::min(n - start, followerCell - followerPhase);
+                auto at = transport;
+                if (at.hostHasTempo && at.hostBpm > 0.0)
+                    at.hostPpqAtBlockStart += at.hostBpm / 60.0 / hostRate * static_cast<double>(start);
+                for (std::size_t p = 0; p < held; ++p)
+                {
+                    if (! renders[p])
+                        continue;
+                    // this piece's events, offsets from its start, as the engine cuts a long host block (EngineV3::render)
+                    std::size_t count = 0;
+                    auto& next = nextEvent[p];
+                    while (next < partEventCount[p] && partEvents[p][static_cast<std::size_t>(next)].sampleOffset < start + length
+                           && count < pieceEvents[p].size())
+                    {
+                        auto event = partEvents[p][static_cast<std::size_t>(next++)];
+                        event.sampleOffset = std::max(0, event.sampleOffset - start);
+                        pieceEvents[p][count++] = event;
+                    }
+                    renderLayer(p, start, length, std::span<const EngineMidiEvent>(pieceEvents[p].data(), count), at);
+                }
+                followAlong(start, length, renders, settings);
+                start += length;
+            }
+        }
+        for (std::size_t p = 0; p < held; ++p)
+        {
+            if (! renders[p])
+                continue;
+            auto& part = *parts[p];
             const int broken = scrubBroken(partBuffers[p].getWritePointer(0), partBuffers[p].getWritePointer(1), n);
             if (broken > 0)
             {
@@ -546,7 +662,7 @@ namespace coolsynth::synth::v3
                 amp = std::max({ amp, livePeakOf(partBuffers[p].getReadPointer(0), partBuffers[p].getReadPointer(1), n) });
                 if (static_cast<int>(p) == scopeVoiceLayer)
                 {
-                    const int from = part.scopeRestart(); // a newer voice: the scope starts again from its first sample
+                    const int from = scopeFrom[p]; // a newer voice: the scope starts again from its first sample
                     if (from >= 0)
                         scopeRing.restart();
                     const int at = std::clamp(from, 0, n);
@@ -559,6 +675,7 @@ namespace coolsynth::synth::v3
             {
                 auto& layer = live->layers[p];
                 parts[p]->fillLive(layer, rendered[p] ? resolved[p] : settings.parts[p]);
+                live->followers[p] = followerValues[p]; // 0.27.0
                 // The Amp's level and pan in use (WP10): the layer's mix as played, with the newest voice's routes to its
                 // level (a gain, 0 to 1) and pan (0 with no voice sounding).
                 const auto& mix = settings.mix[p];

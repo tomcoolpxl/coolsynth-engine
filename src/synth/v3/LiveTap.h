@@ -142,6 +142,9 @@ namespace coolsynth::synth::v3
         LiveMeters meters {};
         LiveScope scope {};
         std::array<LiveArp, 2> arps {};
+        // CoolSynth 0.27.0: each layer's envelope follower (ModSource::follower, 0..1) at the block's end, appended so
+        // every field above keeps its place; LiveLayer::sources holds every source before it.
+        std::array<float, 2> followers {};
     };
 
     static_assert(std::is_trivially_copyable_v<LiveFrame>, "the record is copied word by word");
@@ -150,7 +153,7 @@ namespace coolsynth::synth::v3
     // traces add 4280; WP32's meters 224 and scope 404, D504's two arps 2 x 84.
     static_assert(sizeof(LiveTrace) == 132 && sizeof(LiveMeters) == 224 && sizeof(LiveScope) == 404 && sizeof(LiveArp) == 84,
                   "the blocks' sizes, as the docs give them");
-    static_assert(sizeof(LiveFrame) == 7152, "the record's size, as the docs give it");
+    static_assert(sizeof(LiveFrame) == 7160, "the record's size, as the docs give it (0.27.0's two followers after 7152)");
     // Every field before WP32 where it was (6356 bytes), the new blocks after it.
     static_assert(offsetof(LiveFrame, layers) == 0 && offsetof(LiveFrame, master) == 2 * sizeof(LiveLayer)
                       && offsetof(LiveFrame, peakLeft) == 2 * sizeof(LiveLayer) + 288 && offsetof(LiveFrame, peakRight) == offsetof(LiveFrame, peakLeft) + 4

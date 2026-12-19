@@ -77,6 +77,11 @@ namespace coolsynth::synth::v3
         /** False: the voices at the host's own rate, not near 96 kHz (Part::oversampleFor); from the next prepare
             (CoolSynth's D339). True by default. Message thread. */
         void setOversampling(bool on) noexcept { oversampling = on; }
+        /** CoolSynth 0.27.0's Quality: false Standard (the default, the voices near 96 kHz, the Drive effect at 2x), true
+            High (the voices near 192 kHz, Part::oversampleFor's second form; the Drive effect at 4x). From the next
+            prepare, which reports the step's own latency. Message thread. */
+        void setHighQuality(bool on) noexcept { highQuality = on; }
+        [[nodiscard]] bool highQualityPrepared() const noexcept { return highPrepared; }
         /** Where the engine publishes its live record once per block while a window wants it (LiveTap.h); null, the
             default, for none. Only the unit playing the sound being played has it; when that unit changes, the tap goes
             with it at the block's start. Set it before playing; the tap outlives the engine's use of it. */
@@ -194,6 +199,7 @@ namespace coolsynth::synth::v3
         LiveTap* liveTap = nullptr;    // the app's live tap (LiveTap.h), or none
         int liveHolder = 0;            // the unit that has it
         bool oversampling = true;
+        bool highQuality = false, highPrepared = false;
         int unitsHeld = unitCount; // 1 without earlier sounds: the other units are then null and stay idle
         std::array<std::unique_ptr<SoundUnit>, unitCount> units;
         std::array<UnitState, unitCount> state {};

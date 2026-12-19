@@ -28,23 +28,38 @@ namespace coolsynth::synth
             std::vector<float> delayedPath;  // the E(z^2) chain that sits behind the unit delay
         };
 
+        /** The outer stage of 4x (CoolSynth 0.27.0's High quality): between 4x and 2x the band to keep ends where the
+            inner stage's stop band begins, so the transition can be wide and the filter short. With 0.2 it passes to
+            0.15 of the higher rate (28.8 kHz at 192) and stops from 0.35 (67.2 kHz), whose fold lands at 28.8 kHz, inside
+            the inner stage's stop band. JUCE's own Oversampling also widens its outer stages (juce_Oversampling.cpp). */
+        inline constexpr float kWideTransitionWidth = 0.2f;
+
+        inline Design makeDesign(float transitionWidth, float stopbandDb)
+        {
+            const auto structure = juce::dsp::FilterDesign<float>::designIIRLowpassHalfBandPolyphaseAllpassMethod(
+                transitionWidth, stopbandDb);
+
+            Design d;
+            for (int i = 0; i < structure.directPath.size(); ++i)
+                d.directPath.push_back(structure.directPath.getObjectPointer(i)->coefficients[0]);
+
+            // Entry 0 of the delayed path is the unit delay itself, realised here by the
+            // sample pairing in the decimator and the output ordering in the upsampler.
+            for (int i = 1; i < structure.delayedPath.size(); ++i)
+                d.delayedPath.push_back(structure.delayedPath.getObjectPointer(i)->coefficients[0]);
+            return d;
+        }
+
         inline const Design& design()
         {
-            static const Design cached = []
-            {
-                const auto structure = juce::dsp::FilterDesign<float>::designIIRLowpassHalfBandPolyphaseAllpassMethod(
-                    kTransitionWidth, kStopbandDb);
+            static const Design cached = makeDesign(kTransitionWidth, kStopbandDb);
+            return cached;
+        }
 
-                Design d;
-                for (int i = 0; i < structure.directPath.size(); ++i)
-                    d.directPath.push_back(structure.directPath.getObjectPointer(i)->coefficients[0]);
-
-                // Entry 0 of the delayed path is the unit delay itself, realised here by the
-                // sample pairing in the decimator and the output ordering in the upsampler.
-                for (int i = 1; i < structure.delayedPath.size(); ++i)
-                    d.delayedPath.push_back(structure.delayedPath.getObjectPointer(i)->coefficients[0]);
-                return d;
-            }();
+        /** The outer stage's design, the same stop band (kWideTransitionWidth). */
+        inline const Design& wideDesign()
+        {
+            static const Design cached = makeDesign(kWideTransitionWidth, kStopbandDb);
             return cached;
         }
 
@@ -82,9 +97,10 @@ namespace coolsynth::synth
     class HalfBandDecimator2x final
     {
     public:
-        HalfBandDecimator2x()
-            : directBranch(halfband2x::design().directPath),
-              delayedBranch(halfband2x::design().delayedPath)
+        HalfBandDecimator2x() : HalfBandDecimator2x(halfband2x::design()) {}
+        explicit HalfBandDecimator2x(const halfband2x::Design& d)
+            : directBranch(d.directPath),
+              delayedBranch(d.delayedPath)
         {
         }
 
@@ -120,9 +136,10 @@ namespace coolsynth::synth
     class HalfBandUpsampler2x final
     {
     public:
-        HalfBandUpsampler2x()
-            : directBranch(halfband2x::design().directPath),
-              delayedBranch(halfband2x::design().delayedPath)
+        HalfBandUpsampler2x() : HalfBandUpsampler2x(halfband2x::design()) {}
+        explicit HalfBandUpsampler2x(const halfband2x::Design& d)
+            : directBranch(d.directPath),
+              delayedBranch(d.delayedPath)
         {
         }
 
@@ -141,5 +158,60 @@ namespace coolsynth::synth
     private:
         halfband2x::Branch directBranch;
         halfband2x::Branch delayedBranch;
+    };
+
+    /** 4x to 1x (CoolSynth 0.27.0, High quality): the wide stage from 4x to 2x, then the 2x stage above. */
+    class HalfBandDecimator4x final
+    {
+    public:
+        HalfBandDecimator4x() : outer(halfband2x::wideDesign()) {}
+
+        void reset() noexcept
+        {
+            outer.reset();
+            inner.reset();
+        }
+
+        /** Four input samples at 4x, the earliest first; one output at 1x. */
+        float process(const float* four) noexcept
+        {
+            const float first = outer.process(four[0], four[1]);
+            const float second = outer.process(four[2], four[3]);
+            return inner.process(first, second);
+        }
+
+        /** Decimates `numOutputSamples * 4` input samples into `numOutputSamples` outputs. In place is allowed. */
+        void processBlock(const float* input, float* output, int numOutputSamples) noexcept
+        {
+            for (int i = 0; i < numOutputSamples; ++i)
+                output[i] = process(input + 4 * i);
+        }
+
+    private:
+        HalfBandDecimator2x outer, inner;
+    };
+
+    /** 1x to 4x: the 2x stage, then the wide stage. */
+    class HalfBandUpsampler4x final
+    {
+    public:
+        HalfBandUpsampler4x() : outer(halfband2x::wideDesign()) {}
+
+        void reset() noexcept
+        {
+            inner.reset();
+            outer.reset();
+        }
+
+        void process(float input, float* four) noexcept
+        {
+            float first = 0.0f, second = 0.0f;
+            inner.process(input, first, second);
+            outer.process(first, four[0], four[1]);
+            outer.process(second, four[2], four[3]);
+        }
+
+    private:
+        HalfBandUpsampler2x inner, outer;
     };
 }

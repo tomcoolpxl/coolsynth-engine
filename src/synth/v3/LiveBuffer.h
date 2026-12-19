@@ -26,10 +26,13 @@ namespace coolsynth::synth::v3
         static constexpr int levels = 3;
         static constexpr double seconds = 1.0;
 
-        /** Message thread. voiceRate is the rate the voice runs at; the recording keeps half of it. */
-        void prepare(double voiceRate)
+        /** Message thread. voiceRate is the rate the voice runs at; the recording keeps half of it, or (divisor 4, High
+            quality, CoolSynth 0.27.0) a quarter, through the wide half-band stage first, so its rate and memory stay
+            Standard's. */
+        void prepare(double voiceRate, int divisor = 2)
         {
-            rate = std::max(500.0, 0.5 * voiceRate);
+            fourToOne = divisor == 4;
+            rate = std::max(500.0, voiceRate / (fourToOne ? 4.0 : 2.0));
             length = std::max(64, static_cast<int>(std::lround(seconds * rate)));
             riseFrames = std::max(1, static_cast<int>(std::lround(0.002 * rate)));
             for (auto& level : data)
@@ -51,10 +54,12 @@ namespace coolsynth::synth::v3
                 for (auto& stage : pair)
                     stage.z1 = stage.z2 = 0.0f;
             decimator.reset();
+            outer.reset();
             write = 0;
             recorded = 0;
             rising = 0;
             havePending = false;
+            haveOuterPending = false;
         }
 
         /** n samples of the source at the voice's rate; every second one completes a recorded frame. */
@@ -64,14 +69,26 @@ namespace coolsynth::synth::v3
                 return;
             for (int i = 0; i < n; ++i)
             {
+                float in = signal[i];
+                if (fourToOne)
+                {
+                    if (! haveOuterPending)
+                    {
+                        outerPending = in;
+                        haveOuterPending = true;
+                        continue;
+                    }
+                    haveOuterPending = false;
+                    in = outer.process(outerPending, in);
+                }
                 if (! havePending)
                 {
-                    pendingFirst = signal[i];
+                    pendingFirst = in;
                     havePending = true;
                     continue;
                 }
                 havePending = false;
-                float x = decimator.process(pendingFirst, signal[i]);
+                float x = decimator.process(pendingFirst, in);
                 if (rising < riseFrames)
                 {
                     // The recording rises over its first 2 ms, as a note's attack: a grain reaching back past the note's
@@ -153,6 +170,10 @@ namespace coolsynth::synth::v3
         std::array<std::vector<float>, levels> data;
         std::array<std::array<Biquad, 2>, levels - 1> stages {};
         coolsynth::synth::HalfBandDecimator2x decimator;
+        coolsynth::synth::HalfBandDecimator2x outer { coolsynth::synth::halfband2x::wideDesign() }; // 4x to 2x, High only
+        bool fourToOne = false;
+        float outerPending = 0.0f;
+        bool haveOuterPending = false;
         double rate = 48000.0;
         int length = 0;
         int write = 0;

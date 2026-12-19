@@ -97,8 +97,9 @@ namespace coolsynth::synth::v3
 
         explicit SoundUnit(EngineShape shape = {});
 
-        /** Message thread. Every buffer for blocks up to maxBlockSize; `seed` sets the voices' randomness apart. */
-        void prepare(double sampleRate, int maxBlockSize, std::uint32_t seed, bool oversample = true);
+        /** Message thread. Every buffer for blocks up to maxBlockSize; `seed` sets the voices' randomness apart. `high`:
+            Quality High (CoolSynth 0.27.0), the voices at twice Standard's rate and the Drive effect at 4x. */
+        void prepare(double sampleRate, int maxBlockSize, std::uint32_t seed, bool oversample = true, bool high = false);
         /** The live tap (LiveTap.h): the engine gives it to the unit playing the sound being played, and null to the
             others. A unit that has it and finds it wanted fills its record over the block; the engine adds the main
             output's peak and publishes it (CoolSynth's D382). */
@@ -222,6 +223,22 @@ namespace coolsynth::synth::v3
         std::array<bool, partCount> wasActive { true, false };
         std::array<std::vector<EngineMidiEvent>, partCount> partEvents;
         std::array<int, partCount> partEventCount {};
+        // CoolSynth 0.27.0: each layer's envelope follower. Its detector runs on the unit's own grid of followerCell host
+        // samples (a frame, Voice::maxSubBlock voice samples), followerPhase into the cell now; cellPeaks: each layer's
+        // peak in it so far. While a routing reads a follower the layers render interleaved in pieces that never cross a
+        // cell's end, so what a frame reads never depends on where a host block was cut.
+        std::array<EnvelopeFollower, partCount> followers {};
+        std::array<float, partCount> followerValues {}; // each follower's value since its last cell ended
+        std::array<float, partCount> cellPeaks {};
+        int followerCell = 16, followerPhase = 0;
+        std::array<std::vector<EngineMidiEvent>, partCount> pieceEvents; // a piece's events, offsets from its start
+        /** The followers' detectors over `length` host samples from `start` of this block's layer buffers. */
+        void followAlong(int start, int length, const std::array<bool, partCount>& rendered, const EngineSettings& settings) noexcept;
+    public:
+        /** True when a routing of this layer reads its envelope follower (a Matrix row's Source or Via, an effect route's). */
+        [[nodiscard]] static bool readsFollower(const PartSettings& settings) noexcept;
+        [[nodiscard]] float followerValueForTesting(int layer) const noexcept { return followerValues[static_cast<std::size_t>(layer)]; }
+    private:
         // Each part's gains, each moving over layerMixRampSeconds as the master gain does (the click fixes' "Layer
         // mix", C5): over one host block they took 1.3 ms at 64 samples and one sample at a block of 1.
         using GainRamp = juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear>;

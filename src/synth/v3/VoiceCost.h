@@ -35,6 +35,7 @@ namespace coolsynth::synth::v3::voiceCost
         std::array<float, insertType::count> effect {};        // by insertType, once for the sound
         float spectralPitch = 0.0f;                            // Pitch in its spectral mode, instead of its heads
         float svf6581 = 0.0f;                                  // the SVF in its SID 6581 character, instead of Clean's
+        float followerPieces = 0.0f;                           // 0.27.0: each voice more while a follower is read (pieces)
     };
 
     // Measured on 2026-11-19 (D224). Wavetable's five copies cost alike, so one copy and each more are a fifth of
@@ -50,6 +51,8 @@ namespace coolsynth::synth::v3::voiceCost
         { 0.0f, 0.80f, 0.65f, 0.53f, 0.45f, 0.28f, 0.39f, 0.77f, 0.23f, 0.10f, 0.10f, 0.40f, 0.86f, 3.79f, 0.36f, 0.40f }, // Vintage Chorus (0.26.0): p99 0.37 % against Chorus's 0.25 and Stutter's 0.33
         5.54f,
         0.40f, // the SVF's 6581: measured 2026-11-20 (D233), 0.42 against the clean SVF's 0.20 in the same run
+        0.15f, // the follower's pieces: measured 2026-12-20 (D626), VA saw + Ladder in sixteen voices 20.47 % a block
+               // whole, 22.90 % in pieces of 16 (at High, pieces of 8: 40.76 % against 46.60 %, priced at Standard)
     };
 
     /** The Grain effect's grains at once, density times size, each this much (its densest, 40 at once, took 7.1). */
@@ -129,6 +132,10 @@ namespace coolsynth::synth::v3::voiceCost
         // The voices keep at least a fifth of the budget, however many effects: a sound with no voice is no sound.
         const float forVoices = std::max(0.2f * budget, budget - effects * scale);
 
+        // 0.27.0: while a routing reads an envelope follower both layers render in frame-sized pieces (SoundUnit), each
+        // voice called once a piece: every voice of a playing layer pays followerPieces more. The cap stays priced at
+        // Standard quality whatever the step (D624), so a patch plays the same notes at both.
+        const bool pieces = (active[0] && SoundUnit::readsFollower(settings.parts[0])) || (active[1] && SoundUnit::readsFollower(settings.parts[1]));
         std::array<float, partCount> perVoice {};
         float total = 0.0f;
         for (int p = 0; p < partCount; ++p)
@@ -136,7 +143,7 @@ namespace coolsynth::synth::v3::voiceCost
             const auto i = static_cast<std::size_t>(p);
             if (! active[i])
                 continue;
-            perVoice[i] = ofVoice(settings.parts[i], c) * voiceScale;
+            perVoice[i] = (ofVoice(settings.parts[i], c) + (pieces ? c.followerPieces : 0.0f)) * voiceScale;
             total += perVoice[i] * static_cast<float>(wanted[i]);
         }
         if (total <= forVoices || total <= 0.0f)

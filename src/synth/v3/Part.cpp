@@ -6,7 +6,7 @@
 
 namespace coolsynth::synth::v3
 {
-    void Part::prepare(double hostSampleRate, int maxBlockSize, std::uint32_t seed, bool oversample)
+    void Part::prepare(double hostSampleRate, int maxBlockSize, std::uint32_t seed, bool oversample, bool high)
     {
         hostRate = std::max(1000.0, hostSampleRate);
         maxBlock = std::max(1, maxBlockSize);
@@ -15,10 +15,14 @@ namespace coolsynth::synth::v3
         SampleBank::instance();    // likewise the factory samples
         SampleLibrary::instance(); // and the sampled instruments' library (it reads its folder and starts its loader)
 
-        oversampleFactor = oversample ? oversampleFor(hostRate) : 1;
+        oversampleFactor = oversample ? oversampleFor(hostRate, high) : 1;
         const double voiceRate = hostRate * oversampleFactor;
+        // A live grain cloud's recording keeps Standard's rate at High too (half Standard's voice rate), so High does not
+        // double its memory: from 4x it is taken down by 4.
+        const int standardFactor = oversample ? oversampleFor(hostRate) : 1;
+        const int liveDivisor = 2 * oversampleFactor / standardFactor;
         for (std::size_t i = 0; i < voices.size(); ++i)
-            voices[i].prepare(voiceRate, seed + static_cast<std::uint32_t>(i) * 7919u);
+            voices[i].prepare(voiceRate, seed + static_cast<std::uint32_t>(i) * 7919u, liveDivisor);
 
         busLeft.assign(static_cast<std::size_t>(maxBlock * oversampleFactor), 0.0f);
         busRight.assign(static_cast<std::size_t>(maxBlock * oversampleFactor), 0.0f);
@@ -61,6 +65,26 @@ namespace coolsynth::synth::v3
             }
             voiceDelay += moment / sum - 1.0;
         }
+        else if (oversampleFactor == 4)
+        {
+            // High quality (0.27.0): the same measure through both stages; an impulse at each of the four voice samples
+            // of an output's group, counted to that output's host sample (4 k voice samples after the group's start).
+            double moment = 0.0, sum = 0.0;
+            for (int phase = 0; phase < 4; ++phase)
+            {
+                HalfBandDecimator4x probe;
+                for (int k = 0; k < 1024; ++k)
+                {
+                    float four[4] {};
+                    if (k == 0)
+                        four[phase] = 1.0f;
+                    const double h = probe.process(four);
+                    moment += static_cast<double>(4 * k + 3 - phase) * h;
+                    sum += h;
+                }
+            }
+            voiceDelay += moment / sum - 3.0;
+        }
         latency = juce::roundToInt(voiceDelay / oversampleFactor);
 
         prepared = true;
@@ -84,6 +108,8 @@ namespace coolsynth::synth::v3
         arpeggiator.panic();
         decimatorLeft.reset();
         decimatorRight.reset();
+        decimator4Left.reset();
+        decimator4Right.reset();
         std::fill(busLeft.begin(), busLeft.end(), 0.0f);
         std::fill(busRight.begin(), busRight.end(), 0.0f);
         bendNormalised = 0.0f;
@@ -222,7 +248,7 @@ namespace coolsynth::synth::v3
         else
         {
             // None sounds: the layer-wide sources, and what each slot would be given with no modulation.
-            into.sources = effectSourceValues.values;
+            std::copy_n(effectSourceValues.values.begin(), into.sources.size(), into.sources.begin()); // the follower's apart (0.27.0)
             const auto baseOf = [](const ModuleDescriptor& d, const SlotBase& base)
             {
                 LiveSlot slot;
@@ -513,6 +539,11 @@ namespace coolsynth::synth::v3
             decimatorLeft.processBlock(bl, left, n);
             decimatorRight.processBlock(br, right, n);
         }
+        else if (oversampleFactor == 4)
+        {
+            decimator4Left.processBlock(bl, left, n);
+            decimator4Right.processBlock(br, right, n);
+        }
         else
         {
             std::copy(bl, bl + n, left);
@@ -581,7 +612,9 @@ namespace coolsynth::synth::v3
             frameClock.ppq += static_cast<double>(at) * ppqPerVoiceSample;
             auto& frame = currentFrame;
             const float macroCoefficient = 1.0f - std::exp(-static_cast<float>(samples) / smoothingSamples);
-            // Order as in trackedGlobalSources: GLFO1, GLFO2, GENV, STEP, CHAOS, MACRO1..8.
+            // Order as in trackedGlobalSources: GLFO1, GLFO2, GENV, STEP, CHAOS, MACRO1..8, FOLLOWER (0.27.0, as the unit
+            // set it before this render).
+            frame.values[13] = followerNow;
             frame.values[0] = globalLfos[0].advance(samples, settings.globalLfos[0], frameClock);
             frame.values[1] = globalLfos[1].advance(samples, settings.globalLfos[1], frameClock);
             frame.values[2] = globalEnvelope.getValue();
@@ -830,6 +863,8 @@ namespace coolsynth::synth::v3
                 sustainDown = false;
                 decimatorLeft.reset();
                 decimatorRight.reset();
+                decimator4Left.reset();
+                decimator4Right.reset();
                 soundOffPending = true;
                 break;
 

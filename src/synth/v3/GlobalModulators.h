@@ -119,6 +119,59 @@ namespace coolsynth::synth::v3
         double stepsPerSample = 0.0; // and how fast it moves
     };
 
+    /** The envelope follower's settings (CoolSynth 0.27.0): one per layer. */
+    struct FollowerSettings
+    {
+        static constexpr int thisLayer = 0, otherLayer = 1;
+        int input = thisLayer;        // whose voices it listens to: this layer's or the other's
+        float attackSeconds = 0.01f;  // 0.1 ms to 1 s
+        float releaseSeconds = 0.2f;  // 1 ms to 5 s
+        float gainDb = 0.0f;          // -24 to +24 dB on the level before it is held to 0..1
+
+        bool operator==(const FollowerSettings&) const = default;
+    };
+
+    /**
+        ENV FOLLOWER (CoolSynth 0.27.0): how loud a layer is, as a source of 0 to 1. It reads a layer's voices summed, after
+        the layer's headroom and before its effects, in cells of a fixed number of host samples on the sound unit's own
+        grid: each cell's peak (the louder side), then a one-pole rise and fall in the level's own scale, linear. Its
+        value moves only at a cell's end, so a host block cut anywhere changes nothing (SoundUnit's frame-sized pieces).
+    */
+    class EnvelopeFollower final
+    {
+    public:
+        void prepare(double hostSampleRate, int cellSamples) noexcept
+        {
+            rate = std::max(1.0, hostSampleRate);
+            cell = std::max(1, cellSamples);
+            reset();
+        }
+
+        void reset() noexcept { level = 0.0f; }
+
+        /** A cell ended with this peak: the level moves toward it, at the attack's pace rising, the release's falling. */
+        void endCell(float peak, const FollowerSettings& s) noexcept
+        {
+            peak = std::isfinite(peak) ? std::min(peak, 16.0f) : 0.0f; // a broken sample (the layer resets) never sticks here
+            const float seconds = peak > level ? std::clamp(s.attackSeconds, 0.0001f, 1.0f) : std::clamp(s.releaseSeconds, 0.001f, 5.0f);
+            const float keep = std::exp(-static_cast<float>(cell) / (seconds * static_cast<float>(rate)));
+            level = peak + (level - peak) * keep;
+        }
+
+        /** The source's value: the level after Gain, 0 to 1. */
+        [[nodiscard]] float value(const FollowerSettings& s) const noexcept
+        {
+            return std::clamp(level * std::pow(10.0f, std::clamp(s.gainDb, -24.0f, 24.0f) / 20.0f), 0.0f, 1.0f);
+        }
+
+        [[nodiscard]] float levelForTesting() const noexcept { return level; }
+
+    private:
+        double rate = 48000.0;
+        int cell = 16;
+        float level = 0.0f;
+    };
+
     class ChaosSource final
     {
     public:

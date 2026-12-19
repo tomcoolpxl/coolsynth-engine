@@ -52,6 +52,7 @@ namespace coolsynth::synth::v3
         macro6,
         macro7,
         macro8,
+        follower, // CoolSynth 0.27.0: the layer's envelope follower (GlobalModulators.h), after the rest
         count
     };
 

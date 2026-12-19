@@ -31,6 +31,8 @@ namespace coolsynth::synth
     {
     public:
         void prepare(double sampleRate, int samplesPerBlock, int outputChannelCount);
+        /** CoolSynth 0.27.0's Quality, High: the drive shapes at 4x, not 2x. From the next prepare. */
+        void setHighQuality(bool on) noexcept { driveFactor = on ? 4.0 : 2.0; }
         /** The slot's own random numbers for the effects that draw them (LoFi's noise, D221); before prepare. */
         void setSeed(std::uint32_t seed) noexcept { lofi.setSeed(seed); }
         /** Back to the first random numbers (D222). */
@@ -91,7 +93,10 @@ namespace coolsynth::synth
         Pump pump;
         std::vector<HalfBandUpsampler2x> driveUpsamplers;  // drive shapes at 2x so its harmonics do not alias
         std::vector<HalfBandDecimator2x> driveDecimators;
-        std::vector<float> driveToneStates;                 // one-pole low-pass on the shaped signal
+        std::vector<HalfBandUpsampler4x> driveUpsamplers4;  // High quality: the drive at 4x (0.27.0)
+        std::vector<HalfBandDecimator4x> driveDecimators4;
+        double driveFactor = 2.0;                           // 2, or 4 at High
+        std::vector<float> driveToneStates;                // one-pole low-pass on the shaped signal
         double currentSampleRate = 48000.0;
         bool chorusWasAudible = false;
         float chorusInputGain = 1.0f; // under 1: the chorus's input rising into its emptied line

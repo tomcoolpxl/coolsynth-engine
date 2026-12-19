@@ -390,7 +390,8 @@ public:
                 expect(macroSource(k) == expected[k], "macro " + juce::String(k + 1));
                 expect(isPartWideSource(macroSource(k)), "an effect may follow macro " + juce::String(k + 1));
             }
-            expectEquals(static_cast<int>(LiveLayer {}.sources.size()), ModSources::count);
+            // every source but the follower (0.27.0), which the record carries in LiveFrame::followers
+            expectEquals(static_cast<int>(LiveLayer {}.sources.size()), ModSources::count - 1);
         }
 
         beginTest("each_macro_moves_both_parts_voices_and_inserts");
@@ -1409,7 +1410,8 @@ public:
         beginTest("the_record_keeps_its_old_fields_where_they_were_and_a_reader_still_never_sees_half_a_record");
         {
             expectEquals(static_cast<int>(offsetof(LiveFrame, meters)), 6356, "the meters after the old record");
-            expectEquals(static_cast<int>(sizeof(LiveFrame)), 7152, "7152 bytes");
+            expectEquals(static_cast<int>(sizeof(LiveFrame)), 7160, "7160 bytes (0.27.0's two followers appended)");
+            expectEquals(static_cast<int>(offsetof(LiveFrame, followers)), 7152, "the followers after the old record");
             // the seqlock with the larger record: a writer publishing records whose words all hold one number, a
             // reader that must never see two numbers in one record
             auto tap = std::make_unique<LiveTap>();

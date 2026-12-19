@@ -337,10 +337,12 @@ namespace coolsynth::synth::v3
     public:
         static constexpr double typeFadeSeconds = 0.01; // the old effect out, then the new one in (D165)
 
-        /** seed: the slot's own random numbers (D221), from its sound, layer and place. */
-        void prepare(double sampleRate, int maxBlockSize, std::uint32_t seed = 0)
+        /** seed: the slot's own random numbers (D221), from its sound, layer and place. high: Quality High (0.27.0), the
+            Drive at 4x. */
+        void prepare(double sampleRate, int maxBlockSize, std::uint32_t seed = 0, bool high = false)
         {
             rack.setSeed(seed);
+            rack.setHighQuality(high);
             grain.setSeed(seed * 0x9E3779B1u + 1u);
             pitch.setSeed(seed * 0x9E3779B1u + 2u);
             stutter.setSeed(seed * 0x9E3779B1u + 3u);

@@ -146,11 +146,11 @@ namespace coolsynth::synth::v3
         Global sources that move inside a block. The part computes one frame of them for every
         voice sub-block of a render call, so a global LFO is as smooth as a local one.
     */
-    inline constexpr std::array<ModSource, 13> trackedGlobalSources { ModSource::glfo1, ModSource::glfo2, ModSource::genv,
+    inline constexpr std::array<ModSource, 14> trackedGlobalSources { ModSource::glfo1, ModSource::glfo2, ModSource::genv,
                                                                       ModSource::step, ModSource::chaos, ModSource::macro1,
                                                                       ModSource::macro2, ModSource::macro3, ModSource::macro4,
                                                                       ModSource::macro5, ModSource::macro6, ModSource::macro7,
-                                                                      ModSource::macro8 };
+                                                                      ModSource::macro8, ModSource::follower };
 
     struct GlobalFrame
     {
@@ -376,8 +376,9 @@ namespace coolsynth::synth::v3
         // The Slide knob's longest time (its host range, 0 to 500 ms, squared): a Matrix row on Slide moves its position.
         static constexpr float slideMostSeconds = 0.5f;
 
-        /** Message thread. sampleRate is the voice rate (twice the host rate in the engine). */
-        void prepare(double sampleRate, std::uint32_t seed);
+        /** Message thread. sampleRate is the voice rate (twice the host rate in the engine). liveDivisor: how far a live
+            grain cloud's recording is taken down from it, 2 or (High quality, 0.27.0) 4. */
+        void prepare(double sampleRate, std::uint32_t seed, int liveDivisor = 2);
         /** Its random numbers, its drift and its slots' back to where prepare left them: a defined start (D222). */
         void reseed() noexcept;
         /** Its LFOs' random state as it is now is the start a reseed returns to: once the part's preparation is done. */

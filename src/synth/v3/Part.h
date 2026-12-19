@@ -106,6 +106,7 @@ namespace coolsynth::synth::v3
         std::array<float, macroCount> macros {};
         EffectRoutes effectRoutes {}; // the part's global sources on its own inserts and the master effects (D179)
         float chaosRateHz = 0.5f;
+        FollowerSettings follower {}; // CoolSynth 0.27.0: the layer's envelope follower; its detector is the sound unit's
         float tuneSemitones = 0.0f; // the part's fine detune, on every voice
         ChordSettings chord {};
         ArpParametersV2 arp {};
@@ -123,15 +124,27 @@ namespace coolsynth::synth::v3
         /** The voices run near 96 kHz whatever the host's rate (D258): twice the host's up to 48 kHz, the host's own
             from 88.2 kHz, where twice would only double the work. */
         [[nodiscard]] static constexpr int oversampleFor(double hostSampleRate) noexcept { return hostSampleRate < 70000.0 ? 2 : 1; }
+        /** CoolSynth 0.27.0's Quality, High: the voices near 192 kHz, twice Standard's rate: four times a host's rate under
+            70 kHz, twice from 88.2 kHz, the host's own from 176.4 kHz. Standard is the line above, bit for bit. */
+        [[nodiscard]] static constexpr int oversampleFor(double hostSampleRate, bool high) noexcept
+        {
+            return ! high ? oversampleFor(hostSampleRate) : hostSampleRate < 70000.0 ? 4 : hostSampleRate < 140000.0 ? 2 : 1;
+        }
         // prepare's `oversample` false runs the voices at the host's own rate whatever it is (D339): cheaper, the
         // highs less exact.
         static constexpr float voiceHeadroom = 0.5f;
 
-        /** Message thread. Allocates the voice bus for blocks up to maxBlockSize; longer blocks are split. */
-        void prepare(double hostSampleRate, int maxBlockSize, std::uint32_t seed, bool oversample = true);
+        /** Message thread. Allocates the voice bus for blocks up to maxBlockSize; longer blocks are split. `high`: the
+            Quality High (oversampleFor's second form). */
+        void prepare(double hostSampleRate, int maxBlockSize, std::uint32_t seed, bool oversample = true, bool high = false);
+        /** The voices' rate over the host's (1, 2 or 4), as prepared. */
+        [[nodiscard]] int oversampling() const noexcept { return oversampleFactor; }
 
         /** Panic: silence, empty note stack, controllers at rest. */
         void reset() noexcept;
+        /** The layer's envelope follower now (0.27.0, ModSource::follower, 0..1): the sound unit's detector sets it before a
+            render; every frame that begins in it takes it. */
+        void setFollower(float value) noexcept { followerNow = value; }
         /** Every random number of the layer back to where prepare left it: a defined start (D222). */
         void reseed() noexcept;
         /** The live emergency (D222): the quietest voice whose key is up and not held by the pedal, and its level;
@@ -300,6 +313,7 @@ namespace coolsynth::synth::v3
 
         std::vector<float> busLeft, busRight;
         HalfBandDecimator2x decimatorLeft, decimatorRight;
+        HalfBandDecimator4x decimator4Left, decimator4Right; // High quality's 4x (CoolSynth 0.27.0)
         // The glass's traces (WP10), while the live tap is wanted: a bus per generator and processor slot at the voice
         // rate, each voice adding into it, and a ring per slot and the Amp at the host's rate.
         std::vector<float> traceBus;
@@ -330,6 +344,7 @@ namespace coolsynth::synth::v3
         Envelope::Parameters appliedGlobalEnvelope {};
         StepModulator stepModulator;
         ChaosSource chaos;
+        float followerNow = 0.0f; // setFollower
         std::array<float, macroCount> macroValues {};
         float brightnessValue = 0.0f; // knob 7, smoothed as the macros (D261)
         std::array<float, 3> playedValues {}; // the wheel, channel pressure and the pedal for the effects, smoothed as the macros

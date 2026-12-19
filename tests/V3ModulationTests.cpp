@@ -169,7 +169,8 @@ public:
             expectEquals(static_cast<int>(ModSource::chaos), 25);
             expectEquals(static_cast<int>(ModSource::macro5), 26);
             expectEquals(static_cast<int>(ModSource::macro8), 29);
-            expectEquals(ModSources::count, 30);
+            expectEquals(static_cast<int>(ModSource::follower), 30); // CoolSynth 0.27.0, after the rest
+            expectEquals(ModSources::count, 31);
             sources.clear();
             expectEquals(sources.get(ModSource::lfo1), 0.0f);
         }

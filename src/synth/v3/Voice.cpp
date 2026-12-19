@@ -51,12 +51,12 @@ namespace coolsynth::synth::v3
         bool combineFades(Combine mode) noexcept { return mode == Combine::ring || mode == Combine::am || mode == Combine::fm; }
     }
 
-    void Voice::prepare(double newSampleRate, std::uint32_t seed)
+    void Voice::prepare(double newSampleRate, std::uint32_t seed, int liveDivisor)
     {
         sampleRate = static_cast<float>(std::max(1000.0, newSampleRate));
         if (liveBuffer == nullptr)
             liveBuffer = std::make_unique<LiveBuffer>();
-        liveBuffer->prepare(newSampleRate);
+        liveBuffer->prepare(newSampleRate, liveDivisor);
         // Each slot its own random seed from the voice's (D162 rule 3: no global count).
         std::uint32_t slotSeed = seed * 0x9E3779B1u + 0x7F4A7C15u;
         for (auto& g : generators)
@@ -987,8 +987,11 @@ namespace coolsynth::synth::v3
 
     void Voice::fillLive(LiveLayer& into) const noexcept
     {
-        static_assert(std::tuple_size_v<decltype(LiveLayer::sources)> == static_cast<std::size_t>(ModSources::count));
-        into.sources = sources.values;
+        // Every source but the follower (0.27.0, the last), whose value the record carries in LiveFrame::followers, so the
+        // record's older fields keep their places.
+        static_assert(std::tuple_size_v<decltype(LiveLayer::sources)> + 1 == static_cast<std::size_t>(ModSources::count)
+                      && static_cast<int>(ModSource::follower) == ModSources::count - 1);
+        std::copy_n(sources.values.begin(), into.sources.size(), into.sources.begin());
         into.slots = liveSlots;
         into.pitchSemitones = matrixOffsets.pitchSemitones;
         into.loudness = matrixOffsets.vca;

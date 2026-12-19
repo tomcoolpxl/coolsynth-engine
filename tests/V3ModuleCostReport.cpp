@@ -91,13 +91,13 @@ namespace
 
     /** Sixteen voices, each its own key, held three seconds, then all struck again: the steal fades and the clearing
         of used slots fall in the measured blocks too (D222). */
-    BlockCost worstCaseOf(const PartSettings& settings)
+    BlockCost worstCaseOf(const PartSettings& settings, bool high = false, int piece = 0)
     {
         constexpr double rate = 48000.0;
         constexpr int block = 256;
         constexpr int blocks = static_cast<int>(3.0 * rate) / block;
         auto part = std::make_unique<Part>();
-        part->prepare(rate, block, 7);
+        part->prepare(rate, block, 7, true, high); // high: Quality High (0.27.0)
         std::vector<float> left(block), right(block);
         std::vector<coolsynth::synth::EngineMidiEvent> chord, again;
         for (int i = 0; i < Part::maxVoices; ++i)
@@ -121,7 +121,12 @@ namespace
                               : b == blocks / 2 ? std::span<const coolsynth::synth::EngineMidiEvent>(again)
                                                 : std::span<const coolsynth::synth::EngineMidiEvent>();
             const auto start = juce::Time::getHighResolutionTicks();
-            part->render(left.data(), right.data(), block, events, settings, {});
+            if (piece <= 0)
+                part->render(left.data(), right.data(), block, events, settings, {});
+            else // 0.27.0: as a layer renders while a follower is read, in pieces of a frame (the events in the first)
+                for (int at = 0; at < block; at += piece)
+                    part->render(left.data() + at, right.data() + at, std::min(piece, block - at),
+                                 at == 0 ? events : std::span<const coolsynth::synth::EngineMidiEvent>(), settings, {});
             shares.push_back(100.0 * juce::Time::highResolutionTicksToSeconds(juce::Time::getHighResolutionTicks() - start) / blockSeconds);
         }
         return costOf(std::move(shares));
@@ -306,6 +311,35 @@ public:
             s.voice.processors[0].p[SvfProcessor::character] = unitsToNormalised(d.params[SvfProcessor::character], 1.0f);
             s.voice.processors[0].p[SvfProcessor::resonance] = unitsToNormalised(d.params[SvfProcessor::resonance], 1.0f);
             line("VA saw + SVF 6581", measure(s), saw);
+        }
+        {
+            // CoolSynth 0.27.0: Quality High, and the follower's pieces (a frame, 16 host samples at Standard, 8 at High).
+            const auto best = [&](const PartSettings& s, bool high, int piece)
+            {
+                BlockCost b { 1.0e9, 1.0e9, 1.0e9 };
+                for (int run = 0; run < 3; ++run)
+                {
+                    const auto c = worstCaseOf(s, high, piece);
+                    b.average = std::min(b.average, c.average);
+                    b.p99 = std::min(b.p99, c.p99);
+                    b.worst = std::min(b.worst, c.worst);
+                }
+                return b;
+            };
+            auto s = base();
+            s.voice.generators[0] = generators.front().second;
+            s.voice.processors[0] = processorOf(processorType::ladder);
+            const auto standard = best(s, false, 0);
+            line("VA saw + Ladder, Standard", standard, empty);
+            line("VA saw + Ladder, High", best(s, true, 0), standard);
+            line("VA saw + Ladder, pieces of 16", best(s, false, 16), standard);
+            line("VA saw + Ladder, High, pieces of 8", best(s, true, 8), best(s, true, 0));
+            auto fm = base();
+            fm.voice.generators[0] = generators[4].second;
+            const auto fmStandard = best(fm, false, 0);
+            line("FM4, Standard", fmStandard, empty);
+            line("FM4, High", best(fm, true, 0), fmStandard);
+            line("empty voices, High", best(base(), true, 0), empty);
         }
 
         // Each effect once for the sound, at its defaults, on a loud stereo signal; Pitch in both modes.
