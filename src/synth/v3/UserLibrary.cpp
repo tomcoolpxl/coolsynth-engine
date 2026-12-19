@@ -1,4 +1,5 @@
 #include "UserLibrary.h"
+#include "FileNoteNames.h"
 
 #include <algorithm>
 #include <array>
@@ -53,13 +54,40 @@ namespace coolsynth::synth::v3
         const juce::ScopedLock scoped(lock);
         if (folderOverride != juce::File())
             return folderOverride;
+        return juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("CoolSynth").getChildFile("My Samples");
+    }
+
+    juce::File UserLibrary::olderFolder() const
+    {
+        const juce::ScopedLock scoped(lock);
+        if (folderOverride != juce::File())
+            return olderOverride;
         return SampleLibrary::instance().root().getChildFile("User");
     }
 
-    void UserLibrary::setFolder(const juce::File& otherFolder)
+    juce::Array<juce::File> UserLibrary::folders() const
+    {
+        juce::Array<juce::File> list { folder() };
+        if (const auto older = olderFolder(); older != juce::File() && older != list.getFirst())
+            list.add(older);
+        return list;
+    }
+
+    juce::File UserLibrary::fileFor(const juce::String& rawName) const
+    {
+        const auto name = rawName.trim().replaceCharacter('\\', '/');
+        const auto list = folders();
+        for (const auto& place : list)
+            if (const auto file = place.getChildFile(name); file.exists())
+                return file;
+        return list.getFirst().getChildFile(name);
+    }
+
+    void UserLibrary::setFolder(const juce::File& otherFolder, const juce::File& older)
     {
         const juce::ScopedLock scoped(lock);
         folderOverride = otherFolder;
+        olderOverride = otherFolder != juce::File() ? older : juce::File();
         // What is held is read again from the new folder.
         for (auto& entry : entries)
             if (entry.state.load() != 0 && entry.refs > 0)
@@ -205,7 +233,7 @@ namespace coolsynth::synth::v3
                     }
                 }
                 if (index >= 0)
-                    file = folder().getChildFile(name);
+                    file = fileFor(name);
             }
 
             if (index >= 0)
@@ -501,7 +529,31 @@ namespace coolsynth::synth::v3
                 zone.frames = frames;
                 zone.rate = reader->sampleRate;
                 zone.data = out;
+                // The file's note: a note name in its name, else its sampler chunk's, else C4. Kit plays every file at
+                // its own speed and ignores it; Keymap, Round Robin and Random play the file from it.
+                const auto& meta = reader->metadataValues;
+                if (meta.containsKey("MidiUnityNote"))
+                    zone.root = juce::jlimit(0, 127, meta.getValue("MidiUnityNote", "60").getIntValue());
+                if (meta.containsKey("MidiPitchFraction"))
+                    zone.tuneCents = static_cast<float>(juce::jlimit(0.0, 100.0, 100.0 * static_cast<double>(meta.getValue("MidiPitchFraction", "0").getLargeIntValue()) / 4294967296.0));
+                if (meta.getValue("NumSampleLoops", "0").getIntValue() > 0)
+                {
+                    const int loopStart = meta.getValue("Loop0Start", "0").getIntValue();
+                    const int loopEnd = meta.getValue("Loop0End", "0").getIntValue() + 1;
+                    if (loopStart >= 0 && loopEnd <= frames && loopEnd - loopStart >= 64)
+                    {
+                        zone.loopStart = loopStart;
+                        zone.loopEnd = loopEnd;
+                    }
+                }
+                const int named = fileNames::noteIn(member.getFileNameWithoutExtension());
+                if (named >= 0)
+                {
+                    zone.root = named;
+                    zone.tuneCents = 0.0f;
+                }
                 style->zones.push_back(zone);
+                style->fileNotes.push_back(named);
             }
             if (style->zones.empty())
                 result.problem = "no audio files CoolSynth can read in the folder " + file.getFileName();

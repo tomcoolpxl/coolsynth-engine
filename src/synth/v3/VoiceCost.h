@@ -46,8 +46,8 @@ namespace coolsynth::synth::v3::voiceCost
         0.04f, 0.12f,
         //  Off   Ladder SVF  Crush Folder Drive Formant Comb  Diode
         { 0.0f, 0.56f, 0.17f, 0.04f, 0.23f, 0.48f, 0.23f, 0.28f, 0.64f }, // Diode (D588): 1.15 x the Ladder, VA saw + Diode 11.20 % against + Ladder 10.47 %, the saw alone 5.80
-        //  Off   Drive LoFi  Phaser Flanger Chorus Delay Reverb Comp  EQ    Pump  Grain Room  Pitch Stutter
-        { 0.0f, 0.80f, 0.65f, 0.53f, 0.45f, 0.28f, 0.39f, 0.77f, 0.23f, 0.10f, 0.10f, 0.40f, 0.86f, 3.79f, 0.36f },
+        //  Off   Drive LoFi  Phaser Flanger Chorus Delay Reverb Comp  EQ    Pump  Grain Room  Pitch Stutter Vintage Chorus
+        { 0.0f, 0.80f, 0.65f, 0.53f, 0.45f, 0.28f, 0.39f, 0.77f, 0.23f, 0.10f, 0.10f, 0.40f, 0.86f, 3.79f, 0.36f, 0.40f }, // Vintage Chorus (0.26.0): p99 0.37 % against Chorus's 0.25 and Stutter's 0.33
         5.54f,
         0.40f, // the SVF's 6581: measured 2026-11-20 (D233), 0.42 against the clean SVF's 0.20 in the same run
     };

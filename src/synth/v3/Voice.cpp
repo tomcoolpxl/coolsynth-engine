@@ -780,6 +780,8 @@ namespace coolsynth::synth::v3
             if (g.combineWet < 1.0f)
                 params.combineAmount *= g.combineWet;
             params.userSound = gs.userSound;
+            params.userRootNote = gs.userSound >= 0 ? gs.userRootNote : -1.0f; // Tune Auto
+            params.filesMode = gs.filesMode;                                     // a folder's Files
             if (gs.userSound >= 0 && gs.userGainDb != 0.0f) // a user's file at its levelling gain (WP10 chunk 11)
                 params.level *= std::pow(10.0f, std::clamp(gs.userGainDb, -48.0f, 48.0f) / 20.0f);
             params.cellSamples = length;
@@ -872,6 +874,7 @@ namespace coolsynth::synth::v3
             params.cellDone = at;
             params.live = i == cellLiveSlot ? liveBuffer.get() : nullptr;
             params.takeTurn = globals.takeTurn;
+            params.folderTurn = globals.folderTurns != nullptr ? globals.folderTurns + i : nullptr;
 
             g.slot.setLink(params.combine != Combine::off ? previous : GeneratorLink {});
             g.slot.process(g.left.data(), g.right.data(), n, params);

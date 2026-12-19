@@ -173,6 +173,12 @@ namespace coolsynth::synth::v3
         // The levelling gain of that file (CoolSynth's D235, D425, WP10 chunk 11), in dB on the slot's level: measured on
         // the form the slot plays when the slot takes the file; the file itself is never changed. 0 with no file.
         float userGainDb = 0.0f;
+        // Tune Auto (CoolSynth's D615, D616): the note the slot's file was found to sound, as a fractional MIDI note,
+        // played as its root; below 0, the file's own root (Tune Off, nothing found, a folder). Measured when the slot
+        // took the file.
+        float userRootNote = -1.0f;
+        // How a folder of the player's files plays (FolderPlay.h): Kit, Keymap, Round Robin or Random. Kit, 0, as before.
+        int filesMode = 0;
         // Switched off (CoolSynth's WP10, D390, D415): silent, its settings kept; it plays as the Off type, through the
         // slot's type crossfade, so off and on never click. Its link to the next slot goes with it.
         bool on = true;
@@ -249,6 +255,7 @@ namespace coolsynth::synth::v3
         int frameCount = 0;
         int frameCarried = 0; // voice samples of frames[0] played before the render call: a sample at offset o is in frame (frameCarried + o) / maxSubBlock
         std::uint32_t* takeTurn = nullptr;   // the part's count of takes played: each part its own, no global (D162)
+        FolderTurn* folderTurns = nullptr;   // the part's place in each generator slot's folder (FolderPlay.h), one per slot
         bool live = false;                   // a window wants this block's live record: keep what each slot is given (LiveTap.h)
         // While live (WP10): one bus per generator and processor slot, at the host's rate from the render call's start,
         // that each voice adds its slot outputs into, as heard (after the slot's level and the voice's amplifier), every

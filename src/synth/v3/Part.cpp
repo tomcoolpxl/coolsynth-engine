@@ -119,6 +119,7 @@ namespace coolsynth::synth::v3
         arpeggiator.reseed();
         counter = 0;
         takeTurn = 0; // a sampled instrument's takes come round from the first again (D436: Mallet Clocks)
+        folderTurns.fill(FolderTurn {}); // a folder's Round Robin and Random from their start again (D224)
     }
 
     int Part::quietestReleased(float& level) const noexcept
@@ -645,6 +646,7 @@ namespace coolsynth::synth::v3
         globals.frameCount = frameCount;
         globals.frameCarried = carried;
         globals.takeTurn = &takeTurn;
+        globals.folderTurns = folderTurns.data();
         // The traces' buses (WP10) from this span on, while live.
         std::array<float*, voiceTraceBuses> spanTraces;
         if (globals.live)

@@ -263,7 +263,11 @@ namespace coolsynth::synth
         const float amount = clampUnit(parameters.amount);
         if (! driveAmountPrimed)
         {
+            // A fresh drive (prepared or cleared: a sound loaded) starts at its settings. Its mix ramping up from 0 over
+            // the first 4 ms left a corner in the first note where the ramp ended (CoolSynth 0.26.0, Pure Sub's tick);
+            // a slot switched to Drive while playing fades in by the slot's own crossfade.
             driveAmountSmoothed.setCurrentAndTargetValue(amount);
+            driveMixSmoothed.setCurrentAndTargetValue(clampUnit(parameters.mix));
             driveAmountPrimed = true;
         }
         else

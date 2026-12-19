@@ -15,6 +15,7 @@
 #include "InstrumentCatalogue.h"
 #include "Module.h"
 #include "SampleLibrary.h"
+#include "FolderPlay.h"
 #include "Samples.h"
 #include "UserLibrary.h"
 
@@ -230,6 +231,7 @@ namespace coolsynth::synth::v3
             struck = false;
             loopHeld.valid = false;
             jump = {};
+            tunedRoot = -1.0f;
         }
 
         void noteOn(const NoteContext& context) noexcept
@@ -288,7 +290,8 @@ namespace coolsynth::synth::v3
             if (params.userSound >= 0)
             {
                 const LoadedStyle* user = UserLibrary::instance().sample(params.userSound);
-                armed = std::lround(params.p[slices]) > 0 || (user != nullptr && user->kit);
+                // a slice, or a folder played one file a key (Kit), is about to start: it plays to its end (D207)
+                armed = user != nullptr && user->kit ? folderMode::byKey(*user, params.filesMode) : std::lround(params.p[slices]) > 0;
                 renderStyle(left, right, numSamples, params, user);
             }
             else
@@ -562,6 +565,8 @@ namespace coolsynth::synth::v3
         void renderStyle(float* left, float* right, int numSamples, const SlotParams& params, const LoadedStyle* loaded, bool held = false) noexcept
         {
             const double hz = std::max(1.0, static_cast<double>(params.frequencyHz));
+            // Tune Auto: the user's one file sounds from the note found in it; a folder's files from their own.
+            tunedRoot = ! held && loaded != nullptr && ! loaded->kit ? params.userRootNote : -1.0f;
 
             if (startPending)
             {
@@ -579,7 +584,9 @@ namespace coolsynth::synth::v3
                 zone = nullptr;
                 slicing = false;
                 const int sliceMode = held ? 0 : juce::jlimit(0, 2, static_cast<int>(std::lround(params.p[slices])));
-                if (loaded != nullptr && ! held && (loaded->kit || sliceMode > 0))
+                // A folder one file a key (Kit, D207), or the user's file in slices; a folder's other modes play below.
+                const bool byKey = loaded != nullptr && ! held && loaded->kit && folderMode::byKey(*loaded, params.filesMode);
+                if (loaded != nullptr && ! held && (byKey || (! loaded->kit && sliceMode > 0)))
                 {
                     // A slice of the user's file, or a kit's file, for this key (D207).
                     velocityLevel = loaded->velocityGain(noteVelocity);
@@ -614,9 +621,20 @@ namespace coolsynth::synth::v3
                 else if (loaded != nullptr)
                 {
                     const float midi = static_cast<float>(69.0 + 12.0 * std::log2(hz / 440.0));
-                    // The next take: the part's own count (no global, D162 rule 3); a generator alone counts for itself.
-                    std::uint32_t& turn = params.takeTurn != nullptr ? *params.takeTurn : ownTurn;
-                    zone = loaded->pick(midi, noteVelocity, turn++);
+                    if (! held && loaded->kit)
+                    {
+                        // A folder's file for this note: Keymap by the names, Round Robin, Random; the slot's place in its
+                        // files is the part's, so every voice takes the next.
+                        FolderTurn& turns = params.folderTurn != nullptr ? *params.folderTurn : ownFolderTurn;
+                        const int file = folderMode::pick(*loaded, params.filesMode, static_cast<int>(std::lround(midi)), turns);
+                        zone = file >= 0 && file < static_cast<int>(loaded->zones.size()) ? &loaded->zones[static_cast<std::size_t>(file)] : nullptr;
+                    }
+                    else
+                    {
+                        // The next take: the part's own count (no global, D162 rule 3); a generator alone counts for itself.
+                        std::uint32_t& turn = params.takeTurn != nullptr ? *params.takeTurn : ownTurn;
+                        zone = loaded->pick(midi, noteVelocity, turn++);
+                    }
                     velocityLevel = loaded->velocityGain(noteVelocity);
                     if (zone != nullptr && zone->frames > 0)
                     {
@@ -717,8 +735,11 @@ namespace coolsynth::synth::v3
         {
             // The pitch the recording sounds at: its note, and the cents the manifest says it is off it. A slice sounds at
             // its own speed on every key: only what moves the note's pitch (octave, fine, bend, glide, modulation) moves it.
+            // Tune Auto's note when the slot has one, else the zone's root and its cents.
+            const double rootNote = tunedRoot >= 0.0f ? static_cast<double>(tunedRoot)
+                                                      : static_cast<double>(zone->root) + 0.01 * static_cast<double>(zone->tuneCents);
             const double rootHz = slicing ? 440.0 * std::exp2((static_cast<double>(noteNumber) - 69.0) / 12.0)
-                                          : 440.0 * std::exp2((static_cast<double>(zone->root) - 69.0 + 0.01 * static_cast<double>(zone->tuneCents)) / 12.0);
+                                          : 440.0 * std::exp2((rootNote - 69.0) / 12.0);
             const double step = juce::jlimit(1.0 / 64.0, 32.0, hz / rootHz) * zone->rate / sampleRate;
             const int cutoff = SincKernels::cutoffFor(step);
             const bool looping = params.p[loop] >= 0.5f && zone->loopEnd > 0;
@@ -858,6 +879,8 @@ namespace coolsynth::synth::v3
         };
         Held heldStyle;
         std::uint32_t ownTurn = 0; // the take count when no part gives one (a generator tested on its own)
+        FolderTurn ownFolderTurn {}; // a folder's place when no part gives one (a generator tested on its own)
+        float tunedRoot = -1.0f;     // Tune Auto's note for the user's file this block, or below 0
         const SampleZone* zone = nullptr;
         std::array<float, 4> ringLeft {}, ringRight {}, ringMono {};
         unsigned int cursor = 0;

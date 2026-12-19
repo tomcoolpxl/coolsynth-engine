@@ -74,6 +74,7 @@ namespace coolsynth::synth::v3
     enum class Combine : int { off = 0, sync, ring, fm, am, live };
 
     class LiveBuffer; // LiveBuffer.h: a voice's recording of the generator before a live Grain slot
+    struct FolderTurn; // FolderPlay.h: a slot's place in a folder of the player's files
 
     /**
         What a generator hands the next one for its combine mode, in its own output time.
@@ -100,6 +101,11 @@ namespace coolsynth::synth::v3
         int userSound = -1;               // generators: a handle of the user's own sound (UserLibrary), or -1
         LiveBuffer* live = nullptr;       // a Grain slot with combine Live: the voice's recording to write and read
         std::uint32_t* takeTurn = nullptr; // a sampled instrument's takes come round in turn: the part's own count (D162 rule 3)
+        // The player's own recordings (CoolSynth's D615, D616): Tune Auto's note for one file (fractional MIDI, the note it
+        // sounds; below 0: its own root), a folder's Files mode (FolderPlay.h's folderMode) and the slot's place in its files.
+        float userRootNote = -1.0f;
+        int filesMode = 0;
+        FolderTurn* folderTurn = nullptr;
         // Set by the slot: what this module was given in its last sub-block (at its first, these values), so a module
         // can ramp a value across the sub-block instead of stepping it (the click fixes). Null (a module driven on its
         // own): no ramp.

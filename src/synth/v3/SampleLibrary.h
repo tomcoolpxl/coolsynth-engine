@@ -94,6 +94,9 @@ namespace coolsynth::synth::v3
         std::vector<Attack> attacks; // in time order
         /** A folder of the user's files played as a kit: one zone per file, in name order, one per key (D207). */
         bool kit = false;
+        /** A folder: each file's note from a note name in its name (FileNoteNames.h), in the zones' order; -1 for none.
+            Keymap places the files by it; the zone's root holds it too, for Round Robin and Random. */
+        std::vector<int> fileNotes;
 
         /** The recording for a note (fractional MIDI) at a velocity 0..1; `turn` picks among takes. Null when empty.
             A zone whose keys and velocities hold the note wins; outside every zone the nearest recorded note plays. */

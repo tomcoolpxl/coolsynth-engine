@@ -315,6 +315,7 @@ namespace coolsynth::synth::v3
         Arpeggiator arpeggiator;
         VoiceGlobals globals;
         std::uint32_t takeTurn = 0; // the takes of a sampled instrument come round in turn, counted per part (D162 rule 3)
+        std::array<FolderTurn, generatorSlotCount> folderTurns {}; // each slot's place in its folder of files, per part
         std::array<Lfo, globalLfoCount> globalLfos;
         std::vector<GlobalFrame> frames;
         GlobalFrame currentFrame {}; // the grid's frame now playing (TODO 50): its sources as worked out at its start

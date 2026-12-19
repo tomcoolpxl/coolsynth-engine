@@ -151,7 +151,10 @@ namespace coolsynth::synth::v3
             const bool silent = params.userSound >= 0 && user == nullptr;
             const double frames = user != nullptr ? static_cast<double>(user->length) : static_cast<double>(SampleBank::length);
             const double sourceRate = user != nullptr ? user->rate : SampleBank::sourceRate;
-            const double rootHz = user != nullptr ? user->rootHz : SampleBank::rootHz;
+            // Tune Auto: the user's file at the note found in it, else at its own root.
+            const double rootHz = user == nullptr ? SampleBank::rootHz
+                                : params.userRootNote >= 0.0f ? 440.0 * std::exp2((static_cast<double>(params.userRootNote) - 69.0) / 12.0)
+                                                              : user->rootHz;
 
             const int n = std::min(numSamples, static_cast<int>(sumLeft.size()));
             const int which = juce::jlimit(0, SampleBank::sampleCount - 1, static_cast<int>(std::lround(params.p[sample])));

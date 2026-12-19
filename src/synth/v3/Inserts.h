@@ -10,6 +10,7 @@
 
 #include "synth/GlobalFxRack.h"
 #include "GrainInsert.h"
+#include "VintageChorusInsert.h"
 #include "Modulation.h"
 #include "Module.h"
 #include "PitchInsert.h"
@@ -21,11 +22,12 @@
     voices and its place in the mix. A slot holds one effect at a time, any of the ten the master
     rack has. It runs that effect's own code (a rack of its own with only that stage switched
     on), so an insert sounds exactly as the same effect does in the master section, with the
-    same smoothing when a value moves or the effect is switched. Three more types have code of
+    same smoothing when a value moves or the effect is switched. Five more types have code of
     their own: Grain, the granular effect on a part (GrainInsert.h, decision D82), Room, a small
     room around an instrument (RoomInsert.h, decision D108), Pitch, a pitch shifter with a
-    delay (PitchInsert.h, decision D205), and Stutter, slices caught and repeated on the beat
-    (StutterInsert.h, decision D220).
+    delay (PitchInsert.h, decision D205), Stutter, slices caught and repeated on the beat
+    (StutterInsert.h, decision D220), and Vintage Chorus, a chorus of the Juno's kind that leaves
+    the bass alone (VintageChorusInsert.h, decisions D609, D610, D612).
 
     A slot has a type and twelve generic values, named and ranged by the type's descriptor, like a
     generator or processor slot. Values arrive normalised 0..1. A synced delay and the pump take
@@ -60,7 +62,8 @@ namespace coolsynth::synth::v3
         inline constexpr int room = 12;
         inline constexpr int pitch = 13;
         inline constexpr int stutter = 14;
-        inline constexpr int count = 15; // new types only at the end: the index is saved in patches
+        inline constexpr int vintageChorus = 15;
+        inline constexpr int count = 16; // new types only at the end: the index is saved in patches
     }
 
     /** The length of the tail a reverb's Size gives, for the Size knob to show (CoolSynth's D373). */
@@ -166,6 +169,15 @@ namespace coolsynth::synth::v3
                  { "decay",     "Decay",     0.0f, 1.0f,  0.0f,  Skew::linear, Unit::percent,   true },
                  { "reverse",   "Reverse",   0.0f, 2.0f,  0.0f,  Skew::linear, Unit::choice,    false, "Off|All|Alternate" },
                  { "mode",      "Mode",      0.0f, 2.0f,  0.0f,  Skew::linear, Unit::choice,    false, "Insert|Mix|Gate" } }}, 12 },
+            // A chorus of the Juno's kind (D609, D610, D612): two lines swung apart by one triangle, the bass left dry.
+            // Depth 1 swings +-2.5 ms around 3.5 ms; Mix 0.5 is equal parts, the Juno's balance. A bank names it
+            // "VintageChorus" (a bank line splits on spaces; the name is matched without them).
+            { "Vintage Chorus", 1,
+              {{ { "rate",   "Rate",    0.1f,  10.0f,   0.5f,   Skew::logarithmic, Unit::hertz,   true },
+                 { "depth",  "Depth",   0.0f,  1.0f,    0.5f,   Skew::linear,      Unit::percent, true },
+                 { "mix",    "Mix",     0.0f,  1.0f,    0.5f,   Skew::linear,      Unit::percent, true },
+                 { "width",  "Width",   0.0f,  1.0f,    1.0f,   Skew::linear,      Unit::percent, true },
+                 { "lowcut", "Low Cut", 20.0f, 1000.0f, 200.0f, Skew::logarithmic, Unit::hertz,   true } }}, 5 },
         }};
         return table[static_cast<std::size_t>(std::clamp(typeIndex, 0, insertType::count - 1))];
     }
@@ -253,6 +265,23 @@ namespace coolsynth::synth::v3
         return s;
     }
 
+    /** A Vintage Chorus slot's values in the effect's own terms (D609, D610, D612). */
+    [[nodiscard]] inline VintageChorusInsert::Settings vintageChorusSettings(const InsertSettings& settings) noexcept
+    {
+        const auto& d = insertDescriptor(insertType::vintageChorus);
+        auto units = [&](int index)
+        {
+            return descriptorToUnits(d.params[static_cast<std::size_t>(index)], settings.p[static_cast<std::size_t>(index)]);
+        };
+        VintageChorusInsert::Settings s;
+        s.rateHz = units(0);
+        s.depth = units(1);
+        s.mix = units(2);
+        s.width = units(3);
+        s.lowCutHz = units(4);
+        return s;
+    }
+
     /** How long a slot keeps sounding once its input is silent: what the plugin reports to a host as its tail. */
     [[nodiscard]] inline double insertTailSeconds(const InsertSettings& settings, double bpm = 120.0) noexcept
     {
@@ -318,12 +347,13 @@ namespace coolsynth::synth::v3
             room.prepare(sampleRate);
             pitch.prepare(sampleRate);
             stutter.prepare(sampleRate);
+            vintageChorus.prepare(sampleRate);
             dry.setSize(2, std::max(1, maxBlockSize), false, true, true);
             fadeSamples = std::max(1, static_cast<int>(std::lround(typeFadeSeconds * sampleRate)));
             lastType = insertType::off;
             change = Change::none;
             quiet = true;
-            rackUsed = grainUsed = roomUsed = pitchUsed = stutterUsed = false; // prepared silent
+            rackUsed = grainUsed = roomUsed = pitchUsed = stutterUsed = vintageChorusUsed = false; // prepared silent
         }
 
         /** The compressor's input level for the live record (CoolSynth's WP32), through the slot's rack. */
@@ -451,7 +481,9 @@ namespace coolsynth::synth::v3
                 pitch.clear();
             if (stutterUsed)
                 stutter.clear();
-            rackUsed = grainUsed = roomUsed = pitchUsed = stutterUsed = false;
+            if (vintageChorusUsed)
+                vintageChorus.clear();
+            rackUsed = grainUsed = roomUsed = pitchUsed = stutterUsed = vintageChorusUsed = false;
             quiet = true;
         }
 
@@ -571,6 +603,22 @@ namespace coolsynth::synth::v3
                 stutterUsed = false;
             }
 
+            // And the Vintage Chorus.
+            if (type == insertType::vintageChorus)
+            {
+                if (lastType != insertType::vintageChorus)
+                    clear();
+                vintageChorus.process(stereo, vintageChorusSettings(settings));
+                vintageChorusUsed = true;
+                lastType = type;
+                return;
+            }
+            if (lastType == insertType::vintageChorus)
+            {
+                vintageChorus.clear();
+                vintageChorusUsed = false;
+            }
+
             coolsynth::synth::DriveParametersV2 drive;
             coolsynth::synth::PhaserParametersV2 phaser;
             coolsynth::synth::ChorusParametersV2 chorus;
@@ -679,6 +727,7 @@ namespace coolsynth::synth::v3
         RoomInsert room;
         PitchInsert pitch;
         StutterInsert stutter;
+        VintageChorusInsert vintageChorus;
         int lastType = insertType::off;
         Change change = Change::none;
         static constexpr float quietLevel = 1.0e-6f; // -120 dB
@@ -687,6 +736,6 @@ namespace coolsynth::synth::v3
         int fadeSamples = 480, fadeDone = 0;
         InsertSettings heldSettings {};     // what the type playing was last given: it fades out with these
         juce::AudioBuffer<float> dry;       // the block as it came in, during a change
-        bool rackUsed = false, grainUsed = false, roomUsed = false, pitchUsed = false, stutterUsed = false; // played since its last clear (D160)
+        bool rackUsed = false, grainUsed = false, roomUsed = false, pitchUsed = false, stutterUsed = false, vintageChorusUsed = false; // played since its last clear (D160)
     };
 }

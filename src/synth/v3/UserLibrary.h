@@ -11,9 +11,11 @@
 #include "Wavetables.h"
 
 /*
-    The user's own sounds (decision D137): audio files in the User folder of the sample library
-    (<library root>/User, see SampleLibrary), named in a preset by their path inside that folder,
-    so a preset shared with someone who has the same files plays the same.
+    The user's own sounds (decision D137): audio files in the player's own folder, named in a preset by
+    their path inside it, so a preset shared with someone who has the same files plays the same. Since
+    CoolSynth 0.26.0 (D616) that folder is Documents/CoolSynth/My Samples; the older User folder of the
+    sample library (<library root>/User, see SampleLibrary) is still read: a name is looked for in My
+    Samples first, then there. Nothing is moved between them.
 
     A generator slot that names a file gets a handle here. The file loads on a background thread,
     once however many slots use it, into both forms a slot can play:
@@ -30,7 +32,9 @@
         grains      the first minute in mono, at three band limits, for the grain generator
 
     A slot may name a folder instead: its audio files load as a kit, one recording per file in
-    name order, played one per key by the Sample generator (D207); a kit has no wavetable or grains.
+    name order, each with its note from a note name in its name (FileNoteNames.h) or its sampler
+    chunk, played by the slot's Files (FolderPlay.h; Kit, one per key, as D207); a kit has no
+    wavetable or grains.
 
     The audio thread asks with the handle and gets what is in memory or nothing: it never waits.
     A sound no slot has held for five seconds is dropped, and its memory is freed two seconds
@@ -82,10 +86,19 @@ namespace coolsynth::synth::v3
 
         static UserLibrary& instance();
 
-        /** The User folder: "User" inside the sample library's root, unless setFolder named another. */
+        /** The player's own folder, where new files go: Documents/CoolSynth/My Samples, unless setFolder named another. */
         [[nodiscard]] juce::File folder() const;
-        /** Points somewhere else (tests and tools). Only while nothing is playing. */
-        void setFolder(const juce::File& otherFolder);
+        /** The older User folder, "User" inside the sample library's root, still read after folder(); once setFolder
+            named a folder, the older one it named with it, if any. */
+        [[nodiscard]] juce::File olderFolder() const;
+        /** The folders a name is looked for in, in order: folder(), then olderFolder() when there is one. */
+        [[nodiscard]] juce::Array<juce::File> folders() const;
+        /** The file or folder a name means: in folder() when it is there, else in olderFolder() when it is there,
+            else where it would be in folder(). */
+        [[nodiscard]] juce::File fileFor(const juce::String& name) const;
+        /** Points somewhere else (tests and tools): `otherFolder` for folder(), `older` (none by default) for olderFolder().
+            Only while nothing is playing. An empty File goes back to the two folders. */
+        void setFolder(const juce::File& otherFolder, const juce::File& older = {});
 
         /** Message thread. A handle for the file at this path inside the User folder (forward slashes), loading
             it in the background the first time; -1 for an empty name or when every handle is taken. */
@@ -164,6 +177,6 @@ namespace coolsynth::synth::v3
         std::array<Entry, maxSounds> entries;
         std::vector<Dropped> dropped;
         juce::CriticalSection lock;
-        juce::File folderOverride;
+        juce::File folderOverride, olderOverride;
     };
 }
