@@ -1425,9 +1425,16 @@ public:
                 }
             });
             auto got = std::make_unique<LiveFrame>();
+            // a count of good reads, not a time window: a busy machine gave 8 and 9 reads in 300 ms where an idle one
+            // gives 20, so the reader keeps trying until it has its reads, and the limit only stops a reader that never
+            // gets one (the writer never pauses all the while)
+            constexpr int wantedReads = 20;
             int reads = 0, torn = 0;
-            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
-            while (std::chrono::steady_clock::now() < until)
+            juce::int64 tries = 0;
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (reads < wantedReads && std::chrono::steady_clock::now() < until)
+            {
+                ++tries;
                 if (tap->read(*got))
                 {
                     ++reads;
@@ -1438,10 +1445,11 @@ public:
                     for (std::size_t w = meters; w < meters + sizeof(LiveMeters) / 4; ++w)
                         torn += words[w] != first ? 1 : 0;
                 }
+            }
             stop = true;
             writer.join();
-            logMessage(juce::String(reads) + " reads during writes, " + juce::String(torn) + " torn words");
-            expect(reads > 10, "it reads");
+            logMessage(juce::String(reads) + " reads during writes in " + juce::String(tries) + " tries, " + juce::String(torn) + " torn words");
+            expect(reads >= wantedReads, "it reads: " + juce::String(reads) + " of " + juce::String(wantedReads) + " in 30 s");
             expectEquals(torn, 0, "never half a record");
         }
     }
