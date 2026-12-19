@@ -153,6 +153,31 @@ namespace coolsynth::synth::v3
         });
     }
 
+    void LoadedStyle::measureLoops()
+    {
+        // The correlation of the two windows the loop crossfade mixes: the F frames before the loop's end and the F
+        // frames before its start, both channels. Correlated windows add in amplitude, so an equal-power fade swells
+        // through them (Tuba's seams, +1.9 dB); renderZone evens the fade's power by it.
+        for (auto& z : zones)
+        {
+            z.loopCorrelation = 0.0f;
+            if (z.loopEnd <= 0 || z.loopFade <= 0)
+                continue;
+            const int f = z.loopFade, e = z.loopEnd, s = z.loopStart;
+            double ab = 0.0, aa = 0.0, bb = 0.0;
+            for (int k = 0; k < f; ++k)
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    const double a = z.at(e - f + k, ch), b = z.at(s - f + k, ch);
+                    ab += a * b;
+                    aa += a * a;
+                    bb += b * b;
+                }
+            const double d = std::sqrt(aa * bb);
+            z.loopCorrelation = d > 0.0 ? static_cast<float>(ab / d) : 0.0f;
+        }
+    }
+
     const SampleZone* LoadedStyle::pick(float midiNote, float velocity, unsigned turn) const noexcept
     {
         if (zones.empty())
@@ -230,6 +255,7 @@ namespace coolsynth::synth::v3
             style->ownBlocks.push_back(std::move(block));
         }
         style->sortZones();
+        style->measureLoops();
         return style;
     }
 
@@ -615,6 +641,7 @@ namespace coolsynth::synth::v3
         for (std::size_t i = 0; i < places.size(); ++i)
             style->zones.push_back(zoneFor(plan->style.recordings[i], places[i]));
         style->sortZones();
+        style->measureLoops();
         diag::record(diag::Event::styleLoaded, instrument, styleIndex, static_cast<float>(style->bytes()) / 1048576.0f,
                      static_cast<float>(juce::Time::getMillisecondCounterHiRes() - started));
         loadedBytes.fetch_add(style->bytes(), std::memory_order_relaxed);

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "synth/v3/EngineV3.h"
+#include "TestSampleLibrary.h"
 
 /*
     The engine never clicks on its own (CoolSynth's D430, docs/design/interface-packages/ENGINE-CLICK-FIXES.md): every
@@ -369,6 +370,7 @@ public:
         bypassPoints();
         sampleRestrikeVelocity();
         finishedOneShotStruckAgain();
+        recordedLoopKeepsItsLevel();
         filesArrivingAndLeaving();
         modalRelevel();
     }
@@ -1115,6 +1117,63 @@ private:
         logMessage("a finished one-shot struck again: its largest step " + juce::String(struck, 5) + ", the wave's own " + juce::String(own, 5)
                    + (part->voiceForTesting(0).isActive() ? "" : " (the voice had ended)"));
         expectLessThan(struck, own * 1.05);
+    }
+    /** 0.24.0: a recorded loop's crossfade swelled on matched windows (equal power on correlated sound: Tuba's seams,
+        +1.9 dB). Now its gains are evened to the windows' correlation, measured at load. The test library's C4 sine
+        (0.5, TestSampleLibrary.h) loops over 4410 frames, 26.16 cycles: its two windows sit 58 degrees apart, where
+        equal power peaked 1.6 dB over the body. Held for ten loops, the peak through each crossfade's middle third
+        stays within 0.3 dB of the body's; Loop off plays the same samples whatever the zone's correlation. */
+    void recordedLoopKeepsItsLevel()
+    {
+        beginTest("a recorded loop keeps its level through ten crossfades, and Loop off is untouched");
+        // A sustaining style carries the test library's loops: Violins' first, Sustain
+        const int violins = InstrumentCatalogue::instance().find("Violins");
+        const auto* style = violins >= 0 ? SampleLibrary::instance().loadNow(violins, 0) : nullptr;
+        expect(style != nullptr, "the test library's Violins load");
+        const auto sound = [&](bool loop)
+        {
+            auto s = sampledSound(loop);
+            s.voice.generators[0].p[SampleGenerator::sample] = unitsToNormalised(GeneratorSlot::typeTable().descriptor(generatorType::sample)
+                                                                                      .params[SampleGenerator::sample],
+                                                                                  static_cast<float>(SampleGenerator::firstInstrument + violins));
+            return s;
+        };
+        if (style == nullptr)
+            return;
+        const auto* zone = style->pick(60.0f, 1.0f, 0);
+        expect(zone != nullptr && zone->loopEnd == coolsynth::testing::testLoopEnd && zone->loopFade == coolsynth::testing::testLoopFade, "C4's looped zone");
+        if (zone == nullptr)
+            return;
+        logMessage("C4's loop windows correlate at " + juce::String(zone->loopCorrelation, 3) + " (a sine 58 degrees apart: 0.52)");
+        expectWithinAbsoluteError(zone->loopCorrelation, 0.52f, 0.05f, "the measured correlation");
+
+        const double step = static_cast<double>(coolsynth::testing::testSampleRate) / kRate; // the recording's frames per output sample at its own key
+        auto part = makePart();
+        const auto x = play(*part, sound(true), { { at(0.1), { on(60, 1.0f) } }, { at(1.4), {} } }, 32);
+        const auto out = [&](double frame) { return static_cast<std::size_t>(std::lround(frame / step)); };
+        const int S = coolsynth::testing::testLoopStart, E = coolsynth::testing::testLoopEnd, F = coolsynth::testing::testLoopFade, L = E - S;
+        double worst = 0.0;
+        for (int n = 0; n < 10; ++n)
+        {
+            const double body = peakOf(x, out(S + F + 200 + n * L), out(E - F - 200 + n * L));
+            const double fade = peakOf(x, out(E - F + F / 3 + n * L), out(E - F / 3 + n * L));
+            const double db = juce::Decibels::gainToDecibels(fade / body);
+            if (std::abs(db) > std::abs(worst))
+                worst = db;
+        }
+        logMessage("ten crossfades: the peak through each one's middle third against the loop's body, worst " + juce::String(worst, 2) + " dB");
+        expectLessThan(std::abs(worst), 0.3, "the level through the crossfades");
+
+        // Loop off: the zone's correlation plays no part (the same samples with it changed)
+        auto& measured = const_cast<SampleZone&>(*zone).loopCorrelation;
+        const float kept = measured;
+        auto oneShot = makePart();
+        const auto a = play(*oneShot, sound(false), { { at(0.05), { on(60, 1.0f) } }, { at(0.35), {} } }, 32);
+        measured = 0.9f;
+        auto again = makePart();
+        const auto b = play(*again, sound(false), { { at(0.05), { on(60, 1.0f) } }, { at(0.35), {} } }, 32);
+        measured = kept;
+        expect(a == b, "Loop off plays the same samples");
     }
     // ---- Files arriving and leaving --------------------------------------------------------------------------------
 

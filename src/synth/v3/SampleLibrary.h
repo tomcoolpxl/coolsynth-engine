@@ -56,6 +56,7 @@ namespace coolsynth::synth::v3
         int frames = 0;
         double rate = 44100.0;
         int loopStart = 0, loopEnd = 0, loopFade = 0; // in frames; no loop when loopEnd is 0
+        float loopCorrelation = 0.0f;                 // the loop's two crossfade windows' correlation, measured once at load; 0 for none
         float tuneCents = 0.0f;                       // how far above its note the recording sounds; taken out as it plays
         const void* data = nullptr;                   // the first frame, `channels` interleaved; guardFrames readable before and after
         SampleFormat format = SampleFormat::float32;
@@ -106,6 +107,8 @@ namespace coolsynth::synth::v3
         [[nodiscard]] std::size_t bytes() const noexcept { return storedBytes; }
         /** Puts the zones in pick()'s order. */
         void sortZones();
+        /** Measures each looped zone's loopCorrelation from its recording (the loop crossfade's even-power law). */
+        void measureLoops();
     };
 
     class SampleLibrary final : private juce::Thread

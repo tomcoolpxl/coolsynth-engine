@@ -724,6 +724,7 @@ namespace coolsynth::synth::v3
             const bool looping = params.p[loop] >= 0.5f && zone->loopEnd > 0;
             const double loopFrames = static_cast<double>(zone->loopEnd - zone->loopStart);
             const double fadeFrames = static_cast<double>(zone->loopFade);
+            const float loopRho = std::clamp(zone->loopCorrelation, 0.0f, 1.0f);
             const double frames = static_cast<double>(zone->frames);
             const int channels = zone->channels;
             const float scale = zone->scale;
@@ -781,9 +782,14 @@ namespace coolsynth::synth::v3
                         {
                             float earlierLeft = 0.0f, earlierRight = 0.0f;
                             read(position - loopFrames, earlierLeft, earlierRight);
-                            const float x = static_cast<float>(std::min(1.0, intoFade / fadeFrames)) * juce::MathConstants<float>::halfPi;
-                            valueLeft = valueLeft * std::cos(x) + earlierLeft * std::sin(x);
-                            valueRight = valueRight * std::cos(x) + earlierRight * std::sin(x);
+                            // A raised cosine evened to the windows' correlation (PitchInsert's spliceGains, character
+                            // 0): matched windows keep their level instead of swelling as under equal power (0.24.0).
+                            const float t = static_cast<float>(std::min(1.0, intoFade / fadeFrames));
+                            const float v = 0.5f - 0.5f * std::cos(juce::MathConstants<float>::pi * t);
+                            const float u = 1.0f - v;
+                            const float even = 1.0f / std::sqrt(std::max(1.0e-6f, u * u + v * v + 2.0f * loopRho * u * v));
+                            valueLeft = valueLeft * (u * even) + earlierLeft * (v * even);
+                            valueRight = valueRight * (u * even) + earlierRight * (v * even);
                         }
                         position += step;
                         if (position >= static_cast<double>(zone->loopEnd))
