@@ -99,6 +99,9 @@ namespace coolsynth::synth::v3
         /** Points somewhere else (tests and tools): `otherFolder` for folder(), `older` (none by default) for olderFolder().
             Only while nothing is playing. An empty File goes back to the two folders. */
         void setFolder(const juce::File& otherFolder, const juce::File& older = {});
+        /** A test program's own My Samples, in place of Documents/CoolSynth/My Samples while no setFolder names one,
+            so no test makes or reads the player's folder. */
+        void setDefaultFolderForTesting(const juce::File& mySamples);
 
         /** Message thread. A handle for the file at this path inside the User folder (forward slashes), loading
             it in the background the first time; -1 for an empty name or when every handle is taken. */
@@ -177,6 +180,6 @@ namespace coolsynth::synth::v3
         std::array<Entry, maxSounds> entries;
         std::vector<Dropped> dropped;
         juce::CriticalSection lock;
-        juce::File folderOverride, olderOverride;
+        juce::File folderOverride, olderOverride, testingDefault;
     };
 }

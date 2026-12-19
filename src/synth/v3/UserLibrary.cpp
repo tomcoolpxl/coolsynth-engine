@@ -54,6 +54,8 @@ namespace coolsynth::synth::v3
         const juce::ScopedLock scoped(lock);
         if (folderOverride != juce::File())
             return folderOverride;
+        if (testingDefault != juce::File())
+            return testingDefault;
         return juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("CoolSynth").getChildFile("My Samples");
     }
 
@@ -81,6 +83,12 @@ namespace coolsynth::synth::v3
             if (const auto file = place.getChildFile(name); file.exists())
                 return file;
         return list.getFirst().getChildFile(name);
+    }
+
+    void UserLibrary::setDefaultFolderForTesting(const juce::File& mySamples)
+    {
+        const juce::ScopedLock scoped(lock);
+        testingDefault = mySamples;
     }
 
     void UserLibrary::setFolder(const juce::File& otherFolder, const juce::File& older)
