@@ -42,6 +42,8 @@ namespace coolsynth::synth
         int euclideanRotation = 0;
         bool latch = false;
         bool newPatterns = false; // random choices go on at a defined start instead of repeating (D222)
+
+        bool operator==(const ArpParametersV2&) const = default;
     };
 
     struct DriveParametersV2

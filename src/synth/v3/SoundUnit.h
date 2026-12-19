@@ -59,6 +59,11 @@ namespace coolsynth::synth::v3
         std::array<InsertSettings, masterSlotCount> master {}; // F1..F6, in chain order
         float masterGainLinear = 1.0f;
         float space = 0.0f; // -1..1, knob 8 (D176): every reverb, delay and room, wetter (to twice) or drier (to half)
+
+        // Compared value by value (CoolSynth 0.26.0, D623): the bytes between the values are not set by every copy, and
+        // a comparison of the bytes found a layer A that had not changed "changed" in a Release build, so a load into
+        // layer B ended layer A's notes there.
+        bool operator==(const EngineSettings&) const = default;
     };
 
     /** For the flight recorder's tripwires: the slowest stage of a block. */

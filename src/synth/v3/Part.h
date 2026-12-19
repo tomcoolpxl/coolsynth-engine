@@ -82,6 +82,8 @@ namespace coolsynth::synth::v3
         int keyLow = 0, keyHigh = 127;           // Split only
         int velocityLow = 1, velocityHigh = 127; // whenever both parts play
         float fx = 1.0f;                         // the share that passes through the effects; the rest joins after them
+
+        bool operator==(const PartMix&) const = default;
     };
 
     struct PartSettings
@@ -109,6 +111,8 @@ namespace coolsynth::synth::v3
         ArpParametersV2 arp {};
         /** Counts up at every preset or state loaded: the engine keeps the sound before ringing for its notes (D158). */
         std::uint32_t soundGeneration = 0;
+
+        bool operator==(const PartSettings&) const = default;
     };
 
     class Part final

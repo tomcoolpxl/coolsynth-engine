@@ -60,6 +60,8 @@ namespace coolsynth::synth::v3
         float strumMs = 0.0f;                              // from one note to the next; negative strums downwards
         std::array<int, learnedIntervalCount> learned {};  // semitones above the played key, 0 = unused
         bool learn = false;                                // collect the next chord played
+
+        bool operator==(const ChordSettings&) const = default;
     };
 
     struct ChordShape

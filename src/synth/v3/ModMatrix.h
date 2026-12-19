@@ -108,6 +108,8 @@ namespace coolsynth::synth::v3
         float amount = 0.0f;
         ModSource via = ModSource::none;
         ModCurve curve = ModCurve::linear;
+
+        bool operator==(const MatrixSlot&) const = default;
     };
 
     /** The slots that do something, packed at the front. */
@@ -115,6 +117,8 @@ namespace coolsynth::synth::v3
     {
         std::array<MatrixSlot, matrixSlotCount> slots {};
         int count = 0;
+
+        bool operator==(const MatrixSettings&) const = default;
 
         /** Keeps a slot only when it has a source, a destination and an amount. */
         void add(const MatrixSlot& slot) noexcept

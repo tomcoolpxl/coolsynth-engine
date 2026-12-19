@@ -66,6 +66,8 @@ namespace coolsynth::synth::v3
         ModSource via = ModSource::none;
         ModCurve curve = ModCurve::linear;
 
+        bool operator==(const EffectRoute&) const = default;
+
         [[nodiscard]] bool used() const noexcept
         {
             return source != ModSource::none && destination != effectDestination::off && amount != 0.0f;

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -2628,6 +2629,7 @@ public:
         cutSoundFades();
         soundChangeEndsTheSoundBefore();
         layerSoundChangeKeepsTheOther();
+        layerChangeReadsValuesNotPadding();
         unisonStackPhases();
     }
 
@@ -2711,6 +2713,25 @@ private:
                 next = std::max(next, std::abs(static_cast<double>(x[i])));
             expectGreaterThan(next, bPeak * 1.2, "the next key plays A's new sound with B, " + what);
         }
+    }
+
+    /** 0.26.0 (D623): which layer changed is read from the values. The bytes between them (an LFO's after its Sync
+        switch) are whatever the copy that filled them left, and differed from block to block in a Release build: a
+        load into layer B found layer A "changed" and ended its notes there, while the Debug build kept them. */
+    void layerChangeReadsValuesNotPadding()
+    {
+        beginTest("a layer's own sound change is found by the values, whatever lies between them");
+        static_assert(offsetof(LfoSettings, division) > offsetof(LfoSettings, sync) + sizeof(bool), "an LFO's settings have a gap after Sync");
+        const auto before = std::make_unique<EngineSettings>(twoSines());
+        auto after = std::make_unique<EngineSettings>(*before);
+        after->parts[1].voice.generators[0].level = 0.4f; // layer B's new sound
+        // layer A's values as they were, the gap after its first LFO's Sync filled otherwise
+        auto* bytes = reinterpret_cast<unsigned char*>(&after->parts[0].voice.lfos[0]);
+        for (auto i = offsetof(LfoSettings, sync) + sizeof(bool); i < offsetof(LfoSettings, division); ++i)
+            bytes[i] = static_cast<unsigned char>(bytes[i] ^ 0xa5u);
+        expect(after->parts[0] == before->parts[0], "layer A's values are the same");
+        expectEquals(EngineV3::onlyLayerChanged(*after, *before), 1, "layer B alone changed");
+        expect(*before == *std::make_unique<EngineSettings>(*before), "a copy is the same sound");
     }
 
     /** C5: a layer's level, pan and effects share ramped over one host block, one sample at a block of 1. Two layers

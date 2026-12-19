@@ -128,15 +128,16 @@ namespace coolsynth::synth::v3
 
     int EngineV3::onlyLayerChanged(const EngineSettings& a, const EngineSettings& b) noexcept
     {
-        const auto same = [](const auto& x, const auto& y) { return std::memcmp(&x, &y, sizeof(x)) == 0; };
+        // Value by value, never byte by byte (0.26.0, D623): the padding between the values can differ from block to block
+        // (it did in a Release build), and a layer that had not changed counted as changed, so its notes ended too.
         if (a.partMode != b.partMode || a.velocitySplit != b.velocitySplit || a.velocityFade != b.velocityFade
-            || ! same(a.master, b.master) || a.masterGainLinear != b.masterGainLinear || a.space != b.space)
+            || a.master != b.master || a.masterGainLinear != b.masterGainLinear || a.space != b.space)
             return -1;
         int changed = -1;
         for (int p = 0; p < partCount; ++p)
         {
             const auto i = static_cast<std::size_t>(p);
-            if (same(a.parts[i], b.parts[i]) && same(a.mix[i], b.mix[i]) && same(a.inserts[i], b.inserts[i]))
+            if (a.parts[i] == b.parts[i] && a.mix[i] == b.mix[i] && a.inserts[i] == b.inserts[i])
                 continue;
             if (changed >= 0)
                 return -1;
@@ -234,7 +235,7 @@ namespace coolsynth::synth::v3
         for (auto& part : compareScratch->parts)
             part.soundGeneration = lastSettings->parts[0].soundGeneration;
         auto& playing = state[static_cast<std::size_t>(current)];
-        if (! engineShape.earlierSounds || std::memcmp(compareScratch.get(), lastSettings.get(), sizeof(EngineSettings)) == 0)
+        if (! engineShape.earlierSounds || *compareScratch == *lastSettings)
         {
             // Nothing changed, or the shape keeps one unit only (D270): the same unit plays on. A sound in silence
             // starts from its seeds, as it would in another unit (D222). (Before 0.10.4 a sound

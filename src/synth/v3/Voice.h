@@ -182,6 +182,8 @@ namespace coolsynth::synth::v3
         // Switched off (CoolSynth's WP10, D390, D415): silent, its settings kept; it plays as the Off type, through the
         // slot's type crossfade, so off and on never click. Its link to the next slot goes with it.
         bool on = true;
+
+        bool operator==(const GeneratorSettings&) const = default;
     };
 
     /** One processor slot as the patch sets it. Generic values are normalised 0..1. */
@@ -190,6 +192,8 @@ namespace coolsynth::synth::v3
         int type = processorType::off;
         std::array<float, maxSlotParameters> p {};
         bool on = true; // switched off it is passed by (the Off type, through the type crossfade), its settings kept (D415)
+
+        bool operator==(const ProcessorSettings&) const = default;
     };
 
     /** What env2ToP1 (the panel's EG int) moves (CoolSynth's D582, the Korg minilogue xd's EG Target): P1's first
@@ -240,6 +244,8 @@ namespace coolsynth::synth::v3
         // fixed time whatever the interval, instead of by Glide's time and mode; Glide rules the other notes.
         float slideSeconds = 0.0f;
         MatrixSettings matrix {};
+
+        bool operator==(const VoiceSettings&) const = default;
     };
 
     /** Part-wide state the voice reads each block. */

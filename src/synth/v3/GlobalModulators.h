@@ -36,6 +36,8 @@ namespace coolsynth::synth::v3
         int length = stepCount;
         float glide = 0.5f; // share of a step a slide takes
         bool retrigger = true;
+
+        bool operator==(const StepSettings&) const = default;
     };
 
     class StepModulator final

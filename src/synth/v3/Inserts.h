@@ -193,6 +193,8 @@ namespace coolsynth::synth::v3
         // slot's type fade, so off and on never click (its tail goes with it, as at a type change).
         bool on = true;
 
+        bool operator==(const InsertSettings&) const = default;
+
         /** As the engine plays it: switched off, the Off type. */
         [[nodiscard]] InsertSettings played() const noexcept
         {
