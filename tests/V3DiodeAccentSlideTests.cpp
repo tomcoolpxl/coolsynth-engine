@@ -363,14 +363,14 @@ namespace
             {
                 auto s = sineLayer();
                 s.voice.accentAmount = 1.0f;
-                s.voice.env2ToP1 = 0.1f; // 4.8 semitones
+                s.voice.env2ToP1 = 0.4f; // 0.16 x 48 = 7.68 semitones through the pitch curve (0.23.0)
                 s.voice.env2Target = env2Target::pitch;
                 const auto plain = play(s, 0.3, { { 0.0, true, 48, 0.5f } });
                 const auto loud = play(s, 0.3, { { 0.0, true, 48, 1.0f } });
                 const double plainSemis = semitonesOver(frequency(plain.left, 0.1, 0.25), 48);
                 const double loudSemis = semitonesOver(frequency(loud.left, 0.1, 0.25), 48);
-                expectWithinAbsoluteError(plainSemis, 4.8, 0.1, "EG int as before");
-                expectWithinAbsoluteError(loudSemis, 4.8 * 3.0, 0.2, "tripled at full Accent");
+                expectWithinAbsoluteError(plainSemis, 7.68, 0.1, "EG int as before");
+                expectWithinAbsoluteError(loudSemis, 7.68 * 3.0, 0.3, "tripled at full Accent");
 
                 auto d = s;
                 d.voice.envelopes[1].decay = 1.0f;
@@ -386,7 +386,7 @@ namespace
             {
                 auto s = sineLayer();
                 s.voice.accentAmount = 1.0f;
-                s.voice.env2ToP1 = 0.04f;
+                s.voice.env2ToP1 = 0.2f; // 0.04 through the pitch curve (0.23.0): 1.92 semitones
                 s.voice.env2Target = env2Target::pitch;
                 std::vector<Hit> hits;
                 for (int k = 0; k < 4; ++k)
@@ -446,6 +446,69 @@ namespace
                     const double jump = timeToArrive(play(s, 1.0, { { 0.0, true, 48, 0.8f }, { 0.1, false, 48, 0.0f }, { 0.12, true, 60, 0.8f } }), 0.12, 60.0f);
                     expect(jump < 0.004, "no glide at all: no slide into a note that does not overlap");
                 }
+            }
+
+            beginTest("a Matrix row moves the Accent amount");
+            {
+                // CoolSynth 0.23.0: Accent at 0, a row from velocity to Accent at 100 %: a note at full velocity plays
+                // as Accent 100 % would, one below the threshold plays plain
+                auto routed = sineLayer();
+                routed.voice.matrix.add({ ModSource::velocity, modDestination::accent, 1.0f, ModSource::none, ModCurve::linear });
+                auto knob = sineLayer();
+                knob.voice.accentAmount = 1.0f;
+                const auto byRow = play(routed, 0.4, { { 0.0, true, 60, 1.0f } });
+                const auto byKnob = play(knob, 0.4, { { 0.0, true, 60, 1.0f } });
+                const auto plain = play(routed, 0.4, { { 0.0, true, 60, 0.5f } });
+                const double ratio = rms(byRow.left, 0.1, 0.3) / rms(plain.left, 0.1, 0.3);
+                logMessage("Accent by a Matrix row: " + juce::String(20.0 * std::log10(ratio), 2) + " dB over a plain note");
+                expectWithinAbsoluteError(ratio, 2.0, 0.02, "as Accent 100 %");
+                expectWithinAbsoluteError(rms(byRow.left, 0.1, 0.3), rms(byKnob.left, 0.1, 0.3), 1.0e-3, "the same as the knob");
+                expectWithinAbsoluteError(rms(plain.left, 0.1, 0.3), rms(play(sineLayer(), 0.4, { { 0.0, true, 60, 0.5f } }).left, 0.1, 0.3), 1.0e-6,
+                                          "below the threshold: plain");
+            }
+
+            beginTest("a Matrix row moves the Slide time");
+            {
+                const auto timeToArrive = [](const Played& p, double from, float target)
+                {
+                    const auto first = static_cast<std::size_t>(from * kRate / 16.0);
+                    for (auto i = first; i < p.pitch.size(); ++i)
+                        if (std::abs(p.pitch[i] - target) < 1.0e-4f)
+                            return static_cast<double>(i + 1 - first) * 16.0 / kRate;
+                    return 99.0;
+                };
+                // Slide at 0, a row from velocity: at velocity 1 the knob's position sqrt(0.06 / 0.5), so 60 ms
+                auto s = sineLayer();
+                s.playMode = PlayMode::legato;
+                s.voice.matrix.add({ ModSource::velocity, modDestination::slide, std::sqrt(0.06f / 0.5f), ModSource::none, ModCurve::linear });
+                const double slid = timeToArrive(play(s, 0.5, { { 0.0, true, 48, 1.0f }, { 0.2, true, 60, 1.0f } }), 0.2, 60.0f);
+                logMessage("Slide by a Matrix row: an octave in " + juce::String(slid * 1000.0, 2) + " ms");
+                expectWithinAbsoluteError(slid, 0.06, 0.002, "the row's time");
+                auto knob = sineLayer();
+                knob.playMode = PlayMode::legato;
+                knob.voice.slideSeconds = 0.2f;
+                knob.voice.matrix.add({ ModSource::velocity, modDestination::slide, -1.0f, ModSource::none, ModCurve::linear });
+                const double none = timeToArrive(play(knob, 0.5, { { 0.0, true, 48, 1.0f }, { 0.2, true, 60, 1.0f } }), 0.2, 60.0f);
+                expect(none < 0.004, "a row that takes the slide to 0: no slide, Glide's (none here): " + juce::String(none * 1000.0, 2) + " ms");
+            }
+
+            beginTest("a step with its accent on plays the note in it accented");
+            {
+                // CoolSynth 0.23.0: the step sequencer's first step accented; at 120 BPM in sixteenths a step is 125 ms
+                auto s = sineLayer();
+                s.voice.accentAmount = 1.0f;
+                s.step.accents[0] = true;
+                s.step.retrigger = false; // runs on from the start, so the second note after silence is in step 2
+                s.arp.internalTempoBpm = 120.0f;
+                const auto played = play(s, 0.6, { { 0.0, true, 60, 0.5f }, { 0.1, false, 60, 0.0f }, { 0.15, true, 60, 0.5f },
+                                                   { 0.25, false, 60, 0.0f } });
+                const double ratio = rms(played.left, 0.03, 0.09) / rms(played.left, 0.18, 0.24);
+                logMessage("a note in an accented step against one in the next: " + juce::String(20.0 * std::log10(ratio), 2) + " dB");
+                expectWithinAbsoluteError(ratio, 2.0, 0.03, "the first step's note accented, the second's plain");
+                auto off = s;
+                off.step.accents[0] = false;
+                const auto plainToo = play(off, 0.6, { { 0.0, true, 60, 0.5f }, { 0.1, false, 60, 0.0f } });
+                expectWithinAbsoluteError(rms(plainToo.left, 0.03, 0.09), rms(played.left, 0.18, 0.24), 1.0e-3, "no accent: plain");
             }
         }
     };

@@ -90,6 +90,7 @@ namespace coolsynth::synth::v3
         soundOffWaiting = false;
         switchWaiting = false;
         waitingCount = 0;
+        layerSwap = -1;
         sum.setSize(2, block, false, true, true);
         for (int u = 0; u < unitsHeld; ++u)
             unitOut[static_cast<std::size_t>(u)].setSize(2, block, false, true, true);
@@ -122,6 +123,26 @@ namespace coolsynth::synth::v3
         soundOffWaiting = false;
         switchWaiting = false;
         waitingCount = 0;
+        layerSwap = -1; // the unit's panic ended its layer's fade
+    }
+
+    int EngineV3::onlyLayerChanged(const EngineSettings& a, const EngineSettings& b) noexcept
+    {
+        const auto same = [](const auto& x, const auto& y) { return std::memcmp(&x, &y, sizeof(x)) == 0; };
+        if (a.partMode != b.partMode || a.velocitySplit != b.velocitySplit || a.velocityFade != b.velocityFade
+            || ! same(a.master, b.master) || a.masterGainLinear != b.masterGainLinear || a.space != b.space)
+            return -1;
+        int changed = -1;
+        for (int p = 0; p < partCount; ++p)
+        {
+            const auto i = static_cast<std::size_t>(p);
+            if (same(a.parts[i], b.parts[i]) && same(a.mix[i], b.mix[i]) && same(a.inserts[i], b.inserts[i]))
+                continue;
+            if (changed >= 0)
+                return -1;
+            changed = p;
+        }
+        return changed;
     }
 
     void EngineV3::stopWithFade() noexcept
@@ -198,6 +219,9 @@ namespace coolsynth::synth::v3
             generationPrimed = true;
             return;
         }
+        // A layer still fading for its own new sound: a later change waits for its end (killFadeSeconds at most).
+        if (layerSwap >= 0)
+            return;
         if (incoming == generation)
             return;
         generation = incoming;
@@ -218,6 +242,19 @@ namespace coolsynth::synth::v3
             // tails went on into the new sound, until Stop.)
             if (! units[static_cast<std::size_t>(current)]->isSounding() && playing.keysHeld == 0)
                 units[static_cast<std::size_t>(current)]->reseed();
+            playing.generation = incoming;
+            return;
+        }
+
+        // 0.23.0: one layer's sound alone changed (a sound loaded into a layer) while the other layer sounds: in this
+        // unit, that layer fades out with the settings it had and ends; the other's held notes, arp and tails play on
+        // (before, the whole unit faded and they were cut).
+        if (const int layer = onlyLayerChanged(*compareScratch, *lastSettings);
+            layer >= 0 && units[static_cast<std::size_t>(current)]->layerSounding(1 - layer))
+        {
+            *layerSwapSettings = *lastSettings;
+            layerSwap = layer;
+            layerSwapFade = 1.0f;
             playing.generation = incoming;
             return;
         }
@@ -285,9 +322,9 @@ namespace coolsynth::synth::v3
 
     void EngineV3::pushEvent(int u, const EngineMidiEvent& event) noexcept
     {
-        if (switchWaiting && u == current)
+        if ((switchWaiting || layerSwap >= 0) && u == current)
         {
-            // For the new sound, which has no unit yet: at the start of its first block.
+            // For the new sound, which has no unit yet (or whose layer still fades out): at the start of its first block.
             if (waitingCount < static_cast<int>(waitingEvents.size()))
             {
                 auto kept = event;
@@ -312,7 +349,7 @@ namespace coolsynth::synth::v3
                     pushEvent(current, held.event);
             controllersToCurrent = false;
         }
-        if (! switchWaiting && waitingCount > 0)
+        if (! switchWaiting && layerSwap < 0 && waitingCount > 0)
         {
             // What came while the new sound waited for its unit, first.
             for (int i = 0; i < waitingCount; ++i)
@@ -509,8 +546,15 @@ namespace coolsynth::synth::v3
             // A fading unit the new sound waits for plays its own sound to the end of its fade.
             const bool playsTheSound = u == current && ! switchWaiting;
             // A fading unit renders at full level; its fade's shape is laid on as the units are added up.
-            tasks[static_cast<std::size_t>(taskTotal++)] = { u, playsTheSound ? &settings : s.settings.get(), 1.0f, 1.0f, {},
-                                                             fading ? fadeFrom : -1.0f, s.fade };
+            const EngineSettings* played = playsTheSound ? (layerSwap >= 0 ? layerSwapSettings.get() : &settings) : s.settings.get();
+            tasks[static_cast<std::size_t>(taskTotal++)] = { u, played, 1.0f, 1.0f, {}, fading ? fadeFrom : -1.0f, s.fade };
+        }
+        // 0.23.0: a layer fading for its own new sound, in the unit that plays the sound
+        if (layerSwap >= 0)
+        {
+            const float from = layerSwapFade;
+            layerSwapFade = std::max(0.0f, layerSwapFade - static_cast<float>(seconds / killFadeSeconds));
+            units[static_cast<std::size_t>(current)]->fadeLayer(layerSwap, from, layerSwapFade);
         }
 
         // Then the units: on several cores when more than one sounds (D164), each into its own buffer.
@@ -560,6 +604,14 @@ namespace coolsynth::synth::v3
         }
         if (switchWaiting && state[static_cast<std::size_t>(current)].fade <= 0.0f)
             takeCutUnit();
+        // The layer faded out: it ends, and from the next block plays its new sound, with the events kept meanwhile and
+        // the pedal, bend and wheels as they are.
+        if (layerSwap >= 0 && layerSwapFade <= 0.0f)
+        {
+            units[static_cast<std::size_t>(current)]->endLayer(layerSwap);
+            layerSwap = -1;
+            controllersToCurrent = true; // the new layer hears them; the other layer hears the values it has
+        }
 
         // The kill fade, on the whole output after the DC blocker (below); on every silent sample from its end the blocker
         // forgets, so neither its memory nor the sounds still running until the fade's work is done ring on into the

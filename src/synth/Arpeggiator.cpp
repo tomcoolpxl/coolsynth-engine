@@ -168,6 +168,9 @@ namespace coolsynth::synth
         {
             samplesUntilNextStep = static_cast<float>(offset);
             internalClockArmed = true;
+            // The Euclidean rhythm starts at its first step with the key (CoolSynth 0.23.0): its position ran on through
+            // the silence before, so a phrase began wherever the count had got to.
+            euclideanPosition = 0;
         }
 
         if (currentParameters.latch && heldNoteCount == 0)

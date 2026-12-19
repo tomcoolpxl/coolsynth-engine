@@ -78,6 +78,39 @@ public:
             expectEquals(text(rig.next(8)), juce::String("60 64 60 67 60 64 60 67"));
         }
 
+        beginTest("the_euclidean_rhythm_starts_at_its_first_step_with_the_key");
+        {
+            // CoolSynth 0.23.0: the rhythm's position ran on through silence, so a phrase began wherever it had got to
+            const auto startsAfter = [](int silentBlocks)
+            {
+                ArpRig rig(false, Pattern::up);
+                rig.settings.rhythm = coolsynth::parameters::ArpRhythmChoice::euclidean;
+                rig.settings.euclideanPulses = 3;
+                rig.settings.euclideanSteps = 8;
+                rig.arp.setParameters(rig.settings);
+                std::array<EngineMidiEvent, maxArpEventsPerBlock> events {};
+                for (int block = 0; block < silentBlocks; ++block)
+                    (void) rig.arp.generateEventsForBlock(256, 48000.0, events.data(), static_cast<int>(events.size()));
+                rig.arp.onNoteOn(60, 0.8f);
+                std::vector<int> times;
+                for (int block = 0; block < 200 && times.size() < 4; ++block)
+                {
+                    const int written = rig.arp.generateEventsForBlock(256, 48000.0, events.data(), static_cast<int>(events.size()));
+                    for (int i = 0; i < written; ++i)
+                        if (events[static_cast<std::size_t>(i)].type == EngineMidiEventType::noteOn && times.size() < 4)
+                            times.push_back(block * 256 + events[static_cast<std::size_t>(i)].sampleOffset);
+                }
+                juce::StringArray parts;
+                for (const int t : times)
+                    parts.add(juce::String(t));
+                return parts.joinIntoString(" ");
+            };
+            const auto fresh = startsAfter(0);
+            expect(fresh.isNotEmpty(), "it plays");
+            for (const int silence : { 7, 23, 37 })
+                expectEquals(startsAfter(silence), fresh, "after " + juce::String(silence) + " silent blocks");
+        }
+
         beginTest("a_note_on_for_a_key_that_is_down_is_not_a_new_step");
         {
             ArpRig rig(true, Pattern::asPlayed);

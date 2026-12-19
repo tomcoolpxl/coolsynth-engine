@@ -215,7 +215,7 @@ namespace coolsynth::synth::v3
             g.slot.strike(start.velocity);  // a string is plucked again, a kick struck; oscillators run on
         }
         retarget(start.note, start.detuneCents, start.glideFrom >= 0);
-        startEnvelopes(envelopeTimeFactors(sources, start, noteRandom), true); // this voice's sources are current
+        startEnvelopes(noteStartOffsets(sources, start, noteRandom), true); // this voice's sources are current
     }
 
     void Voice::strikeKit(const NoteStart& start) noexcept
@@ -236,11 +236,12 @@ namespace coolsynth::synth::v3
         retrigger(start);
     }
 
-    std::array<float, envelopeCount> Voice::envelopeTimeFactors(const ModSources& base, const NoteStart& start, float random) const noexcept
+    NoteStartOffsets Voice::noteStartOffsets(const ModSources& base, const NoteStart& start, float random) const noexcept
     {
-        std::array<float, envelopeCount> factors { 1.0f, 1.0f, 1.0f };
+        NoteStartOffsets result;
+        auto& factors = result.timeFactors;
         if (noteSlotCount == 0)
-            return factors;
+            return result;
 
         ModSources s = base;
         s.set(ModSource::velocity, start.velocity);
@@ -255,22 +256,28 @@ namespace coolsynth::synth::v3
             float value = applyCurve(slot.curve, s.get(slot.source)) * slot.amount;
             if (slot.via != ModSource::none)
                 value *= s.get(slot.via);
-            octaves[static_cast<std::size_t>(slot.destination - modDestination::envelopeTimeBase)] += value * matrixRateOctaves;
+            if (slot.destination == modDestination::accent)
+                result.accent += slot.curve == ModCurve::quantized ? quantizeContribution(slot.destination, value)
+                                                                    : value; // the Accent amount Env 2 starts with (0.23.0)
+            else
+                octaves[static_cast<std::size_t>(slot.destination - modDestination::envelopeTimeBase)] += value * matrixRateOctaves;
         }
         for (std::size_t i = 0; i < factors.size(); ++i)
             factors[i] = std::exp2(std::clamp(octaves[i], -8.0f, 8.0f));
-        return factors;
+        return result;
     }
 
-    void Voice::startEnvelopes(const std::array<float, envelopeCount>& timeFactors, bool overSound) noexcept
+    void Voice::startEnvelopes(const NoteStartOffsets& offsets, bool overSound) noexcept
     {
         const float keyOctaves = (static_cast<float>(note.note) - 60.0f) / 12.0f;
+        // The Accent amount at the note's start, with the Matrix's Accent rows (0.23.0)
+        const float accentAtStart = offsets.accent == 0.0f ? accentAmount : std::clamp(accentAmount + offsets.accent, 0.0f, 1.0f);
         for (std::size_t i = 0; i < envelopes.size(); ++i)
         {
-            float factor = timeFactors[i];
+            float factor = offsets.timeFactors[i];
             // An accent (D588): Env 2's times towards accentDecaySeconds for its decay, by the amount; never longer.
-            if (i == 1 && note.accent && accentAmount > 0.0f)
-                factor *= 1.0f + accentAmount * (std::min(1.0f, accentDecaySeconds / std::max(1.0e-4f, env2DecaySeconds)) - 1.0f);
+            if (i == 1 && note.accent && accentAtStart > 0.0f)
+                factor *= 1.0f + accentAtStart * (std::min(1.0f, accentDecaySeconds / std::max(1.0e-4f, env2DecaySeconds)) - 1.0f);
             envelopes[i].noteOn(note.velocity, keyOctaves, factor, overSound);
         }
     }
@@ -289,6 +296,7 @@ namespace coolsynth::synth::v3
             pendingNote.accent = start.accent;
             pendingNote.accentBuild = start.accentBuild;
             pendingNote.slideSeconds = start.slideSeconds;
+            pendingNote.slideModulated = start.slideModulated;
             return;
         }
         note.note = start.note;
@@ -297,6 +305,7 @@ namespace coolsynth::synth::v3
         note.accent = start.accent;
         note.accentBuild = start.accentBuild;
         note.slideSeconds = start.slideSeconds;
+        note.slideModulated = start.slideModulated;
         polyPressure = 0.0f; // another key now: its own pressure starts at 0
         retarget(start.note, start.detuneCents, start.glideFrom >= 0);
         for (auto& g : generators)
@@ -374,7 +383,7 @@ namespace coolsynth::synth::v3
         for (auto& p : processors)
             p.slot.noteOn(context);
 
-        startEnvelopes(envelopeTimeFactors(base, start, noteRandom));
+        startEnvelopes(noteStartOffsets(base, start, noteRandom));
     }
 
     void Voice::retarget(int noteNumber, float detuneCents, bool glide) noexcept
@@ -447,7 +456,8 @@ namespace coolsynth::synth::v3
 
         noteSlotCount = 0;
         for (int i = 0; i < settings.matrix.count; ++i)
-            if (modDestination::isEnvelopeTime(settings.matrix.slots[static_cast<std::size_t>(i)].destination))
+            if (const int d = settings.matrix.slots[static_cast<std::size_t>(i)].destination;
+                modDestination::isEnvelopeTime(d) || d == modDestination::accent)
                 noteSlots[static_cast<std::size_t>(noteSlotCount++)] = settings.matrix.slots[static_cast<std::size_t>(i)];
 
         accentAmount = std::clamp(settings.accentAmount, 0.0f, 1.0f); // D588
@@ -651,14 +661,25 @@ namespace coolsynth::synth::v3
 
         evaluateMatrix(settings.matrix, sources, matrixOffsets);
 
+        // The Accent amount with the Matrix's Accent rows (0.23.0); with none, the layer's own, bit for bit.
+        accentNow = matrixOffsets.accent == 0.0f ? accentAmount : std::clamp(accentAmount + matrixOffsets.accent, 0.0f, 1.0f);
+
         // An accented note (D588) sends more of Env 2: EG int times 1 + accentEnvelopeGain x amount x its build-up.
+        // Towards pitch EG int goes through its square law first (0.23.0, egIntPitchCurve), the cutoff in a line.
         float egInt = settings.env2ToP1;
-        if (note.accent && accentAmount > 0.0f)
-            egInt *= 1.0f + accentEnvelopeGain * accentAmount * note.accentBuild;
+        float egPitch = egIntPitchCurve(settings.env2ToP1);
+        if (note.accent && accentNow > 0.0f)
+        {
+            const float accentGain = 1.0f + accentEnvelopeGain * accentNow * note.accentBuild;
+            egInt *= accentGain;
+            egPitch *= accentGain;
+        }
 
         // EG int's Target (CoolSynth's D582, the Korg minilogue xd's EG): Env 2 times env2ToP1 on P1's first parameter
         // (below), or on the pitch as a matrix row of that amount would put it: every generator's own pitch, so a source
-        // that does not follow the keys moves too, or generator 2's alone. Cutoff alone keeps the sound bit for bit.
+        // that does not follow the keys moves too, or generator 2's alone, or the cutoff and generator 2's pitch
+        // together (0.23.0). Cutoff alone keeps the sound bit for bit.
+        float cutoffWeight = 1.0f;
         {
             const int target = std::clamp(settings.env2Target, 0, env2Target::count - 1);
             if (! env2WeightsPrimed)
@@ -676,12 +697,14 @@ namespace coolsynth::synth::v3
                     w = k == target ? std::min(1.0f, w + step) : std::max(0.0f, w - step);
                 }
             }
-            const float semitones = egInt * env2 * matrixPitchSemitones;
+            const float semitones = egPitch * env2 * matrixPitchSemitones;
             if (const float all = env2Weights[env2Target::pitch]; all > 0.0f)
                 for (auto& g : matrixOffsets.generators)
                     g.pitchSemitones += all * semitones;
-            if (const float second = env2Weights[env2Target::pitch2]; second > 0.0f)
+            const float both = env2Weights[env2Target::cutoffPitch2];
+            if (const float second = env2Weights[env2Target::pitch2] + both; second > 0.0f)
                 matrixOffsets.generators[1].pitchSemitones += second * semitones;
+            cutoffWeight = both > 0.0f ? env2Weights[env2Target::cutoff] + both : env2Weights[env2Target::cutoff];
         }
 
         for (std::size_t i = 0; i < lfoRateScale.size(); ++i)
@@ -772,7 +795,7 @@ namespace coolsynth::synth::v3
             p.slot.beginSubBlock();
             SlotOffsets offsets = matrixOffsets.processors[j];
             if (j == 0)
-                offsets.p[0] += egInt * env2 * env2Weights[env2Target::cutoff] + settings.velocityToP1 * note.velocity;
+                offsets.p[0] += egInt * env2 * cutoffWeight + settings.velocityToP1 * note.velocity;
             // Brightness opens or closes every filter of the sound together (D176); both filters' cutoff is their
             // first parameter, and they ramp it per sample.
             if (const int type = settings.processors[j].type; type == processorType::ladder || type == processorType::svf || type == processorType::diode)
@@ -1031,8 +1054,17 @@ namespace coolsynth::synth::v3
 
     Voice::GlideNow Voice::glideNow(const VoiceSettings& settings) const noexcept
     {
-        // A slide (D588): the note's own fixed time, a straight line whatever the interval, the same up and down.
-        if (note.slideSeconds > 0.0f)
+        // A slide (D588): the note's own fixed time, a straight line whatever the interval, the same up and down. With
+        // the Matrix's Slide rows (0.23.0) the time is the Slide knob's position (0..1, squared over slideMostSeconds)
+        // with the rows' offset, from the last cell; a slide that comes to 0 is Glide's.
+        if (note.slideModulated)
+        {
+            const float position = std::sqrt(std::max(0.0f, note.slideSeconds) / slideMostSeconds) + matrixOffsets.slide;
+            const float clamped = std::clamp(position, 0.0f, 1.0f);
+            if (const float seconds = slideMostSeconds * clamped * clamped; seconds > 0.0f)
+                return { seconds, false, 1.0f };
+        }
+        else if (note.slideSeconds > 0.0f)
             return { note.slideSeconds, false, 1.0f };
         return { settings.glideSeconds, settings.glideByRate, settings.glideDownFactor };
     }

@@ -166,6 +166,8 @@ namespace coolsynth::synth::v3
         masterPrimed = false;
         peak = 0.0f;
         freeBeats = 0.0;
+        mixSnap = {};
+        fadingLayer = -1;
     }
 
     void SoundUnit::clearEffects() noexcept
@@ -229,6 +231,34 @@ namespace coolsynth::synth::v3
         masterPrimed = false;
         peak = 0.0f;
         freeBeats = 0.0;
+        mixSnap = {};
+        fadingLayer = -1;
+    }
+
+    void SoundUnit::endLayer(int layer) noexcept
+    {
+        if (layer < 0 || layer >= partsHeld)
+            return;
+        const auto p = static_cast<std::size_t>(layer);
+        parts[p]->reset();
+        parts[p]->reseed();
+        sentNote[p].fill(-1);
+        partEventCount[p] = 0;
+        if (unitShape.effects)
+            for (auto& slot : inserts[p])
+            {
+                slot.clear();
+                slot.reseed();
+            }
+        for (auto& glide : insertGlides[p])
+            glide.type = -1; // the new sound's values at once
+        for (auto& ring : insertTraces[p])
+            ring.restart();
+        tailing[p] = false;
+        tailQuiet[p] = 0;
+        mixSnap[p] = true;
+        if (fadingLayer == layer)
+            fadingLayer = -1;
     }
 
     void SoundUnit::reseed() noexcept
@@ -588,11 +618,12 @@ namespace coolsynth::synth::v3
                                                                       { &ramps.dryLeft, target.dryLeft }, { &ramps.dryRight, target.dryRight } } };
             for (const auto& [ramp, value] : each)
             {
-                if (mixPrimed && (rendered[p] || tail))
+                if (mixPrimed && (rendered[p] || tail) && ! mixSnap[p])
                     ramp->setTargetValue(value);
                 else
                     ramp->setCurrentAndTargetValue(value);
             }
+            mixSnap[p] = false;
             if (! rendered[p] && ! tail)
             {
                 for (auto& ring : insertTraces[p])
@@ -660,6 +691,20 @@ namespace coolsynth::synth::v3
                 }
             }
 
+            // 0.23.0: a layer taking a new sound of its own fades out here, after its inserts, as a whole unit does
+            if (static_cast<int>(p) == fadingLayer)
+            {
+                float* fl = partAudio.getWritePointer(0);
+                float* fr = partAudio.getWritePointer(1);
+                const float step = (layerFadeTo - layerFadeFrom) / static_cast<float>(n);
+                for (int i = 0; i < n; ++i)
+                {
+                    const float left = std::max(0.0f, layerFadeFrom + step * static_cast<float>(i + 1));
+                    const float g = 0.5f - 0.5f * std::cos(juce::MathConstants<float>::pi * left);
+                    fl[i] *= g;
+                    fr[i] *= g;
+                }
+            }
             const float* pl = partAudio.getReadPointer(0);
             const float* pr = partAudio.getReadPointer(1);
             if (rendered[p])

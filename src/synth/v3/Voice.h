@@ -187,15 +187,24 @@ namespace coolsynth::synth::v3
     };
 
     /** What env2ToP1 (the panel's EG int) moves (CoolSynth's D582, the Korg minilogue xd's EG Target): P1's first
-        parameter (a filter's cutoff), every generator's pitch, or generator 2's pitch alone. Saved in patches: new
-        targets only at the end. On pitch, 1 is matrixPitchSemitones (48), as a matrix row's amount. */
+        parameter (a filter's cutoff), every generator's pitch, generator 2's pitch alone, or the cutoff and generator
+        2's pitch together with the one amount (CoolSynth 0.23.0). Saved in patches: new targets only at the end. On
+        pitch the amount goes through egIntPitchCurve; 1 is matrixPitchSemitones (48) at full. */
     namespace env2Target
     {
         inline constexpr int cutoff = 0;
         inline constexpr int pitch = 1;
         inline constexpr int pitch2 = 2;
-        inline constexpr int count = 3;
+        inline constexpr int cutoffPitch2 = 3;
+        inline constexpr int count = 4;
     }
+
+    /** EG int towards pitch (CoolSynth 0.23.0): a square law, the sign kept, so small settings stay fine and large ones
+        reach far: 10 % is 0.48 semitones, 25 % 3, 50 % 12, 75 % 27, 100 % 48. The Korg minilogue xd's EG INT is
+        the same square law (its MIDI implementation, note P10: the percentage grows as the square of the knob's
+        distance from the centre). The cutoff keeps the straight line. A sound saved before 0.23.0 has its amount
+        converted on load so that egIntPitchCurve(new) is exactly the old straight value. */
+    [[nodiscard]] inline float egIntPitchCurve(float amount) noexcept { return amount * std::abs(amount); }
 
     /** Everything a voice reads from the patch, once per block. */
     struct VoiceSettings
@@ -312,6 +321,16 @@ namespace coolsynth::synth::v3
         bool accent = false;       // struck at or above the layer's accent threshold (D588); the part decides
         float accentBuild = 1.0f;  // the accents before it, still charged: 1 alone, up to accentBuildMost (D588)
         float slideSeconds = 0.0f; // > 0: a slide into this note, in this fixed time, in place of Glide's (D588)
+        // A Matrix row moves the layer's Slide (0.23.0): the slide's time is slideSeconds with the row's offset, read
+        // each cell; a slide that comes to 0 is Glide's.
+        bool slideModulated = false;
+    };
+
+    /** What the matrix's note-start rows give a note: each envelope's time factor and the Accent amount's offset. */
+    struct NoteStartOffsets
+    {
+        std::array<float, envelopeCount> timeFactors { 1.0f, 1.0f, 1.0f };
+        float accent = 0.0f;
     };
 
     class Voice final
@@ -341,6 +360,8 @@ namespace coolsynth::synth::v3
         static constexpr float accentEnvelopeGain = 2.0f;
         static constexpr float accentDecaySeconds = 0.2f;
         static constexpr float accentLevelSeconds = 0.003f;
+        // The Slide knob's longest time (its host range, 0 to 500 ms, squared): a Matrix row on Slide moves its position.
+        static constexpr float slideMostSeconds = 0.5f;
 
         /** Message thread. sampleRate is the voice rate (twice the host rate in the engine). */
         void prepare(double sampleRate, std::uint32_t seed);
@@ -437,8 +458,8 @@ namespace coolsynth::synth::v3
         void beginNote(const NoteStart& start, const ModSources& base) noexcept;
         void startPendingNote(const VoiceGlobals& globals) noexcept;
         /** Each envelope's time factor for a note, from the matrix's envelope-time slots. */
-        [[nodiscard]] std::array<float, envelopeCount> envelopeTimeFactors(const ModSources& base, const NoteStart& start, float random) const noexcept;
-        void startEnvelopes(const std::array<float, envelopeCount>& timeFactors, bool overSound = false) noexcept; // overSound: a sounding voice restarted
+        [[nodiscard]] NoteStartOffsets noteStartOffsets(const ModSources& base, const NoteStart& start, float random) const noexcept;
+        void startEnvelopes(const NoteStartOffsets& offsets, bool overSound = false) noexcept; // overSound: a sounding voice restarted
         void retarget(int noteNumber, float detuneCents, bool glide) noexcept;
         /** A cell's start (TODO 50): the modulation, the pitch and every slot's values for its `length` voice samples,
             read once, as one sub-block of that length would read them, whatever host blocks it is played in. */
@@ -512,15 +533,17 @@ namespace coolsynth::synth::v3
         bool pressurePrimed = false;   // a fresh note takes both values as they are, without a ramp
         // How much of env2ToP1 goes to each target (cutoff, pitch, pitch 2; CoolSynth's D582): one at a time, a switch under
         // a note moving it across in a straight line over env2TargetGlideSeconds; a fresh note takes the target as it is.
-        std::array<float, env2Target::count> env2Weights { 1.0f, 0.0f, 0.0f };
+        std::array<float, env2Target::count> env2Weights { 1.0f, 0.0f, 0.0f, 0.0f };
         bool env2WeightsPrimed = false;
         // Accent (D588): the layer's amount and Env 2's decay as last applied, read when a note starts its envelopes;
-        // the accent's level as it glides, primed at a fresh note.
+        // the accent's level as it glides, primed at a fresh note. accentNow: the amount with the Matrix's Accent rows
+        // (0.23.0), each cell.
         float accentAmount = 0.0f;
+        float accentNow = 0.0f;
         float env2DecaySeconds = 0.2f;
         float accentLevel = 1.0f;
         bool accentLevelPrimed = false;
-        [[nodiscard]] float accentLevelTarget() const noexcept { return note.accent ? 1.0f + accentAmount : 1.0f; }
+        [[nodiscard]] float accentLevelTarget() const noexcept { return note.accent ? 1.0f + accentNow : 1.0f; }
         /** The glide in force: a slide's fixed time, or Glide's time, mode and down factor. */
         struct GlideNow
         {

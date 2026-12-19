@@ -2568,6 +2568,7 @@ public:
         allSoundOffFades();
         cutSoundFades();
         soundChangeEndsTheSoundBefore();
+        layerSoundChangeKeepsTheOther();
         unisonStackPhases();
     }
 
@@ -2595,6 +2596,62 @@ private:
         s.parts[0] = sineSound(PlayMode::poly);
         s.parts[1] = sineSound(PlayMode::poly);
         return s;
+    }
+
+    /** 0.23.0: a sound loaded into layer A while layer B holds a note: A fades out over 10 ms in the same unit and B's
+        note plays on as if nothing happened (sample for sample against B alone, after A's fade), with no click; the
+        next key plays A's new sound. */
+    void layerSoundChangeKeepsTheOther()
+    {
+        beginTest("a layer's own sound change keeps the other layer's held note, with no cut and no click");
+        for (const int block : { 1, 64, 512 })
+        {
+            const juce::String what = "a block of " + juce::String(block);
+            auto before = twoSines();
+            before.mix[1].transpose = 7;
+            auto after = before;
+            after.parts[0].voice.generators[0].level = 0.4f;
+            for (auto& part : after.parts)
+                part.soundGeneration = before.parts[0].soundGeneration + 1;
+            auto engine = std::make_unique<EngineV3>();
+            engine->prepare(kRate, block, 1);
+            const auto x = playEngineStages(*engine, { { before, at(0.2), { on(45) } },
+                                                      { after, at(0.4), {} },
+                                                      { after, at(0.2), { on(57) } } }, block);
+            expectEquals(engine->earlierSoundsRinging(), 0, "no unit faded: " + what);
+            expectEquals(engine->layerChangingForTesting(), -1, "the layer's change done: " + what);
+
+            // B alone, the same key held through the same change (A empty before and after)
+            auto bBefore = before;
+            for (auto& g : bBefore.parts[0].voice.generators)
+                g.type = generatorType::off;
+            for (auto& p : bBefore.parts[0].voice.processors)
+                p.type = processorType::off;
+            auto bAfter = bBefore;
+            for (auto& part : bAfter.parts)
+                part.soundGeneration = before.parts[0].soundGeneration + 1;
+            auto alone = std::make_unique<EngineV3>();
+            alone->prepare(kRate, block, 1);
+            const auto y = playEngineStages(*alone, { { bBefore, at(0.2), { on(45) } }, { bAfter, at(0.4), {} } }, block);
+
+            const std::size_t change = ix(0.2);
+            double bPeak = 0.0, apart = 0.0;
+            for (std::size_t i = change + ix(0.1); i < std::min(y.size(), x.size()) && i < change + ix(0.4); ++i)
+            {
+                bPeak = std::max(bPeak, std::abs(static_cast<double>(y[i])));
+                apart = std::max(apart, std::abs(static_cast<double>(x[i]) - y[i]));
+            }
+            logMessage("  " + what + ": layer B's held note 100 to 400 ms after A's change, against B alone: "
+                       + juce::String(juce::Decibels::gainToDecibels(apart / std::max(bPeak, 1.0e-12), -240.0), 1) + " dB apart");
+            expectGreaterThan(bPeak, 0.05, "B's note sounds, " + what);
+            expectLessThan(apart, 0.01 * bPeak, "B's note plays on as B alone does, " + what);
+            const auto band = highBand(x);
+            againstSteady("A's change under B's held note, " + what, loudestMs(band, change - 48, change + 1200), loudestMs(band, ix(0.1), change - 48));
+            double next = 0.0;
+            for (std::size_t i = ix(0.65); i < x.size(); ++i)
+                next = std::max(next, std::abs(static_cast<double>(x[i])));
+            expectGreaterThan(next, bPeak * 1.2, "the next key plays A's new sound with B, " + what);
+        }
     }
 
     /** C5: a layer's level, pan and effects share ramped over one host block, one sample at a block of 1. Two layers

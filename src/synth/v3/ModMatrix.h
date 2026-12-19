@@ -68,7 +68,11 @@ namespace coolsynth::synth::v3
         inline constexpr int envelopeTimes = 3;
         inline constexpr int extraGeneratorBase = envelopeTimeBase + envelopeTimes;
         inline constexpr int extraProcessorBase = extraGeneratorBase + generatorSlots * extraSlotParameters;
-        inline constexpr int count = extraProcessorBase + processorSlots * extraSlotParameters;
+        // CoolSynth 0.23.0: the layer's Accent amount (added to its 0..1) and its Slide time (added to the knob's 0..1
+        // position, the time its square over Voice::slideMostSeconds)
+        inline constexpr int accent = extraProcessorBase + processorSlots * extraSlotParameters;
+        inline constexpr int slide = accent + 1;
+        inline constexpr int count = slide + 1;
 
         [[nodiscard]] constexpr bool isEnvelopeTime(int destination) noexcept
         {
@@ -131,6 +135,8 @@ namespace coolsynth::synth::v3
         float pan = 0.0f;
         std::array<float, 2> lfoRateOctaves {};
         std::array<float, modDestination::envelopeTimes> envelopeTimeOctaves {};
+        float accent = 0.0f; // on the Accent amount, 0..1 (0.23.0)
+        float slide = 0.0f;  // on the Slide knob's position, 0..1 (0.23.0)
 
         void clear() noexcept
         {
@@ -138,7 +144,7 @@ namespace coolsynth::synth::v3
                 g.clear();
             for (auto& p : processors)
                 p.clear();
-            pitchSemitones = vca = pan = 0.0f;
+            pitchSemitones = vca = pan = accent = slide = 0.0f;
             lfoRateOctaves = {};
             envelopeTimeOctaves = {};
         }
@@ -150,6 +156,16 @@ namespace coolsynth::synth::v3
         if (d::isEnvelopeTime(destination))
         {
             out.envelopeTimeOctaves[static_cast<std::size_t>(destination - d::envelopeTimeBase)] += value * matrixRateOctaves;
+            return;
+        }
+        if (destination == d::accent)
+        {
+            out.accent += value;
+            return;
+        }
+        if (destination == d::slide)
+        {
+            out.slide += value;
             return;
         }
         if (destination >= d::extraProcessorBase)
@@ -210,6 +226,15 @@ namespace coolsynth::synth::v3
                                && (destination - d::generatorBase) % d::generatorFields == d::generatorField::pitch);
         const float steps = pitch ? matrixPitchSemitones : 16.0f;
         return std::round(value * steps) / steps;
+    }
+
+    /** True when a row that does something goes to `destination`. */
+    [[nodiscard]] inline bool matrixRoutes(const MatrixSettings& matrix, int destination) noexcept
+    {
+        for (int i = 0; i < matrix.count; ++i)
+            if (matrix.slots[static_cast<std::size_t>(i)].destination == destination)
+                return true;
+        return false;
     }
 
     /** Clears `out` and adds every slot of `matrix` for the current source values. */

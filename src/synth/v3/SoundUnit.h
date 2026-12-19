@@ -113,6 +113,25 @@ namespace coolsynth::synth::v3
         /** The live emergency (D222): the quietest released voice of either layer fades out. False if none. */
         bool shedQuietestReleased() noexcept;
 
+        /** 0.23.0, a layer's own sound change: layer `layer`'s output after its inserts, into the mix and the master
+            effects, times a raised cosine from `from` to `to` across the next block (1 to 0 over the engine's
+            killFadeSeconds); -1 for none. */
+        void fadeLayer(int layer, float from, float to) noexcept
+        {
+            fadingLayer = layer;
+            layerFadeFrom = from;
+            layerFadeTo = to;
+        }
+        /** The layer faded out: its voices, held keys, arp, modulators and insert tails end, its random numbers from
+            their seeds, its mix taken at once when it plays again (the new sound). The other layer goes on. */
+        void endLayer(int layer) noexcept;
+        /** A voice of the layer plays, or its inserts still ring (tailQuietSeconds after its last voice). */
+        [[nodiscard]] bool layerSounding(int layer) const noexcept
+        {
+            const auto p = static_cast<std::size_t>(std::clamp(layer, 0, partCount - 1));
+            return parts[p] != nullptr && (parts[p]->isSounding() || tailing[p]);
+        }
+
         /**
             One block of at most the prepared size, with its events, played with `settings`, added into the sum: after
             the unit's own master gain, times a fade that moves from `fadeFrom` to `fadeTo` across the block. The
@@ -207,6 +226,9 @@ namespace coolsynth::synth::v3
         };
         std::array<MixRamps, partCount> mixRamps;
         bool mixPrimed = false;
+        std::array<bool, partCount> mixSnap {}; // 0.23.0: a layer that took a new sound takes its mix at once
+        int fadingLayer = -1;                   // 0.23.0: fadeLayer's
+        float layerFadeFrom = 1.0f, layerFadeTo = 1.0f;
 
         // The effect slots' values as played (TODO 49, "Effect values bound to the host's block"): each moves to a new
         // value in a straight line over effectValueGlideSeconds of the host's samples, carried from block to block, as

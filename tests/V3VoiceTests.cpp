@@ -652,8 +652,8 @@ private:
 
         beginTest("eg_target_pitch_moves_every_source_pitch_2_the_second_alone_cutoff_no_pitch");
         {
-            auto settings = basicSettings(Wave::sine); // Env 2 held at 1: EG int 25 % is 12 semitones
-            settings.env2ToP1 = 0.25f;
+            auto settings = basicSettings(Wave::sine); // Env 2 held at 1: EG int 50 % is 12 semitones (the curve, 0.23.0)
+            settings.env2ToP1 = 0.5f;
             settings.env2Target = env2Target::cutoff;
             expect(std::abs(cents(hzOf(settings, 57), 220.0)) < 2.0, "Cutoff: the pitch stays");
             settings.env2Target = env2Target::pitch;
@@ -670,7 +670,7 @@ private:
             const double fixedHz = hzOf(settings, 57);
             settings.env2Target = env2Target::pitch;
             expect(std::abs(cents(hzOf(settings, 57), 2.0 * fixedHz)) < 2.0, "Pitch: an untracked source an octave up");
-            settings.env2ToP1 = -0.25f;
+            settings.env2ToP1 = -0.5f;
             settings.generators[1].keyTrack = true;
             expect(std::abs(cents(hzOf(settings, 57), 110.0)) < 2.0, "negative EG int: an octave down");
         }
@@ -679,7 +679,7 @@ private:
         {
             auto withTarget = basicSettings(Wave::saw);
             withTarget.processors[0] = ladder(400.0f, 0.0f);
-            withTarget.env2ToP1 = 0.25f;
+            withTarget.env2ToP1 = 0.5f;
             withTarget.env2Target = env2Target::pitch;
             auto reference = basicSettings(Wave::saw);
             reference.processors[0] = ladder(400.0f, 0.0f);
@@ -730,7 +730,7 @@ private:
         beginTest("eg_target_switched_under_a_note_glides_without_a_step_and_plays_the_same_twice");
         {
             auto settings = basicSettings(Wave::sine);
-            settings.env2ToP1 = 0.25f;
+            settings.env2ToP1 = 0.5f;
             std::array<std::vector<float>, 2> runs;
             for (auto& run : runs)
             {
@@ -751,6 +751,56 @@ private:
             const float steady = maxStep(out, 14400, out.size());
             const float across = maxStep(out, 9000, 10600);
             expect(across <= steady * 1.02f, "no step where it switched: " + juce::String(across, 5) + " against " + juce::String(steady, 5));
+        }
+
+        beginTest("eg_int_towards_pitch_follows_its_square_law");
+        {
+            // CoolSynth 0.23.0: semitones = 48 x EG int x |EG int|, measured at five settings (Env 2 held at 1)
+            auto settings = basicSettings(Wave::sine);
+            settings.env2Target = env2Target::pitch;
+            for (const float amount : { 0.1f, 0.25f, 0.5f, 0.75f, -0.5f })
+            {
+                settings.env2ToP1 = amount;
+                const double heard = cents(hzOf(settings, 45), 110.0);
+                const double wanted = 4800.0 * static_cast<double>(amount) * std::abs(static_cast<double>(amount));
+                logMessage("EG int " + juce::String(amount * 100.0f, 0) + " %: " + juce::String(heard, 1) + " cents (" + juce::String(wanted, 1) + " wanted)");
+                expect(std::abs(heard - wanted) < 3.0, "the square law at " + juce::String(amount));
+            }
+            expectEquals(egIntPitchCurve(0.5f), 0.25f, "a half is a quarter");
+            expectEquals(egIntPitchCurve(-0.5f), -0.25f, "the sign kept");
+        }
+
+        beginTest("eg_target_cutoff_and_pitch_2_moves_both_with_one_amount");
+        {
+            // CoolSynth 0.23.0: the fourth stop, the cutoff as Cutoff moves it and source 2's pitch as Pitch 2 moves it
+            auto pitchOnly = basicSettings(Wave::sine);
+            pitchOnly.generators[0].level = 0.0f;
+            pitchOnly.generators[1] = vaGenerator(Wave::sine);
+            pitchOnly.env2ToP1 = 0.5f;
+            pitchOnly.env2Target = env2Target::cutoffPitch2;
+            expect(std::abs(cents(hzOf(pitchOnly, 57), 440.0)) < 2.0, "source 2 an octave up");
+            pitchOnly.generators[0] = vaGenerator(Wave::sine);
+            pitchOnly.generators[1].level = 0.0f;
+            expect(std::abs(cents(hzOf(pitchOnly, 57), 220.0)) < 2.0, "source 1 stays");
+
+            const auto levelOf = [](VoiceSettings s, int target)
+            {
+                s.env2Target = target;
+                auto voice = makeVoice();
+                voice->start(noteAt(33));
+                const auto out = renderVoice(*voice, s, 28800);
+                return std::vector<float>(out.left.begin() + 9600, out.left.end());
+            };
+            auto filtered = basicSettings(Wave::saw);
+            filtered.processors[0] = ladder(400.0f, 0.0f);
+            filtered.env2ToP1 = 0.3f;
+            const auto cutoffAlone = levelOf(filtered, env2Target::cutoff);
+            const auto both = levelOf(filtered, env2Target::cutoffPitch2);
+            const auto none = levelOf(filtered, env2Target::pitch2);
+            expect(cutoffAlone == both, "source 1 through the filter: the same as Cutoff, sample for sample");
+            const float opened = rms(both, 0, both.size()), closed = rms(none, 0, none.size());
+            logMessage("Cutoff + Pitch 2 through a 400 Hz ladder: " + juce::String(20.0f * std::log10(opened / closed), 2) + " dB over Pitch 2 alone");
+            expect(opened > 1.1f * closed, "the cutoff opened"); // measured 1.43 dB at EG int 30 % with the envelope's sustain
         }
     }
 };

@@ -205,6 +205,19 @@ namespace coolsynth::synth::v3
         bool generationPrimed = false;
         std::unique_ptr<EngineSettings> lastSettings = std::make_unique<EngineSettings>();   // the last block's
         std::unique_ptr<EngineSettings> compareScratch = std::make_unique<EngineSettings>(); // a change compared with it
+        // 0.23.0: a sound change of one layer alone while the other layer sounds: in the same unit, that layer fades out
+        // over killFadeSeconds with its old settings (layerSwapSettings) and ends; the other plays on, its held notes
+        // with it; the events meanwhile wait, as for a unit (waitingEvents), and the new sound starts with them.
+        int layerSwap = -1;
+        float layerSwapFade = 1.0f;
+        std::unique_ptr<EngineSettings> layerSwapSettings = std::make_unique<EngineSettings>();
+    public:
+        /** 0.23.0: the layer (0 A, 1 B) whose settings alone differ between `a` and `b`, the other layer's, its mix
+            and inserts and every setting of the sound the same; -1 when none or both differ. */
+        [[nodiscard]] static int onlyLayerChanged(const EngineSettings& a, const EngineSettings& b) noexcept;
+        /** A layer fading out for a sound of its own (0 or 1), or -1. */
+        [[nodiscard]] int layerChangingForTesting() const noexcept { return layerSwap; }
+    private:
 
         // Where the pedal, the bend and the wheels are: a unit that starts playing a new sound is told.
         struct HeldController

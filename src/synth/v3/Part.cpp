@@ -856,8 +856,12 @@ namespace coolsynth::synth::v3
 
     void Part::markAccent(NoteStart& start, const PartSettings& settings) noexcept
     {
+        // Accent on when the layer's amount is up or a Matrix row moves it (0.23.0); a note is accented by its velocity
+        // or by the step sequencer's step it falls in having its accent on (0.23.0)
         const float amount = settings.voice.accentAmount;
-        if (amount <= 0.0f || start.velocity < settings.voice.accentThreshold - 1.0e-6f)
+        if (amount <= 0.0f && ! matrixRoutes(settings.voice.matrix, modDestination::accent))
+            return;
+        if (start.velocity < settings.voice.accentThreshold - 1.0e-6f && ! stepModulator.accentAt(frameDone, settings.step))
             return;
         start.accent = true;
         start.accentBuild = 1.0f + accentBuildPerCharge * std::min(accentCharge, accentChargeMost);
@@ -875,10 +879,13 @@ namespace coolsynth::synth::v3
         start.gain = startGain;
         start.glideFrom = glideSource(settings, overlapping);
         // Slide (D588): a note over a held one glides from it in the slide's fixed time, whatever Glide is.
-        if (settings.voice.slideSeconds > 0.0f && overlapping && lastNote >= 0)
+        // A Matrix row on Slide (0.23.0) makes every overlapping note a slide whose time the row moves.
+        const bool slideRouted = matrixRoutes(settings.voice.matrix, modDestination::slide);
+        if ((settings.voice.slideSeconds > 0.0f || slideRouted) && overlapping && lastNote >= 0)
         {
             start.glideFrom = lastNote;
             start.slideSeconds = settings.voice.slideSeconds;
+            start.slideModulated = slideRouted;
         }
         start.fromArp = fromArp;
         markAccent(start, settings);
@@ -1016,7 +1023,8 @@ namespace coolsynth::synth::v3
         monoVoiceCount = count;
 
         const bool glide = settings.voice.glideSeconds > 0.0f && monoNote >= 0 && (! settings.glideLegatoOnly || overlapping);
-        const bool slide = settings.voice.slideSeconds > 0.0f && monoNote >= 0 && overlapping; // D588: Slide rules here
+        const bool slideRouted = matrixRoutes(settings.voice.matrix, modDestination::slide); // 0.23.0
+        const bool slide = (settings.voice.slideSeconds > 0.0f || slideRouted) && monoNote >= 0 && overlapping; // D588: Slide rules here
         NoteStart accent;
         accent.velocity = velocity;
         markAccent(accent, settings); // once for the key, whatever the unison
@@ -1030,6 +1038,7 @@ namespace coolsynth::synth::v3
             start.gain = gain; // the key's own share: a key coming back plays as it was struck
             start.glideFrom = glide || slide ? monoNote : -1;
             start.slideSeconds = slide ? settings.voice.slideSeconds : 0.0f;
+            start.slideModulated = slide && slideRouted;
             start.accent = accent.accent;
             start.accentBuild = accent.accentBuild;
             start.detuneCents = settings.unisonDetuneCents * u * (count > 1 ? 1.0f : 0.0f);

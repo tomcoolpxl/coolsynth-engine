@@ -29,6 +29,9 @@ namespace coolsynth::synth::v3
     {
         std::array<float, stepCount> values {};
         std::array<bool, stepCount> slides {};
+        // CoolSynth 0.23.0: a step with its accent on plays a note struck in it accented, as a velocity at or above the
+        // layer's Accent threshold would (the TB-303's accent per step); the layer's Accent amount says how much
+        std::array<bool, stepCount> accents {};
         int division = stepDefaultDivision;
         int length = stepCount;
         float glide = 0.5f; // share of a step a slide takes
@@ -48,9 +51,16 @@ namespace coolsynth::synth::v3
         {
             position = 0.0;
             lastValue = 0.0f;
+            spanStart = 0.0;
+            stepsPerSample = 0.0;
         }
 
-        void restart() noexcept { position = 0.0; }
+        void restart() noexcept
+        {
+            position = 0.0;
+            spanStart = 0.0; // a note struck now is in the first step
+            stepsPerSample = 0.0;
+        }
 
         /** The value for a span starting now, then moves on by numSamples. */
         float advance(int numSamples, const StepSettings& s, const LfoClock& clock) noexcept
@@ -61,13 +71,23 @@ namespace coolsynth::synth::v3
                 position = std::fmod(std::max(0.0, clock.ppq / division.beats), kWrapSteps);
 
             lastValue = valueAt(position, s);
+            spanStart = position;
+            const double stepsPerSecond = std::max(1.0, clock.bpm) / 60.0 / division.beats;
+            stepsPerSample = stepsPerSecond / sampleRate;
 
             if (! locked)
-            {
-                const double stepsPerSecond = std::max(1.0, clock.bpm) / 60.0 / division.beats;
                 position = std::fmod(position + stepsPerSecond * static_cast<double>(std::max(0, numSamples)) / sampleRate, kWrapSteps);
-            }
             return lastValue;
+        }
+
+        /** Whether the step at `samplesIntoSpan` samples after the last span's start has its accent on (0.23.0): a
+            note struck there. A hair past the exact time, so a note on a step's first sample is in that step. */
+        [[nodiscard]] bool accentAt(int samplesIntoSpan, const StepSettings& s) const noexcept
+        {
+            const double at = spanStart + stepsPerSample * static_cast<double>(std::max(0, samplesIntoSpan)) + 1.0e-6;
+            const int length = std::clamp(s.length, 1, stepCount);
+            const int index = static_cast<int>(static_cast<long long>(std::floor(at)) % length);
+            return s.accents[static_cast<std::size_t>(index)];
         }
 
         [[nodiscard]] float value() const noexcept { return lastValue; }
@@ -93,6 +113,8 @@ namespace coolsynth::synth::v3
         double sampleRate = 48000.0;
         double position = 0.0; // steps since the restart
         float lastValue = 0.0f;
+        double spanStart = 0.0;      // the position the last span started at
+        double stepsPerSample = 0.0; // and how fast it moves
     };
 
     class ChaosSource final
