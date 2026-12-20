@@ -249,7 +249,9 @@ namespace coolsynth::synth::v3
                 auto loaded = load(file);
                 const juce::ScopedLock scoped(lock);
                 auto& entry = entries[static_cast<std::size_t>(index)];
-                if (entry.name == name && entry.refs > 0 && ! entry.loadWanted)
+                // Kept even when no slot holds it now: let go while it loaded, it is held like any released sound and
+                // taken again ready. Thrown away, it stayed "still loading" for good once taken again within the hold.
+                if (entry.name == name && entry.state.load() != 0 && ! entry.loadWanted)
                 {
                     retireLocked(entry, nowSeconds()); // what it held before (a file read again from another folder)
                     entry.sampleOwner = std::move(loaded.sample);
