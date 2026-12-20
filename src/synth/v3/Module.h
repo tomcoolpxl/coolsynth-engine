@@ -106,6 +106,9 @@ namespace coolsynth::synth::v3
         float userRootNote = -1.0f;
         int filesMode = 0;
         FolderTurn* folderTurn = nullptr;
+        // CoolSynth 0.28.0: a Sample slot's End, 0..1 of the sample in the direction it plays, with its modulation; 1 (the
+        // default, every sound saved before) plays to the sample's end as before.
+        float end = 1.0f;
         // Set by the slot: what this module was given in its last sub-block (at its first, these values), so a module
         // can ramp a value across the sub-block instead of stepping it (the click fixes). Null (a module driven on its
         // own): no ramp.

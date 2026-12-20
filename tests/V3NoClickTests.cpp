@@ -1303,6 +1303,7 @@ private:
             grainSourceChanged(longA, longB, missing);
             grainAcrossTheEnd(endsHigh);
             userFilesPlayAsTheyAre(offset, looped);
+            endInTheMiddle(longA);
         }
 
         for (const int handle : { endsHigh, longA, longB, cycle, offset, looped, missing })
@@ -1494,6 +1495,50 @@ private:
         logMessage("Loop End swept 0.15 to 0.25 at 2 Hz: above 3 kHz the loudest ms " + juce::String(swept.first, 1) + " dBFS, held at 0.2 "
                    + juce::String(held.first, 1) + "; the largest step " + juce::String(swept.second, 5) + " against " + juce::String(held.second, 5));
         expectLessThan(swept.first - held.first, 10.0, "Loop End swept");
+    }
+
+    /** 0.28.0: End in the middle of a loud sustained sample stops the note over the one-shot's 10 ms, forward and with
+        Reverse, and on a file of the player's; End moved behind the read under a held note fades it the same way. Each
+        against the sound's own largest step, and silent after. */
+    void endInTheMiddle(int longA)
+    {
+        beginTest("End in the middle of a loud sustained sample stops it without a step, forward and reversed");
+        const auto& d = GeneratorSlot::typeTable().descriptor(generatorType::sample);
+        const auto strings = [&](bool reversed, float end)
+        {
+            auto s = plainSound(generatorType::sample, PlayMode::poly);
+            auto& g = s.voice.generators[0];
+            g.p[SampleGenerator::sample] = unitsToNormalised(d.params[SampleGenerator::sample], 2.0f); // Strings, 4 s
+            g.p[SampleGenerator::loop] = unitsToNormalised(d.params[SampleGenerator::loop], 0.0f);
+            g.p[SampleGenerator::reverse] = unitsToNormalised(d.params[SampleGenerator::reverse], reversed ? 1.0f : 0.0f);
+            g.end = end;
+            return s;
+        };
+        for (const bool reversed : { false, true })
+        {
+            auto part = makePart();
+            // C4 plays the sample at its own speed: End 25 % is 1 s into the note, which starts 0.1 s in
+            const auto x = play(*part, strings(reversed, 0.25f), { { at(0.1), {} }, { at(1.5), { on(60) } } }, 32);
+            reportStep(reversed ? "End 25 % with Reverse" : "End 25 %", largestStep(x, ix(1.05), ix(1.15)), largestStep(x, ix(0.3), ix(1.05)));
+            expectGreaterThan(peakOf(x, ix(0.9), ix(1.0)), 0.01, "it sounds up to End");
+            expectLessThan(peakOf(x, ix(1.15), ix(1.6)), 1.0e-6, "silent after End");
+        }
+        {
+            auto part = makePart();
+            // End taken from 100 % to 10 % 0.8 s into the note, 20 % of the sample played: behind the read
+            const auto x = playStages(*part, { { strings(false, 1.0f), at(0.1), {} }, { strings(false, 1.0f), at(0.8), { on(60) } },
+                                               { strings(false, 0.1f), at(0.3), {} } }, 32);
+            reportStep("End jumped behind the read", largestStep(x, ix(0.89), ix(0.95)), largestStep(x, ix(0.3), ix(0.89)));
+            expectLessThan(peakOf(x, ix(0.95), ix(1.2)), 1.0e-6, "silent once faded");
+        }
+        {
+            auto part = makePart();
+            auto own = userSound(generatorType::sample, longA); // 1.5 s of 220 Hz at 0.5
+            own.voice.generators[0].end = 0.5f;
+            const auto x = play(*part, own, { { at(0.1), {} }, { at(1.2), { on(60) } } }, 32);
+            reportStep("End 50 % on a file of the player's", largestStep(x, ix(0.8), ix(0.9)), largestStep(x, ix(0.15), ix(0.8)));
+            expectLessThan(peakOf(x, ix(0.9), ix(1.3)), 1.0e-6, "silent after End");
+        }
     }
     // ---- Modal -----------------------------------------------------------------------------------------------------
 

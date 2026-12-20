@@ -59,6 +59,13 @@
     into it. It fades in over 1 ms and out over its last 4 ms, so no cut clicks. A key outside the
     pieces is silent.
 
+    End (CoolSynth 0.28.0, a slot setting beside Start, SlotParams::end): the sample's last point, measured as Start is,
+    in the direction it plays (with Reverse, from the sample's end). A note that does not loop stops at End over the
+    one-shot's 10 ms fade; at 100 % everything plays as before, bit for bit. A loop never passes End: a generated sample's
+    Loop End is held at End, and a recording's own loop plays only when it lies within End. End at or below Start plays a
+    hundredth of the sample (at least the fade) from Start. A slice or a kit's file ignores it. Moved under a note, the
+    gain follows End no faster than the fade's own line, so a jump never clicks.
+
     Output is two samples late like every generator; a retriggered voice starts again, what was sounding fading out
     under the new start over 5 ms while the new start rises over 2 ms (captureTail), so a repeated key never clicks.
 */
@@ -212,6 +219,8 @@ namespace coolsynth::synth::v3
         {
             std::fill(signalTrack.begin(), signalTrack.end(), 0.0f);
             position = 0.0;
+            noteFrom = 0.0;
+            endGain = 1.0f;
             startPending = false;
             finished = true;
             hold(nullptr);
@@ -386,8 +395,16 @@ namespace coolsynth::synth::v3
             const float* fuller = bank->data(which, lowerLevel);
             const float* darker = bank->data(which, lowerLevel + 1);
 
-            const double newFrom = juce::jlimit(0.0, frames - shortestLoopFrames, static_cast<double>(params.p[loopStart]) * frames);
-            const double newTo = juce::jlimit(newFrom + shortestLoopFrames, frames, static_cast<double>(params.p[loopEnd]) * frames);
+            double newFrom = juce::jlimit(0.0, frames - shortestLoopFrames, static_cast<double>(params.p[loopStart]) * frames);
+            double newTo = juce::jlimit(newFrom + shortestLoopFrames, frames, static_cast<double>(params.p[loopEnd]) * frames);
+            // End (0.28.0) is the sample's last point: a loop never reaches past it, as a sampler's loop end never passes
+            // its sample end; at 100 % nothing here changes
+            const bool toEnd = params.end >= 1.0f;
+            if (! toEnd && newTo > static_cast<double>(params.end) * frames)
+            {
+                newTo = std::max(shortestLoopFrames, static_cast<double>(params.end) * frames);
+                newFrom = std::min(newFrom, newTo - shortestLoopFrames);
+            }
             const bool wholeSample = newTo - newFrom >= frames - 0.5;
             const double newFade = wholeSample ? 0.0 : 0.5 * (newTo - newFrom) * juce::jlimit(0.0, 1.0, static_cast<double>(params.p[fade]));
 
@@ -398,6 +415,8 @@ namespace coolsynth::synth::v3
                 else
                     riseAfterStrike();
                 position = juce::jlimit(0.0, frames - 1.0, static_cast<double>(params.p[start]) * frames);
+                noteFrom = position;
+                endGain = 1.0f;
                 finished = false;
                 startPending = false;
                 zone = nullptr;
@@ -470,13 +489,24 @@ namespace coolsynth::synth::v3
                             fadeFrames = newFade;
                         }
                     }
-                    else
+                    else if (toEnd)
                     {
                         const double remaining = frames - position;
+                        endGain = 1.0f;
                         if (remaining < endFadeFrames)
-                            value *= static_cast<float>(std::max(0.0, remaining / endFadeFrames));
+                        {
+                            endGain = static_cast<float>(std::max(0.0, remaining / endFadeFrames));
+                            value *= endGain;
+                        }
                         position += step;
                         if (position >= frames)
+                            finished = true;
+                    }
+                    else
+                    {
+                        value *= towardsEnd(endOf(params, frames, endFadeFrames), endFadeFrames, step);
+                        position += step;
+                        if (position >= frames || endGain <= 0.0f)
                             finished = true;
                     }
                 }
@@ -484,6 +514,26 @@ namespace coolsynth::synth::v3
             }
             if (! capturing)
                 lastGenerated = which;
+        }
+
+        /** End's place (0.28.0) in the `frames` the note plays, in the direction it plays: never past the sample's end,
+            and at least a hundredth of the sample (or the end fade, if longer) after where the note started, so End at or
+            below Start still plays a short stretch instead of nothing. */
+        [[nodiscard]] double endOf(const SlotParams& params, double frames, double fade) const noexcept
+        {
+            const double least = std::max(fade, 0.01 * frames);
+            return std::min(frames, std::max(static_cast<double>(params.end) * frames, noteFrom + least));
+        }
+
+        /** The read's gain before End (0.28.0): the end fade's straight line down to End, as a one-shot's last 10 ms,
+            moving at most at that line's own speed either way, so an End moved under a note (a knob, a modulation)
+            fades the read out, or back in, over the fade's length instead of stepping it. */
+        float towardsEnd(double endAt, double fade, double step) noexcept
+        {
+            const double target = std::clamp((endAt - position) / fade, 0.0, 1.0);
+            const double most = step / fade;
+            endGain = static_cast<float>(endGain + std::clamp(target - static_cast<double>(endGain), -most, most));
+            return endGain;
         }
 
         /** The next few milliseconds of what is sounding, read ahead before a strike starts the recording over, so emit()
@@ -497,6 +547,7 @@ namespace coolsynth::synth::v3
             if (tailLeft.size() < static_cast<std::size_t>(frames) || tailRight.size() < static_cast<std::size_t>(frames))
                 return; // not prepared
             const double savedPosition = position, savedPlayed = played;
+            const float savedEndGain = endGain;
             const bool savedFinished = finished;
             const LoopHeld savedLoop = loopHeld;
             const Jump savedJump = jump;
@@ -527,6 +578,7 @@ namespace coolsynth::synth::v3
             startPending = savedStart;
             position = savedPosition;
             played = savedPlayed;
+            endGain = savedEndGain;
             finished = savedFinished;
             loopHeld = savedLoop;
             jump = savedJump;
@@ -639,6 +691,8 @@ namespace coolsynth::synth::v3
                     if (zone != nullptr && zone->frames > 0)
                     {
                         position = juce::jlimit(0.0, static_cast<double>(zone->frames - 1), static_cast<double>(params.p[start]) * zone->frames);
+                        noteFrom = position;
+                        endGain = 1.0f;
                         finished = false;
                     }
                 }
@@ -742,11 +796,16 @@ namespace coolsynth::synth::v3
                                           : 440.0 * std::exp2((rootNote - 69.0) / 12.0);
             const double step = juce::jlimit(1.0 / 64.0, 32.0, hz / rootHz) * zone->rate / sampleRate;
             const int cutoff = SincKernels::cutoffFor(step);
-            const bool looping = params.p[loop] >= 0.5f && zone->loopEnd > 0;
+            // End (0.28.0): at 100 % the recording plays as before. Before it the note stops at End, fading over the
+            // one-shot's 10 ms; a recording's own loop plays when it lies within End and is not reached when it does not
+            const double frames = static_cast<double>(zone->frames);
+            const double endFade = std::max(1.0, endFadeSeconds * zone->rate);
+            const bool toEnd = params.end >= 1.0f;
+            const double endAt = toEnd ? frames : endOf(params, frames, endFade);
+            const bool looping = params.p[loop] >= 0.5f && zone->loopEnd > 0 && (toEnd || endAt >= static_cast<double>(zone->loopEnd));
             const double loopFrames = static_cast<double>(zone->loopEnd - zone->loopStart);
             const double fadeFrames = static_cast<double>(zone->loopFade);
             const float loopRho = std::clamp(zone->loopCorrelation, 0.0f, 1.0f);
-            const double frames = static_cast<double>(zone->frames);
             const int channels = zone->channels;
             const float scale = zone->scale;
 
@@ -776,7 +835,6 @@ namespace coolsynth::synth::v3
             // A slice's fades: in over 1 ms, out over its last 4 ms (at most a third of it), in the recording's frames.
             const double fadeIn = std::max(1.0, 0.001 * zone->rate);
             const double fadeOut = std::max(1.0, std::min(0.004 * zone->rate, (sliceTo - sliceFrom) / 3.0));
-            const double endFade = std::max(1.0, endFadeSeconds * zone->rate);
 
             for (int s = 0; s < numSamples; ++s)
             {
@@ -816,19 +874,31 @@ namespace coolsynth::synth::v3
                         if (position >= static_cast<double>(zone->loopEnd))
                             position -= loopFrames;
                     }
-                    else
+                    else if (toEnd)
                     {
                         // A one-shot's last 10 ms fade out, as a generated sample's: a recording ending above silence
                         // would stop on a step (D430).
                         const double remaining = frames - position;
+                        endGain = 1.0f;
                         if (remaining < endFade)
                         {
                             const auto g = static_cast<float>(std::max(0.0, remaining / endFade));
+                            endGain = g;
                             valueLeft *= g;
                             valueRight *= g;
                         }
                         position += step;
                         if (position >= frames)
+                            finished = true;
+                    }
+                    else
+                    {
+                        // End before the recording's end: the same 10 ms fade, ending at End
+                        const float g = towardsEnd(endAt, endFade, step);
+                        valueLeft *= g;
+                        valueRight *= g;
+                        position += step;
+                        if (position >= frames || endGain <= 0.0f)
                             finished = true;
                     }
                 }
@@ -840,6 +910,8 @@ namespace coolsynth::synth::v3
         const SampleBank* bank = nullptr;
         const SincKernels* kernels = nullptr;
         double position = 0.0; // in source frames
+        double noteFrom = 0.0; // where the note started, for End's least distance (0.28.0)
+        float endGain = 1.0f;  // the read's gain before End (towardsEnd)
         bool startPending = false;
         bool struck = false; // the pending start is a key struck again on this voice, not a fresh note
         bool finished = true;

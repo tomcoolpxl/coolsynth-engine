@@ -72,7 +72,15 @@ namespace coolsynth::synth::v3
         // position, the time its square over Voice::slideMostSeconds)
         inline constexpr int accent = extraProcessorBase + processorSlots * extraSlotParameters;
         inline constexpr int slide = accent + 1;
-        inline constexpr int count = slide + 1;
+        // CoolSynth 0.28.0: each source slot's End (a Sample's), added to its 0..1, after everything before
+        inline constexpr int generatorEndBase = slide + 1;
+        inline constexpr int count = generatorEndBase + generatorSlots;
+
+        [[nodiscard]] constexpr int generatorEnd(int slot) noexcept { return generatorEndBase + slot; }
+        [[nodiscard]] constexpr bool isGeneratorEnd(int destination) noexcept
+        {
+            return destination >= generatorEndBase && destination < generatorEndBase + generatorSlots;
+        }
 
         [[nodiscard]] constexpr bool isEnvelopeTime(int destination) noexcept
         {
@@ -170,6 +178,11 @@ namespace coolsynth::synth::v3
         if (destination == d::slide)
         {
             out.slide += value;
+            return;
+        }
+        if (d::isGeneratorEnd(destination))
+        {
+            out.generators[static_cast<std::size_t>(destination - d::generatorEndBase)].end += value;
             return;
         }
         if (destination >= d::extraProcessorBase)

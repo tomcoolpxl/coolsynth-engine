@@ -782,6 +782,7 @@ namespace coolsynth::synth::v3
             params.userSound = gs.userSound;
             params.userRootNote = gs.userSound >= 0 ? gs.userRootNote : -1.0f; // Tune Auto
             params.filesMode = gs.filesMode;                                     // a folder's Files
+            params.end = std::clamp(gs.end + offsets.end, 0.0f, 1.0f);           // a Sample's End (0.28.0)
             if (gs.userSound >= 0 && gs.userGainDb != 0.0f) // a user's file at its levelling gain (WP10 chunk 11)
                 params.level *= std::pow(10.0f, std::clamp(gs.userGainDb, -48.0f, 48.0f) / 20.0f);
             params.cellSamples = length;

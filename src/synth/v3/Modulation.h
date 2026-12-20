@@ -85,6 +85,7 @@ namespace coolsynth::synth::v3
         float pan = 0.0f;            // -1..1 units
         float pitchSemitones = 0.0f; // semitones
         float amount = 0.0f;         // normalised, added to the combine amount
+        float end = 0.0f;            // a Sample slot's End (CoolSynth 0.28.0), added to its 0..1
 
         void clear() noexcept
         {
@@ -93,6 +94,7 @@ namespace coolsynth::synth::v3
             pan = 0.0f;
             pitchSemitones = 0.0f;
             amount = 0.0f;
+            end = 0.0f;
         }
     };
 

@@ -179,6 +179,8 @@ namespace coolsynth::synth::v3
         float userRootNote = -1.0f;
         // How a folder of the player's files plays (FolderPlay.h): Kit, Keymap, Round Robin or Random. Kit, 0, as before.
         int filesMode = 0;
+        // A Sample slot's End (CoolSynth 0.28.0), 0..1 of the sample in the direction it plays; 1, the default, as before.
+        float end = 1.0f;
         // Switched off (CoolSynth's WP10, D390, D415): silent, its settings kept; it plays as the Off type, through the
         // slot's type crossfade, so off and on never click. Its link to the next slot goes with it.
         bool on = true;

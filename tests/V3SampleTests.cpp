@@ -296,6 +296,50 @@ public:
             expectWithinAbsoluteError(round->generator.positionForTesting(), 0.5 * kSubBlock, 1.0e-6);
         }
 
+        beginTest("end_stops_a_one_shot_either_way_keeps_a_least_stretch_and_holds_a_loop_inside_it");
+        {
+            // CoolSynth 0.28.0. Strings at C4, a frame every two output samples: End 25 % is 48000 frames, 96000 samples.
+            const auto silentFrom = [](const std::vector<float>& x, std::size_t from)
+            {
+                return std::all_of(x.begin() + static_cast<std::ptrdiff_t>(from), x.end(), [](float v) { return v == 0.0f; });
+            };
+            for (const bool reversed : { false, true })
+            {
+                auto shot = makeRig<SampleGenerator>();
+                auto p = sampleParams(SampleBank::Sample::strings, kC4, false);
+                p.p[SampleGenerator::reverse] = reversed ? 1.0f : 0.0f;
+                p.end = 0.25f;
+                const auto x = mono(render(shot->generator, p, 120000));
+                expectGreaterThan(rms(x, 48000, 94000), 0.02, reversed ? "reversed, it plays up to End" : "it plays up to End");
+                expect(silentFrom(x, 96016), reversed ? "reversed, silent after End" : "silent after End");
+                expectLessOrEqual(largestStep(x, 94000, 96100), largestStep(x, 48000, 94000), "End fades instead of stopping");
+            }
+            // End at or below Start: a hundredth of the sample from Start (1920 frames, 3840 samples), then silence
+            auto least = makeRig<SampleGenerator>();
+            auto p = sampleParams(SampleBank::Sample::strings, kC4, false);
+            p.p[SampleGenerator::start] = 0.5f;
+            p.end = 0.2f;
+            const auto z = mono(render(least->generator, p, 20000));
+            expectGreaterThan(rms(z, 100, 2800), 0.01, "End below Start still plays");
+            expect(silentFrom(z, 3860), "then stops");
+            // Loop on: the loop's end is held at End, the read never passes it and carries on
+            auto round = makeRig<SampleGenerator>();
+            p = sampleParams(SampleBank::Sample::strings, kC4, true);
+            p.p[SampleGenerator::loopStart] = 0.05f;
+            p.end = 0.15f;
+            double furthest = 0.0;
+            std::vector<float> looped;
+            for (int b = 0; b < 400000 / 4096; ++b)
+            {
+                const auto part = mono(render(round->generator, p, 4096));
+                looped.insert(looped.end(), part.begin(), part.end());
+                furthest = std::max(furthest, round->generator.positionForTesting());
+            }
+            logMessage("a loop under End 15 %: the furthest read " + juce::String(furthest / kLength, 4) + " of the sample");
+            expectLessOrEqual(furthest, 0.15 * kLength + 1.0, "the read never passes End");
+            expectGreaterThan(rms(looped, 300000, looped.size()), 0.02, "and the loop carries on");
+        }
+
         beginTest("a_short_loop_joins_without_a_click_when_it_fades");
         {
             auto loopOf = [](float fade)
