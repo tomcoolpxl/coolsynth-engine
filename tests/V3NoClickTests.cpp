@@ -412,7 +412,7 @@ private:
                 }
                 if (block != 32)
                     continue;
-                // A mono arp with every step struck twice: each hit after the first restarts the ringing voice. Struck
+                // A mono arp at 1/32: each hit after the first restarts the ringing voice. Struck
                 // with the amplifier open, the saw's own edges ring through the opened filter, so the measure is the same
                 // arp with the envelope's own attack at 2 ms, the straight ramp the rule allows.
                 {
@@ -421,16 +421,15 @@ private:
                         auto part = makePart();
                         auto settings = restartSound(route, PlayMode::mono);
                         settings.arp.enabled = true;
-                        settings.arp.ratchetCount = coolsynth::parameters::ArpRatchetChoice::x2;
-                        settings.arp.ratchetChance = 1.0f;
+                        settings.arp.rate = coolsynth::parameters::ArpRateChoice::thirtySecond;
                         settings.voice.envelopes[1].attack = attack;
                         settings.voice.envelopes[2].attack = attack;
                         return loudestMs(highBand(play(*part, settings, { { at(0.1), {} }, { at(1.0), { on(33) } } }, block)), ix(0.15), ix(1.1));
                     };
                     const double ratchets = arp(0.0f), ownRamp = arp(0.002f);
-                    logMessage(routeName + ", mono arp ratchets: the loudest ms " + juce::String(ratchets, 1) + " dBFS, with a 2 ms attack of its own "
+                    logMessage(routeName + ", mono arp at 1/32: the loudest ms " + juce::String(ratchets, 1) + " dBFS, with a 2 ms attack of its own "
                                + juce::String(ownRamp, 1));
-                    expectLessThan(ratchets - ownRamp, 1.0, routeName + ", arp ratchets");
+                    expectLessThan(ratchets - ownRamp, 1.0, routeName + ", arp at 1/32");
                 }
                 // A Kit strike on the voice still ringing, against the same strike from silence.
                 {

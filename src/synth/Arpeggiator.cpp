@@ -15,7 +15,20 @@ namespace coolsynth::synth
         constexpr float maxGateFraction = 0.95f;
         constexpr float maxSwingFraction = 0.75f;
         constexpr float ppqEpsilon = 1.0e-9f;
-        constexpr int stepsPerBar = 4;
+
+        int loopIndex(long long k, int offset, int length) noexcept
+        {
+            if (length <= 0)
+                return 0;
+            const long long index = (k - static_cast<long long>(offset)) % length;
+            return static_cast<int>(index < 0 ? index + length : index);
+        }
+
+        bool usesDraws(coolsynth::parameters::ArpPatternChoice pattern) noexcept
+        {
+            return pattern == coolsynth::parameters::ArpPatternChoice::random
+                || pattern == coolsynth::parameters::ArpPatternChoice::randomWalk;
+        }
 
         bool usesPlayOrder(coolsynth::parameters::ArpPatternChoice pattern) noexcept
         {
@@ -81,10 +94,8 @@ namespace coolsynth::synth
 
     void Arpeggiator::reseed() noexcept
     {
-        // At a defined start the random choices begin again, so a song plays its arp the same each time, unless
-        // the player asks for new patterns each play (D222).
-        if (! currentParameters.newPatterns)
-            rng.setSeed(seedValue);
+        // At a defined start the random choices begin again, so a song plays its arp the same each time (D222).
+        rng.setSeed(seedValue);
         resetPatternWalkState();
     }
 
@@ -98,10 +109,13 @@ namespace coolsynth::synth
         waitingHitCount = 0;
         samplesUntilNextStep = 0.0f;
         internalClockArmed = false;
-        emittedStepCounter = 0;
         randomWalkIndex = 0;
+        randomIndex = 0;
+        randomOctave = 0;
+        pendingDraws = 1;
         melodicStepIndex = 0;
-        euclideanPosition = 0;
+        clockStep = 0;
+        lastStep = -1;
         updateEuclideanCycle();
         previousHostIsPlaying = false;
         quietAfterHostStop = false;
@@ -119,10 +133,10 @@ namespace coolsynth::synth
         const bool wasLatch = currentParameters.latch;
         const bool nowLatch = parameters.latch;
         const auto previousPattern = currentParameters.pattern;
-        const auto previousRhythm = currentParameters.rhythm;
-        const auto previousEuclideanPulses = currentParameters.euclideanPulses;
-        const auto previousEuclideanSteps = currentParameters.euclideanSteps;
-        const auto previousEuclideanRotation = currentParameters.euclideanRotation;
+        const bool loopsChange = currentParameters.euclideanPulses != parameters.euclideanPulses
+            || currentParameters.euclideanSteps != parameters.euclideanSteps
+            || currentParameters.notePulses != parameters.notePulses
+            || currentParameters.noteSteps != parameters.noteSteps;
 
         if (! wasLatch && nowLatch)
             copyHeldIntoLatched();
@@ -137,13 +151,8 @@ namespace coolsynth::synth
             melodicStepIndex = 0;
         }
 
-        if (previousRhythm != currentParameters.rhythm
-            || previousEuclideanPulses != currentParameters.euclideanPulses
-            || previousEuclideanSteps != currentParameters.euclideanSteps
-            || previousEuclideanRotation != currentParameters.euclideanRotation)
-        {
+        if (loopsChange)
             updateEuclideanCycle();
-        }
     }
 
     void Arpeggiator::setTransportInfo(const EngineTransportInfo& transport) noexcept
@@ -168,9 +177,9 @@ namespace coolsynth::synth
         {
             samplesUntilNextStep = static_cast<float>(offset);
             internalClockArmed = true;
-            // The Euclidean rhythm starts at its first step with the key (CoolSynth 0.23.0): its position ran on through
-            // the silence before, so a phrase began wherever the count had got to.
-            euclideanPosition = 0;
+            // The loops start at their first step with the key (CoolSynth 0.23.0): their count ran on through the
+            // silence before, so a phrase began wherever the count had got to.
+            clockStep = 0;
         }
 
         if (currentParameters.latch && heldNoteCount == 0)
@@ -249,7 +258,7 @@ namespace coolsynth::synth
         {
             resetPatternWalkState();
             melodicStepIndex = 0;
-            euclideanPosition = 0;
+            clockStep = 0;
         }
 
         previousEnabled = nowEnabled;
@@ -289,16 +298,15 @@ namespace coolsynth::synth
         if (hostClock && ! hostSync && quietAfterHostStop)
             return outEventCount;
 
-        const int stepsPerBeat = computeStepsPerBeat();
-        if (stepsPerBeat <= 0)
-            return outEventCount;
+        // A step of Div in beats, num / den (CoolSynth 0.29.0); a division of one beat's 1/den is today's x / den exactly.
+        const auto beats = coolsynth::parameters::arpStepBeats(currentParameters.rate);
 
         const double bpm = hostClock ? currentTransport.hostBpm : juce::jlimit(20.0, 400.0, static_cast<double>(currentParameters.internalTempoBpm));
         if (bpm <= 0.0)
             return outEventCount;
 
         const float stepLengthSamples = static_cast<float>(
-            preparedSampleRate * 60.0 / bpm / static_cast<double>(stepsPerBeat));
+            preparedSampleRate * 60.0 / bpm * static_cast<double>(beats.num) / static_cast<double>(beats.den));
 
         if (stepLengthSamples < 1.0f)
             return outEventCount;
@@ -310,17 +318,15 @@ namespace coolsynth::synth
                                                maxSwingFraction,
                                                currentParameters.swingAmount);
         const float chance = juce::jlimit(0.0f, 1.0f, currentParameters.chance);
-        const float ratchetChance = juce::jlimit(0.0f, 1.0f, currentParameters.ratchetChance);
-        const float accentAmount = juce::jlimit(0.0f, 1.0f, currentParameters.accentAmount);
         const int gateLengthSamples = juce::jmax(1, static_cast<int>(stepLengthSamples * gateFraction));
 
         // Compute when the first step fires inside this block.
         float firstStepOffset = 0.0f;
-        int hostStepIndex = 0;
+        long long hostStepIndex = 0;
 
         if (hostSync)
         {
-            const double stepLengthPpq = 1.0 / static_cast<double>(stepsPerBeat);
+            const double stepLengthPpq = static_cast<double>(beats.num) / static_cast<double>(beats.den);
             const double ppqAtStart = currentTransport.hostPpqAtBlockStart;
             const double rawIndex = ppqAtStart / stepLengthPpq;
             double nextStepIndex = std::floor(rawIndex);
@@ -331,7 +337,8 @@ namespace coolsynth::synth
             const double samplesPerPpq = preparedSampleRate * 60.0 / bpm;
             const double offset = (nextStepPpq - ppqAtStart) * samplesPerPpq;
             firstStepOffset = static_cast<float>(juce::jmax(0.0, offset));
-            hostStepIndex = juce::jmax(0, static_cast<int>(nextStepIndex));
+            // the loops count from the song's start while a host plays (CoolSynth 0.29.0; before, from each bar)
+            hostStepIndex = std::max(0LL, static_cast<long long>(nextStepIndex));
             // Refresh internal clock so that if host sync drops out next block,
             // the internal clock continues smoothly.
             samplesUntilNextStep = firstStepOffset;
@@ -351,138 +358,67 @@ namespace coolsynth::synth
 
         while (stepOffset < static_cast<float>(blockSamples) && outEventCount < maxEvents)
         {
-            const bool emitsThisRhythmStep = shouldEmitEuclideanStep(hostStepIndex);
-            if (hostSync)
-                ++hostStepIndex;
+            // The clock's step k: from the song's start while a host plays, else from the key that started the arp.
+            const long long k = hostSync ? hostStepIndex++ : clockStep++;
+            lastStep = k;
+            const bool triggers = triggersAt(k);
+            const bool moves = movesAt(k);
 
-            if (! emitsThisRhythmStep)
+            if (triggers)
             {
-                stepOffset += stepLengthSamples;
-                continue;
-            }
+                // Swing delays every other clock step, the first after a start on time (CoolSynth 0.29.0; before, every
+                // other note the walk picked, the same with Euclid off).
+                const bool swingThisStep = (k & 1) != 0;
+                const float swingDelaySamples = swingThisStep
+                    ? (swingAmount * (stepLengthSamples * 0.5f))
+                    : 0.0f;
+                // A swung step can start past the block's end: it then waits for the block it falls in (emitStepNotes).
+                const int eventOffset = juce::jmax(0, static_cast<int>(stepOffset + swingDelaySamples));
 
-            // swing counts the walk's steps, its first on time: a chord after silence starts on the beat (D416), as the
-            // pattern screen draws it (CoolSynth 0.10.4; the count of every step ever played kept an odd one late)
-            const bool swingThisStep = (melodicStepIndex & 1) != 0;
-            const float swingDelaySamples = swingThisStep
-                ? (swingAmount * (stepLengthSamples * 0.5f))
-                : 0.0f;
-            // A swung step can start past the block's end: it then waits for the block it falls in (emitStepNotes).
-            const int eventOffset = juce::jmax(0, static_cast<int>(stepOffset + swingDelaySamples));
+                std::array<int, maxArpHeldNotes> stepNotes {};
+                std::array<float, maxArpHeldNotes> stepVelocities {};
+                int noteCount = 0;
+                int keyOffset = 0; // never before its key (D416); a chord sounds once its latest key is down
 
-            if (currentParameters.pattern == coolsynth::parameters::ArpPatternChoice::chord)
-            {
-                std::array<HeldEntry, maxArpLatchedNotes> ordered {};
-                const int workingSetSize = buildOrderedWorkingSet(ordered);
-
-                if (workingSetSize > 0)
+                if (currentParameters.pattern == coolsynth::parameters::ArpPatternChoice::chord)
                 {
+                    std::array<HeldEntry, maxArpLatchedNotes> ordered {};
+                    const int workingSetSize = buildOrderedWorkingSet(ordered);
                     const int octaveRange = juce::jlimit(1, 3, currentParameters.octaveRange);
                     const int octaveShift = melodicStepIndex % octaveRange;
-                    ++melodicStepIndex;
-
-                    std::array<int, maxArpHeldNotes> chordNotes {};
-                    std::array<float, maxArpHeldNotes> chordVelocities {};
-                    int validNoteCount = 0;
-                    int chordKeyOffset = 0; // the chord sounds once its latest key is down (D416)
-
                     for (int index = 0; index < workingSetSize; ++index)
                     {
                         const auto& entry = ordered[static_cast<size_t>(index)];
                         const int shiftedNote = entry.noteNumber + (12 * octaveShift);
                         if (shiftedNote < 0 || shiftedNote > 127)
                             continue;
-
-                        chordKeyOffset = juce::jmax(chordKeyOffset, entry.blockOffset);
-                        chordNotes[static_cast<size_t>(validNoteCount)] = shiftedNote;
-                        chordVelocities[static_cast<size_t>(validNoteCount)] = entry.velocity;
-                        ++validNoteCount;
-                    }
-
-                    if (validNoteCount > 0)
-                    {
-                        const bool stepPassedChance = chance >= 1.0f || rng.nextFloat() < chance;
-                        if (! stepPassedChance)
-                        {
-                            stepOffset += stepLengthSamples;
-                            continue;
-                        }
-
-                        const int ratchetCount = resolveRatchetCount();
-                        const bool ratchetActive = ratchetCount > 1
-                            && (ratchetChance >= 1.0f || rng.nextFloat() < ratchetChance);
-                        const int stepRatchetCount = ratchetActive ? ratchetCount : 1;
-                        const int accentEvery = resolveAccentEvery();
-                        const bool accentThisStep = accentEvery > 0
-                            && (emittedStepCounter % accentEvery) == 0;
-                        const float velocityScale = accentThisStep
-                            ? (1.0f + accentAmount)
-                            : 1.0f;
-
-                        if (emitStepNotes(chordNotes,
-                                          chordVelocities,
-                                          validNoteCount,
-                                          juce::jmax(eventOffset, chordKeyOffset),
-                                          gateLengthSamples,
-                                          stepRatchetCount,
-                                          velocityScale,
-                                          outEvents,
-                                          outEventCount,
-                                          blockSamples,
-                                          maxEvents))
-                        {
-                            ++emittedStepCounter;
-                        }
+                        keyOffset = juce::jmax(keyOffset, entry.blockOffset);
+                        stepNotes[static_cast<size_t>(noteCount)] = shiftedNote;
+                        stepVelocities[static_cast<size_t>(noteCount)] = entry.velocity;
+                        ++noteCount;
                     }
                 }
-            }
-            else
-            {
-                float velocity = 0.0f;
-                int keyOffset = 0;
-                const int note = pickNextPatternNote(velocity, keyOffset);
-
-                if (note >= 0)
+                else
                 {
-                    const bool stepPassedChance = chance >= 1.0f || rng.nextFloat() < chance;
-                    if (! stepPassedChance)
+                    float velocity = 0.0f;
+                    const int note = currentPatternNote(velocity, keyOffset);
+                    if (note >= 0)
                     {
-                        stepOffset += stepLengthSamples;
-                        continue;
-                    }
-
-                    std::array<int, maxArpHeldNotes> stepNotes {};
-                    std::array<float, maxArpHeldNotes> stepVelocities {};
-                    stepNotes[0] = note;
-                    stepVelocities[0] = velocity;
-
-                    const int ratchetCount = resolveRatchetCount();
-                    const bool ratchetActive = ratchetCount > 1
-                        && (ratchetChance >= 1.0f || rng.nextFloat() < ratchetChance);
-                    const int stepRatchetCount = ratchetActive ? ratchetCount : 1;
-                    const int accentEvery = resolveAccentEvery();
-                    const bool accentThisStep = accentEvery > 0
-                        && (emittedStepCounter % accentEvery) == 0;
-                    const float velocityScale = accentThisStep
-                        ? (1.0f + accentAmount)
-                        : 1.0f;
-
-                    if (emitStepNotes(stepNotes,
-                                      stepVelocities,
-                                      1,
-                                      juce::jmax(eventOffset, keyOffset), // never before its key (D416)
-                                      gateLengthSamples,
-                                      stepRatchetCount,
-                                      velocityScale,
-                                      outEvents,
-                                      outEventCount,
-                                      blockSamples,
-                                      maxEvents))
-                    {
-                        ++emittedStepCounter;
+                        stepNotes[0] = note;
+                        stepVelocities[0] = velocity;
+                        noteCount = 1;
                     }
                 }
+
+                // The note is read, then Chance is drawn: a step Chance drops still lets the note loop move on.
+                if (noteCount > 0 && (chance >= 1.0f || rng.nextFloat() < chance))
+                    emitStepNotes(stepNotes, stepVelocities, noteCount, juce::jmax(eventOffset, keyOffset), gateLengthSamples,
+                                  outEvents, outEventCount, blockSamples, maxEvents);
             }
+
+            // Then the note loop: play the current note, then move on.
+            if (moves)
+                moveOn();
 
             stepOffset += stepLengthSamples;
         }
@@ -694,20 +630,6 @@ namespace coolsynth::synth
         waitingHitCount = writeIndex;
     }
 
-    int Arpeggiator::computeStepsPerBeat() const noexcept
-    {
-        switch (currentParameters.rate)
-        {
-            case coolsynth::parameters::ArpRateChoice::quarter:          return 1;
-            case coolsynth::parameters::ArpRateChoice::eighth:           return 2;
-            case coolsynth::parameters::ArpRateChoice::eighthTriplet:    return 3;
-            case coolsynth::parameters::ArpRateChoice::sixteenth:        return 4;
-            case coolsynth::parameters::ArpRateChoice::sixteenthTriplet: return 6;
-            case coolsynth::parameters::ArpRateChoice::thirtySecond:     return 8;
-        }
-        return 4;
-    }
-
     int Arpeggiator::buildOrderedWorkingSet(std::array<HeldEntry, maxArpLatchedNotes>& ordered) const noexcept
     {
         const HeldEntry* workingSet = nullptr;
@@ -801,84 +723,56 @@ namespace coolsynth::synth
                 default:                  view.cycle = total; break;
             }
 
-        if (currentParameters.rhythm == coolsynth::parameters::ArpRhythmChoice::euclidean && euclideanStepCount > 0)
+        // The trigger loop's slot of the step just played (the note loop is not shown).
+        if (euclidOn())
         {
-            if (useHostSync(currentTransport))
+            if (useHostSync(currentTransport) && currentTransport.hostIsPlaying)
             {
                 const double beats = currentTransport.hostPpqAtBlockStart
                     + static_cast<double>(blockSamples) / juce::jmax(1.0, sampleRate) * currentTransport.hostBpm / 60.0;
-                const int stepsPerBeat = computeStepsPerBeat();
-                const auto step = static_cast<long long>(std::floor(beats * stepsPerBeat - 1.0e-9));
-                const int slotsPerBar = juce::jmax(1, stepsPerBeat * stepsPerBar);
-                view.euclidSlot = static_cast<int>(((step % slotsPerBar) + slotsPerBar) % slotsPerBar) % euclideanStepCount;
+                const auto stepBeats = coolsynth::parameters::arpStepBeats(currentParameters.rate);
+                const auto step = static_cast<long long>(std::floor(beats * stepBeats.den / stepBeats.num - 1.0e-9));
+                view.euclidSlot = loopIndex(step, currentParameters.offset, triggerLength);
             }
-            else if (melodicStepIndex > 0 || euclideanPosition > 0)
-                view.euclidSlot = (euclideanPosition + euclideanStepCount - 1) % euclideanStepCount;
+            else if (lastStep >= 0)
+                view.euclidSlot = loopIndex(lastStep, currentParameters.offset, triggerLength);
         }
         return view;
     }
 
     void Arpeggiator::resetPatternWalkState() noexcept
     {
-        emittedStepCounter = 0;
         randomWalkIndex = 0;
+        pendingDraws = juce::jmax(pendingDraws, 1); // the next trigger draws afresh
     }
 
     void Arpeggiator::updateEuclideanCycle() noexcept
     {
-        euclideanStepCount = juce::jlimit(1, 16, currentParameters.euclideanSteps);
-        euclideanCycle = makeEuclideanCycle(currentParameters.euclideanPulses,
-                                            euclideanStepCount,
-                                            currentParameters.euclideanRotation);
-        euclideanPosition = detail::positiveModulo(euclideanPosition, euclideanStepCount);
+        triggerLength = juce::jlimit(1, maxEuclideanSteps, currentParameters.euclideanSteps);
+        triggerCycle = makeEuclideanCycle(currentParameters.euclideanPulses, triggerLength, 0);
+        noteLength = juce::jlimit(1, maxEuclideanSteps, currentParameters.noteSteps);
+        noteCycle = makeEuclideanCycle(currentParameters.notePulses, noteLength, 0);
     }
 
-    bool Arpeggiator::shouldEmitEuclideanStep(int hostStepIndex) noexcept
+    bool Arpeggiator::euclidOn() const noexcept
     {
-        if (currentParameters.rhythm != coolsynth::parameters::ArpRhythmChoice::euclidean)
+        return currentParameters.rhythm == coolsynth::parameters::ArpRhythmChoice::euclidean;
+    }
+
+    // Offset shifts both loops by whole steps, positive later (the designer's note item 7): trigger(k) = T[(k - Offset)
+    // mod Length]. Before 0.29.0 Rotation turned the one rhythm the other way, cycle[i] = base[(i + Rotation) mod Length].
+    bool Arpeggiator::triggersAt(long long k) const noexcept
+    {
+        if (! euclidOn())
             return true;
-
-        if (euclideanStepCount <= 0)
-            return false;
-
-        int cycleIndex = 0;
-        if (useHostSync(currentTransport))
-        {
-            const int slotsPerBar = juce::jmax(1, computeStepsPerBeat() * stepsPerBar);
-            const int slotInBar = detail::positiveModulo(hostStepIndex, slotsPerBar);
-            cycleIndex = slotInBar % euclideanStepCount;
-        }
-        else
-        {
-            cycleIndex = euclideanPosition;
-            euclideanPosition = (euclideanPosition + 1) % euclideanStepCount;
-        }
-
-        return euclideanCycle[static_cast<size_t>(cycleIndex)];
+        return triggerCycle[static_cast<size_t>(loopIndex(k, juce::jlimit(-8, 8, currentParameters.offset), triggerLength))];
     }
 
-    int Arpeggiator::resolveRatchetCount() const noexcept
+    bool Arpeggiator::movesAt(long long k) const noexcept
     {
-        switch (currentParameters.ratchetCount)
-        {
-            case coolsynth::parameters::ArpRatchetChoice::x2: return 2;
-            case coolsynth::parameters::ArpRatchetChoice::x3: return 3;
-            case coolsynth::parameters::ArpRatchetChoice::x4: return 4;
-            case coolsynth::parameters::ArpRatchetChoice::off:
-            default: return 1;
-        }
-    }
-
-    int Arpeggiator::resolveAccentEvery() const noexcept
-    {
-        switch (currentParameters.accentEvery)
-        {
-            case coolsynth::parameters::ArpAccentEveryChoice::every2: return 2;
-            case coolsynth::parameters::ArpAccentEveryChoice::every3: return 3;
-            case coolsynth::parameters::ArpAccentEveryChoice::every4: return 4;
-            case coolsynth::parameters::ArpAccentEveryChoice::off:
-            default: return 0;
-        }
+        if (! euclidOn())
+            return true;
+        return noteCycle[static_cast<size_t>(loopIndex(k, juce::jlimit(-8, 8, currentParameters.offset), noteLength))];
     }
 
     bool Arpeggiator::emitStepNotes(const std::array<int, maxArpHeldNotes>& notes,
@@ -886,40 +780,20 @@ namespace coolsynth::synth
                                     int noteCount,
                                     int eventOffset,
                                     int gateLengthSamples,
-                                    int ratchetCount,
-                                    float velocityScale,
                                     EngineMidiEvent* outEvents,
                                     int& outEventCount,
                                     int blockSamples,
                                     int maxEvents) noexcept
     {
-        if (noteCount <= 0 || ratchetCount <= 0)
+        if (noteCount <= 0)
             return false;
 
-        const int clampedRatchetCount = juce::jmax(1, ratchetCount);
-        const int subHitLengthSamples = juce::jmax(1, gateLengthSamples / clampedRatchetCount);
-
-        int requiredEventCount = 0;
-        int requiredRingingCount = 0;
-        int requiredWaitingCount = 0;
-
-        for (int hitIndex = 0; hitIndex < clampedRatchetCount; ++hitIndex)
-        {
-            const int subHitOffset = eventOffset
-                + static_cast<int>((static_cast<int64_t>(hitIndex) * gateLengthSamples)
-                                   / clampedRatchetCount);
-            if (subHitOffset >= blockSamples)
-            {
-                requiredWaitingCount += noteCount; // starts in a later block, its note-off with it
-                continue;
-            }
-            const int absoluteGateOffSample = subHitOffset + subHitLengthSamples;
-            const bool gateFitsInBlock = absoluteGateOffSample < blockSamples;
-
-            requiredEventCount += noteCount * (gateFitsInBlock ? 2 : 1);
-            if (! gateFitsInBlock)
-                requiredRingingCount += noteCount;
-        }
+        const int absoluteGateOffSample = eventOffset + gateLengthSamples;
+        const bool startsLater = eventOffset >= blockSamples;
+        const bool gateFitsInBlock = absoluteGateOffSample < blockSamples;
+        const int requiredEventCount = startsLater ? 0 : noteCount * (gateFitsInBlock ? 2 : 1);
+        const int requiredRingingCount = (startsLater || gateFitsInBlock) ? 0 : noteCount;
+        const int requiredWaitingCount = startsLater ? noteCount : 0;
 
         if ((outEventCount + requiredEventCount) > maxEvents
             || (ringingNoteCount + requiredRingingCount) > maxArpRingingNotes
@@ -928,64 +802,61 @@ namespace coolsynth::synth
             return false;
         }
 
-        for (int hitIndex = 0; hitIndex < clampedRatchetCount; ++hitIndex)
+        // Past the block's end (a swung step): it waits and starts on its own sample in the block it falls in
+        // (CoolSynth 0.10.2).
+        if (startsLater)
         {
-            const int subHitOffset = eventOffset
-                + static_cast<int>((static_cast<int64_t>(hitIndex) * gateLengthSamples)
-                                   / clampedRatchetCount);
-            const int absoluteGateOffSample = subHitOffset + subHitLengthSamples;
-
-            // Past the block's end (a swung step, a ratchet's later hit): it waits and starts on its own sample in the
-            // block it falls in (CoolSynth 0.10.2). Before, a swung step was moved to the block's last sample and a later
-            // hit was written past the end, where the part never played it.
-            if (subHitOffset >= blockSamples)
-            {
-                for (int noteIndex = 0; noteIndex < noteCount; ++noteIndex)
-                    waitingHits[static_cast<size_t>(waitingHitCount++)]
-                        = WaitingHit { notes[static_cast<size_t>(noteIndex)],
-                                       juce::jlimit(0.0f, 1.0f, velocities[static_cast<size_t>(noteIndex)] * velocityScale),
-                                       subHitOffset - blockSamples, subHitLengthSamples };
-                continue;
-            }
-
             for (int noteIndex = 0; noteIndex < noteCount; ++noteIndex)
-            {
-                EngineMidiEvent noteOn {};
-                noteOn.type = EngineMidiEventType::noteOn;
-                noteOn.sampleOffset = subHitOffset;
-                noteOn.noteNumber = static_cast<uint8_t>(notes[static_cast<size_t>(noteIndex)]);
-                noteOn.value = juce::jlimit(0.0f,
-                                            1.0f,
-                                            velocities[static_cast<size_t>(noteIndex)] * velocityScale);
-                noteOn.fromArp = true;
-                insertSortedEvent(outEvents, outEventCount, noteOn, maxEvents);
-            }
+                waitingHits[static_cast<size_t>(waitingHitCount++)]
+                    = WaitingHit { notes[static_cast<size_t>(noteIndex)],
+                                   juce::jlimit(0.0f, 1.0f, velocities[static_cast<size_t>(noteIndex)]),
+                                   eventOffset - blockSamples, gateLengthSamples };
+            return true;
+        }
 
-            for (int noteIndex = 0; noteIndex < noteCount; ++noteIndex)
+        for (int noteIndex = 0; noteIndex < noteCount; ++noteIndex)
+        {
+            EngineMidiEvent noteOn {};
+            noteOn.type = EngineMidiEventType::noteOn;
+            noteOn.sampleOffset = eventOffset;
+            noteOn.noteNumber = static_cast<uint8_t>(notes[static_cast<size_t>(noteIndex)]);
+            noteOn.value = juce::jlimit(0.0f, 1.0f, velocities[static_cast<size_t>(noteIndex)]);
+            noteOn.fromArp = true;
+            insertSortedEvent(outEvents, outEventCount, noteOn, maxEvents);
+        }
+
+        for (int noteIndex = 0; noteIndex < noteCount; ++noteIndex)
+        {
+            const int noteNumber = notes[static_cast<size_t>(noteIndex)];
+            if (gateFitsInBlock)
             {
-                const int noteNumber = notes[static_cast<size_t>(noteIndex)];
-                if (absoluteGateOffSample < blockSamples)
-                {
-                    EngineMidiEvent noteOff {};
-                    noteOff.type = EngineMidiEventType::noteOff;
-                    noteOff.sampleOffset = absoluteGateOffSample;
-                    noteOff.noteNumber = static_cast<uint8_t>(noteNumber);
-                    noteOff.fromArp = true;
-                    insertSortedEvent(outEvents, outEventCount, noteOff, maxEvents);
-                }
-                else
-                {
-                    scheduleRingingNote(noteNumber,
-                                        juce::jmax(0,
-                                                   absoluteGateOffSample - blockSamples));
-                }
+                EngineMidiEvent noteOff {};
+                noteOff.type = EngineMidiEventType::noteOff;
+                noteOff.sampleOffset = absoluteGateOffSample;
+                noteOff.noteNumber = static_cast<uint8_t>(noteNumber);
+                noteOff.fromArp = true;
+                insertSortedEvent(outEvents, outEventCount, noteOff, maxEvents);
+            }
+            else
+            {
+                scheduleRingingNote(noteNumber, juce::jmax(0, absoluteGateOffSample - blockSamples));
             }
         }
 
         return true;
     }
 
-    int Arpeggiator::pickNextPatternNote(float& outVelocity, int& outKeyOffset) noexcept
+    void Arpeggiator::moveOn() noexcept
+    {
+        std::array<HeldEntry, maxArpLatchedNotes> ordered {};
+        if (buildOrderedWorkingSet(ordered) <= 0)
+            return;
+        ++melodicStepIndex;
+        if (usesDraws(currentParameters.pattern))
+            pendingDraws = juce::jmin(pendingDraws + 1, 64);
+    }
+
+    int Arpeggiator::currentPatternNote(float& outVelocity, int& outKeyOffset) noexcept
     {
         std::array<HeldEntry, maxArpLatchedNotes> ordered {};
         const int workingSetSize = buildOrderedWorkingSet(ordered);
@@ -1078,18 +949,26 @@ namespace coolsynth::synth
             }
             case coolsynth::parameters::ArpPatternChoice::random:
             {
-                octaveShift = octaveRange > 1 ? rng.nextInt(octaveRange) : 0;
-                linearIndex = rng.nextInt(notesPerOctaveSweep);
+                // One draw per move since the last trigger (the first trigger after a start draws once); with none,
+                // the note drawn last plays again.
+                for (; pendingDraws > 0; --pendingDraws)
+                {
+                    randomOctave = octaveRange > 1 ? rng.nextInt(octaveRange) : 0;
+                    randomIndex = rng.nextInt(notesPerOctaveSweep);
+                }
+                octaveShift = juce::jlimit(0, octaveRange - 1, randomOctave);
+                linearIndex = randomIndex;
                 break;
             }
             case coolsynth::parameters::ArpPatternChoice::randomWalk:
             {
-                if (totalSweepLength <= 1)
+                for (; pendingDraws > 0; --pendingDraws)
                 {
-                    randomWalkIndex = 0;
-                }
-                else
-                {
+                    if (totalSweepLength <= 1)
+                    {
+                        randomWalkIndex = 0;
+                        continue;
+                    }
                     const float roll = rng.nextFloat();
                     int nextIndex = randomWalkIndex;
 
@@ -1106,6 +985,7 @@ namespace coolsynth::synth
                     randomWalkIndex = juce::jlimit(0, totalSweepLength - 1, nextIndex);
                 }
 
+                randomWalkIndex = juce::jlimit(0, totalSweepLength - 1, randomWalkIndex);
                 octaveShift = randomWalkIndex / notesPerOctaveSweep;
                 linearIndex = randomWalkIndex % notesPerOctaveSweep;
                 break;
@@ -1113,8 +993,6 @@ namespace coolsynth::synth
             case coolsynth::parameters::ArpPatternChoice::chord:
                 return -1;
         }
-
-        ++melodicStepIndex;
 
         const auto& entry = ordered[static_cast<size_t>(juce::jlimit(0, notesPerOctaveSweep - 1, linearIndex))];
         const int shiftedNote = entry.noteNumber + 12 * octaveShift;

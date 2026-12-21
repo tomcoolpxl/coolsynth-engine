@@ -291,7 +291,7 @@ public:
             // A dark saw (F1 through a 600 Hz ladder), the amplifier's attack 2 ms on its usual curve, a 300 ms release.
             // Every way a key restarts a voice that still sounds (docs/research/crackle-investigation.md, Folded Reese;
             // docs/research/engine-click-audit.md, C1): mono and legato keys that do not overlap, the same key again in
-            // poly, a Kit strike while the last one rings, the arp's ratchets. The band above 3 kHz around each restart
+            // poly, a Kit strike while the last one rings, an arp at 1/32. The band above 3 kHz around each restart
             // must stay within a few dB of the held note's own.
             const auto highBand = [](const std::vector<float>& x)
             {
@@ -367,7 +367,7 @@ public:
 
             struct Case { const char* name; PlayMode mode; bool arp; };
             for (const Case c : { Case { "mono", PlayMode::mono, false }, Case { "legato", PlayMode::legato, false },
-                                  Case { "poly, the same key again", PlayMode::poly, false }, Case { "arp ratchets", PlayMode::poly, true } })
+                                  Case { "poly, the same key again", PlayMode::poly, false }, Case { "arp at 1/32", PlayMode::poly, true } })
             {
                 auto part = makePart();
                 auto settings = darkSaw(c.mode);
@@ -375,11 +375,10 @@ public:
                 float levelAtRestart = 0.0f;
                 if (c.arp)
                 {
-                    // One key held under a 1/16 arp at 120 BPM, every step struck twice: each hit after the first
-                    // restarts the voice still ringing from the last.
+                    // One key held under a 1/32 arp at 120 BPM: each hit after the first restarts the voice still
+                    // ringing from the last.
                     settings.arp.enabled = true;
-                    settings.arp.ratchetCount = coolsynth::parameters::ArpRatchetChoice::x2;
-                    settings.arp.ratchetChance = 1.0f;
+                    settings.arp.rate = coolsynth::parameters::ArpRateChoice::thirtySecond;
                     const auto x = play(*part, settings, { { 48000, { on(29, 0.8f) } } });
                     atRestart = loudestMs(highBand(x), 2400, 48000);
                     levelAtRestart = 1.0f; // not one moment; the voice is never let go between hits

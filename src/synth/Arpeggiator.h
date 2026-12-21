@@ -77,9 +77,13 @@ namespace coolsynth::synth
         [[nodiscard]] int getRingingNoteCountForTesting() const noexcept { return ringingNoteCount; }
         [[nodiscard]] int getWaitingHitCountForTesting() const noexcept { return waitingHitCount; }
 
-        /** Hits a step chose that start in a later block (a swung step, a ratchet's later hits): up to 16 notes of a
-            chord times 4 hits. */
+        /** Hits a step chose that start in a later block (a swung step): up to 16 notes of a chord, for a few steps. */
         static constexpr int maxWaitingHits = maxArpHeldNotes * 4;
+
+        /** The two loops at clock step k (CoolSynth 0.29.0): whether the trigger loop starts a note there and whether
+            the note loop moves the walk on. Euclid off: both at every step. */
+        [[nodiscard]] bool triggersAtStepForTesting(long long k) const noexcept { return triggersAt(k); }
+        [[nodiscard]] bool movesAtStepForTesting(long long k) const noexcept { return movesAt(k); }
 
     private:
         struct HeldEntry
@@ -97,7 +101,7 @@ namespace coolsynth::synth
         };
 
         /** A hit that falls past the block it was chosen in (CoolSynth 0.10.2): it starts in the block it falls in, as a
-            gate's end waits in ringingNotes, so the swing and the ratchets keep time whatever the buffer size. */
+            gate's end waits in ringingNotes, so the swing keeps time whatever the buffer size. */
         struct WaitingHit
         {
             int noteNumber = -1;
@@ -130,29 +134,28 @@ namespace coolsynth::synth
                               int blockSamples,
                               int maxEvents) noexcept;
 
-        int computeStepsPerBeat() const noexcept;
         int buildOrderedWorkingSet(std::array<HeldEntry, maxArpLatchedNotes>& ordered) const noexcept;
         [[nodiscard]] bool isHeld(int noteNumber) const noexcept;
         void resetPatternWalkState() noexcept;
         void updateEuclideanCycle() noexcept;
-        bool shouldEmitEuclideanStep(int hostStepIndex) noexcept;
-        int resolveRatchetCount() const noexcept;
-        int resolveAccentEvery() const noexcept;
+        [[nodiscard]] bool euclidOn() const noexcept;
+        [[nodiscard]] bool triggersAt(long long k) const noexcept;
+        [[nodiscard]] bool movesAt(long long k) const noexcept;
         bool emitStepNotes(const std::array<int, maxArpHeldNotes>& notes,
                            const std::array<float, maxArpHeldNotes>& velocities,
                            int noteCount,
                            int eventOffset,
                            int gateLengthSamples,
-                           int ratchetCount,
-                           float velocityScale,
                            EngineMidiEvent* outEvents,
                            int& outEventCount,
                            int blockSamples,
                            int maxEvents) noexcept;
 
-        // Returns next pattern note number with octave shift applied, or -1 if working set empty.
-        // Advances melodicStepIndex on success.
-        int pickNextPatternNote(float& outVelocity, int& outKeyOffset) noexcept;
+        // The note the walk is on, with its octave shift applied, or -1 if the working set is empty. It moves nothing
+        // but the random draws a move left waiting (CoolSynth 0.29.0: the pitch is read at a trigger).
+        int currentPatternNote(float& outVelocity, int& outKeyOffset) noexcept;
+        // The note loop's pulse: the walk moves on one place in Pattern order (nothing held: it stays).
+        void moveOn() noexcept;
 
         ArpParametersV2 currentParameters {};
         EngineTransportInfo currentTransport {};
@@ -185,12 +188,19 @@ namespace coolsynth::synth
         bool previousEnabled = false;
 
         // Pattern walker state.
-        int emittedStepCounter = 0;
         int randomWalkIndex = 0;
+        int randomIndex = 0;      // Random: the note and octave last drawn
+        int randomOctave = 0;
+        int pendingDraws = 1;     // Random and Random Walk: the moves whose draws wait for the next trigger
         int melodicStepIndex = 0; // position within the melodic walk; restarts on a new chord
-        std::array<bool, 16> euclideanCycle {};
-        int euclideanStepCount = 1;
-        int euclideanPosition = 0;
+        // The two loops (CoolSynth 0.29.0) and the clock's step: from the starting key on the arp's own clock, from the
+        // song's start while a host plays.
+        std::array<bool, 16> triggerCycle {};
+        int triggerLength = 1;
+        std::array<bool, 16> noteCycle {};
+        int noteLength = 1;
+        long long clockStep = 0;
+        long long lastStep = -1;
         juce::Random rng;
         std::int64_t seedValue = 0x4A2B9;
     };

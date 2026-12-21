@@ -10,8 +10,8 @@
 
 /*
     V3 chord memory (docs/design/DESIGN_V3.md section 6; docs/design/REQUIREMENTS_V3.md 3.4): the first stage of a part's
-    note layer. One key plays a stored chord: one of twelve types, or a learned chord of up to
-    six notes. What it plays goes on to the arpeggiator, the play mode and the allocator as if
+    note layer. One key plays a stored chord: one of twelve types, or one of three custom chords
+    (Custom 1 to 3, learned from the keys) of up to six notes. What it plays goes on to the arpeggiator, the play mode and the allocator as if
     the keys had been pressed.
 
     Every note-on becomes the chord's notes on that key; with Strum they follow one another
@@ -50,16 +50,24 @@ namespace coolsynth::synth::v3
         inline constexpr int major9 = 10;
         inline constexpr int minor9 = 11;
         inline constexpr int minor11 = 12;
-        inline constexpr int learned = 13;
-        inline constexpr int count = 14;
+        // Custom 1, 2 and 3 (CoolSynth 0.29.0, the designer's note item 8): three learned chords; Custom 1 is what was
+        // "Learned" before, at the same index.
+        inline constexpr int custom1 = 13;
+        inline constexpr int custom2 = 14;
+        inline constexpr int custom3 = 15;
+        inline constexpr int count = 16;
+        inline constexpr int customCount = 3;
+
+        [[nodiscard]] constexpr bool isCustom(int type) noexcept { return type >= custom1 && type <= custom3; }
     }
 
     struct ChordSettings
     {
         int type = chordType::off;
-        float strumMs = 0.0f;                              // from one note to the next; negative strums downwards
-        std::array<int, learnedIntervalCount> learned {};  // semitones above the played key, 0 = unused
-        bool learn = false;                                // collect the next chord played
+        float strumMs = 0.0f; // from one note to the next; negative strums downwards
+        // Custom 1 to 3: semitones above the played key, 0 = unused
+        std::array<std::array<int, learnedIntervalCount>, chordType::customCount> custom {};
+        bool learn = false;   // collect the next chord played
 
         bool operator==(const ChordSettings&) const = default;
     };
@@ -73,7 +81,7 @@ namespace coolsynth::synth::v3
     /** The notes of the chord a key plays, as semitones above it. */
     [[nodiscard]] inline ChordShape chordShape(const ChordSettings& settings) noexcept
     {
-        static constexpr ChordShape shapes[chordType::learned] = {
+        static constexpr ChordShape shapes[chordType::custom1] = {
             { 1, { 0 } },                   // Off
             { 2, { 0, 12 } },               // Octave
             { 3, { 0, 7, 12 } },            // Fifth
@@ -88,11 +96,12 @@ namespace coolsynth::synth::v3
             { 5, { 0, 3, 7, 10, 14 } },     // Minor 9
             { 6, { 0, 3, 7, 10, 14, 17 } }, // Minor 11
         };
-        if (settings.type != chordType::learned)
-            return shapes[std::clamp(settings.type, 0, chordType::learned - 1)];
+        if (! chordType::isCustom(settings.type))
+            return shapes[std::clamp(settings.type, 0, chordType::custom1 - 1)];
 
+        // An empty custom slot plays the key alone.
         ChordShape shape;
-        auto intervals = settings.learned;
+        auto intervals = settings.custom[static_cast<std::size_t>(settings.type - chordType::custom1)];
         std::sort(intervals.begin(), intervals.end());
         for (int interval : intervals)
             if (interval >= 1 && interval <= maxLearnedInterval && interval != shape.semitones[static_cast<std::size_t>(shape.count - 1)])
@@ -155,13 +164,15 @@ namespace coolsynth::synth::v3
             if (numSamples <= 0)
                 return 0;
 
-            if (settings.learn && ! learning)
+            // Learn works on Custom 1, 2 and 3 only (CoolSynth 0.29.0): on a built-in chord it collects nothing.
+            const bool learnNow = settings.learn && chordType::isCustom(settings.type);
+            if (learnNow && ! learning)
             {
                 learnKeyDown.fill(false);
                 learnCollected.fill(false);
                 learnHeld = learnCount = 0;
             }
-            learning = settings.learn;
+            learning = learnNow;
 
             for (std::size_t j = 0; j < in.size(); ++j)
             {

@@ -29,19 +29,16 @@ namespace coolsynth::synth
         float gateLength = 0.5f;
         float swingAmount = 0.0f;
         float chance = 1.0f;
-        coolsynth::parameters::ArpRatchetChoice ratchetCount =
-            coolsynth::parameters::ArpRatchetChoice::off;
-        float ratchetChance = 0.0f;
-        coolsynth::parameters::ArpAccentEveryChoice accentEvery =
-            coolsynth::parameters::ArpAccentEveryChoice::off;
-        float accentAmount = 0.0f;
+        // Euclid (CoolSynth 0.29.0, the designer's two loops on one clock): the trigger loop's pulses start a note, the
+        // note loop's pulses move the walk on; Offset shifts both by whole steps, positive later. Off: a plain arp.
         coolsynth::parameters::ArpRhythmChoice rhythm =
             coolsynth::parameters::ArpRhythmChoice::straight;
-        int euclideanPulses = 4;
-        int euclideanSteps = 8;
-        int euclideanRotation = 0;
-        bool latch = false;
-        bool newPatterns = false; // random choices go on at a defined start instead of repeating (D222)
+        int euclideanPulses = 4; // the trigger loop's Triggers
+        int euclideanSteps = 8;  // the trigger loop's Length
+        int notePulses = 4;      // the note loop's Triggers
+        int noteSteps = 8;       // the note loop's Length
+        int offset = 0;          // -8 to +8 steps
+        bool latch = false;      // Hold
 
         bool operator==(const ArpParametersV2&) const = default;
     };
@@ -153,7 +150,7 @@ namespace coolsynth::synth
         return x * x * x;
     }
 
-    /** One layer's arpeggiator (D194: each layer has its own). */
+    /** The sound's arpeggiator (CoolSynth 0.29.0: one for the sound, a switch per layer for whether it plays it). */
     struct ArpParameterPointers
     {
         std::atomic<float>* enabled = nullptr;
@@ -163,22 +160,18 @@ namespace coolsynth::synth
         std::atomic<float>* gate = nullptr;
         std::atomic<float>* swing = nullptr;
         std::atomic<float>* chance = nullptr;
-        std::atomic<float>* ratchetCount = nullptr;
-        std::atomic<float>* ratchetChance = nullptr;
-        std::atomic<float>* accentEvery = nullptr;
-        std::atomic<float>* accentAmount = nullptr;
+        std::atomic<float>* offset = nullptr;
         std::atomic<float>* rhythm = nullptr;
         std::atomic<float>* euclideanPulses = nullptr;
         std::atomic<float>* euclideanSteps = nullptr;
-        std::atomic<float>* euclideanRotation = nullptr;
+        std::atomic<float>* notePulses = nullptr;
+        std::atomic<float>* noteSteps = nullptr;
         std::atomic<float>* latch = nullptr;
-        std::atomic<float>* newPatterns = nullptr;
     };
 
     /** Raw values of the parameters outside a part, resolved by ID once. */
     struct GlobalParameterPointers
     {
-        std::array<ArpParameterPointers, 2> arps {}; // layer A, layer B
         std::atomic<float>* arpInternalTempoBpm = nullptr;
         std::atomic<float>* masterGainDb = nullptr;
         std::atomic<float>* brightness = nullptr;
