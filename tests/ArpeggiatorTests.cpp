@@ -576,6 +576,7 @@ public:
         coolsynth::synth::v3::ChordMemory memory;
         memory.prepare(48000.0);
         coolsynth::synth::v3::ChordSettings settings;
+        settings.enabled = true;
         settings.type = coolsynth::synth::v3::chordType::minor9;
         settings.strumMs = 37.0f;
         std::vector<std::pair<long long, int>> ons;
@@ -915,6 +916,7 @@ public:
         {
             namespace v3 = coolsynth::synth::v3;
             v3::ChordSettings settings;
+            settings.enabled = true;
             settings.custom[0] = { 4, 7, 0, 0, 0 };
             settings.custom[1] = { 3, 10, 14, 0, 0 };
             const auto shapeOf = [&](int type)
@@ -929,17 +931,21 @@ public:
             expect(shapeOf(v3::chordType::custom1) == std::vector<int> { 0, 4, 7 });
             expect(shapeOf(v3::chordType::custom2) == std::vector<int> { 0, 3, 10, 14 });
             expect(shapeOf(v3::chordType::custom3) == std::vector<int> { 0 }, "an empty Custom 3: the key alone");
-            expectEquals(v3::chordType::count, 16);
+            expectEquals(v3::chordType::count, 15, "Octave to Custom 3 (0.31.0: no Off)");
+            settings.enabled = false;
+            expect(shapeOf(v3::chordType::custom1) == std::vector<int> { 0 }, "the chord switched off: the key alone");
+            expect(shapeOf(v3::chordType::major) == std::vector<int> { 0 });
         }
 
         beginTest("learn_collects_on_a_custom_chord_and_nothing_on_a_built_in_one");
         {
             namespace v3 = coolsynth::synth::v3;
-            const auto learnOn = [&](int type)
+            const auto learnOn = [&](int type, bool enabled = true)
             {
                 v3::ChordMemory memory;
                 memory.prepare(48000.0);
                 v3::ChordSettings settings;
+                settings.enabled = enabled;
                 settings.type = type;
                 settings.learn = true;
                 std::vector<EngineMidiEvent> out(256);
@@ -969,6 +975,7 @@ public:
             expectEquals(intervals[0], 3);
             expectEquals(intervals[1], 7);
             expect(learnOn(v3::chordType::major) == 0u, "Major learns nothing");
+            expect(learnOn(v3::chordType::custom2, false) == 0u, "the chord switched off learns nothing");
         }
     }
 };

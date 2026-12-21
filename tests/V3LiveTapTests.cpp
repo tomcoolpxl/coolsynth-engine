@@ -1409,9 +1409,10 @@ public:
 
         beginTest("the_record_keeps_its_old_fields_where_they_were_and_a_reader_still_never_sees_half_a_record");
         {
-            expectEquals(static_cast<int>(offsetof(LiveFrame, meters)), 6356, "the meters after the old record");
-            expectEquals(static_cast<int>(sizeof(LiveFrame)), 7160, "7160 bytes (0.27.0's two followers appended)");
-            expectEquals(static_cast<int>(offsetof(LiveFrame, followers)), 7152, "the followers after the old record");
+            // CoolSynth 0.31.0: each layer's envelope peaks (16 bytes) beside its envelopes move the blocks after them by 32
+            expectEquals(static_cast<int>(offsetof(LiveFrame, meters)), 6388, "the meters after the old record and the peaks");
+            expectEquals(static_cast<int>(sizeof(LiveFrame)), 7192, "7192 bytes (0.27.0's two followers appended, 0.31.0's peaks)");
+            expectEquals(static_cast<int>(offsetof(LiveFrame, followers)), 7184, "the followers after the old record");
             // the seqlock with the larger record: a writer publishing records whose words all hold one number, a
             // reader that must never see two numbers in one record
             auto tap = std::make_unique<LiveTap>();

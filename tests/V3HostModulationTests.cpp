@@ -277,6 +277,7 @@ public:
             auto table = std::make_unique<HostModulation>();
             const auto handle = handleAt(*table, 11);
             auto withChord = settings;
+            withChord.chord.enabled = true;
             withChord.chord.type = chordType::fifth;
             auto part = makePart(table.get());
             (void) render(*part, withChord, 4, [&](int b) -> std::vector<coolsynth::synth::EngineMidiEvent>

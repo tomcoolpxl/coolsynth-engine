@@ -199,17 +199,17 @@ namespace coolsynth::synth::v3
         bool operator==(const ProcessorSettings&) const = default;
     };
 
-    /** What env2ToP1 (the panel's EG int) moves (CoolSynth's D582, the Korg minilogue xd's EG Target): P1's first
-        parameter (a filter's cutoff), every generator's pitch, generator 2's pitch alone, or the cutoff and generator
-        2's pitch together with the one amount (CoolSynth 0.23.0). Saved in patches: new targets only at the end. On
-        pitch the amount goes through egIntPitchCurve; 1 is matrixPitchSemitones (48) at full. */
+    /** What env2ToP1 (the panel's EG int) moves (CoolSynth's D582, the Korg minilogue xd's EG Target): the cutoff of
+        every filter slot that has one (Ladder, SVF, Diode; a slot of another type is not moved), every generator's
+        pitch, or both with the one amount (CoolSynth 0.31.0; Pitch 2 and Cutoff + Pitch 2 went then, a sound saved
+        with them is converted on load by the plugin). On pitch the amount goes through egIntPitchCurve; 1 is
+        matrixPitchSemitones (48) at full. */
     namespace env2Target
     {
         inline constexpr int cutoff = 0;
         inline constexpr int pitch = 1;
-        inline constexpr int pitch2 = 2;
-        inline constexpr int cutoffPitch2 = 3;
-        inline constexpr int count = 4;
+        inline constexpr int cutoffPitch = 2;
+        inline constexpr int count = 3;
     }
 
     /** EG int towards pitch (CoolSynth 0.23.0): a square law, the sign kept, so small settings stay fine and large ones
@@ -575,9 +575,9 @@ namespace coolsynth::synth::v3
         float expressionValue = 0.0f;  // the expression source, smoothed
         float wheelValue = 0.0f;       // the mod wheel, smoothed the same way (audit L10)
         bool pressurePrimed = false;   // a fresh note takes both values as they are, without a ramp
-        // How much of env2ToP1 goes to each target (cutoff, pitch, pitch 2; CoolSynth's D582): one at a time, a switch under
+        // How much of env2ToP1 goes to each target (cutoff, pitch, both; CoolSynth's D582): one at a time, a switch under
         // a note moving it across in a straight line over env2TargetGlideSeconds; a fresh note takes the target as it is.
-        std::array<float, env2Target::count> env2Weights { 1.0f, 0.0f, 0.0f, 0.0f };
+        std::array<float, env2Target::count> env2Weights { 1.0f, 0.0f, 0.0f };
         bool env2WeightsPrimed = false;
         // Accent (D588): the layer's amount and Env 2's decay as last applied, read when a note starts its envelopes;
         // the accent's level as it glides, primed at a fresh note. accentNow: the amount with the Matrix's Accent rows

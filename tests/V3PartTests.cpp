@@ -597,6 +597,40 @@ public:
             expect(fired);
         }
 
+        beginTest("the_arp_keeps_a_key_ended_and_struck_again_on_the_same_sample");
+        {
+            // CoolSynth 0.31.0: a DAW clip repeating a chord ends each note and strikes it again on one sample. The arp
+            // took the block's presses before its steps and the ends after, so the old note's end removed the new press.
+            auto part = makePart();
+            auto settings = basicPart();
+            settings.arp.enabled = true;
+            settings.voice.envelopes[0].release = 0.005f;
+            render(*part, settings, kBlock, { on(60), on(64) });
+            for (int block = 0; block < 20; ++block)
+                render(*part, settings, kBlock);
+            for (int again = 0; again < 4; ++again)
+            {
+                render(*part, settings, kBlock,
+                       { event(Type::noteOff, 60, 0.0f, 100), event(Type::noteOff, 64, 0.0f, 100), on(60, 1.0f, 100), on(64, 1.0f, 100) });
+                std::set<int> heard;
+                for (int block = 0; block < 100; ++block) // about half a second: four steps of 1/16 at 120 BPM
+                {
+                    render(*part, settings, kBlock);
+                    for (int note : soundingNotes(*part))
+                        heard.insert(note);
+                }
+                expect(heard.count(60) == 1 && heard.count(64) == 1, "struck again " + juce::String(again + 1) + ": both keys still play");
+            }
+            // ended and not struck again: the arp stops
+            render(*part, settings, kBlock, { event(Type::noteOff, 60, 0.0f, 100), event(Type::noteOff, 64, 0.0f, 100) });
+            render(*part, settings, 24000);
+            expect(soundingNotes(*part).empty(), "ended: silent");
+            // struck and ended within one block: a tap, the end kept
+            render(*part, settings, kBlock, { on(62, 1.0f, 10), event(Type::noteOff, 62, 0.0f, 50) });
+            render(*part, settings, 24000);
+            expect(soundingNotes(*part).empty(), "a tap ends");
+        }
+
         beginTest("a_block_longer_than_prepared_is_split");
         {
             auto part = makePart();
@@ -839,7 +873,7 @@ private:
             auto s = basicPart(Wave::sine);
             s.globalLfos[0].rateHz = 5.0f;
             s.voice.wheelToGlfo1 = wheelAmount;
-            s.voice.env2Target = env2Target::pitch2; // the other new setting along, for the alarm and determinism below
+            s.voice.env2Target = env2Target::cutoff; // the other setting along (no filter here: it moves nothing), for the alarm and determinism below
             s.voice.env2ToP1 = 0.1f;
             if (routed)
                 s.voice.matrix.add({ ModSource::glfo1, modDestination::pitch, 2.0f / matrixPitchSemitones, ModSource::none, ModCurve::linear });

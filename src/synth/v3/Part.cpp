@@ -287,6 +287,7 @@ namespace coolsynth::synth::v3
         into.globalEnvelope = globalEnvelope.getValue();
         into.globalEnvelopeStage = static_cast<std::int32_t>(globalEnvelope.getStage());
         into.globalEnvelopeProgress = globalEnvelope.progress();
+        into.globalEnvelopePeak = globalEnvelope.getPeak();
         const int length = std::clamp(settings.step.length, 1, stepCount);
         into.stepPosition = static_cast<std::int32_t>(static_cast<long long>(std::floor(stepModulator.positionForTesting())) % length);
         into.voices = sounding;
@@ -459,11 +460,24 @@ namespace coolsynth::synth::v3
 
         if (arpEnabled)
         {
-            for (const auto& event : played)
+            // A key ended and struck again in the same block (a DAW clip repeating a chord: the old note's end and the
+            // new press on one sample) stays held: its end is skipped when the same key goes down again at or after it,
+            // since the press already reached the arp above. The key's host note is then the new press's (0.31.0).
+            const auto pressedAgainAfter = [&played](std::size_t at, unsigned noteNumber) noexcept
             {
+                for (std::size_t k = at + 1; k < played.size(); ++k)
+                    if (played[k].type == EngineMidiEventType::noteOn && played[k].noteNumber == noteNumber)
+                        return true;
+                return false;
+            };
+            for (std::size_t at = 0; at < played.size(); ++at)
+            {
+                const auto& event = played[at];
                 switch (event.type)
                 {
                     case EngineMidiEventType::noteOff:
+                        if (pressedAgainAfter(at, event.noteNumber))
+                            break;
                         arpeggiator.onNoteOff(static_cast<int>(event.noteNumber));
                         keyHostNote[event.noteNumber & 127u] = 0;
                         break;

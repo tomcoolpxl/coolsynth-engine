@@ -639,7 +639,8 @@ public:
     }
 
 private:
-    // EG int's Target (CoolSynth's D582): Cutoff, Pitch (every source), Pitch 2 (source 2 alone); 1 is 48 semitones.
+    // EG int's Target (CoolSynth's D582; 0.31.0's three): Cutoff (every filter), Pitch (every source), C + P; 1 is 48
+    // semitones.
     void envelopeTarget()
     {
         const auto hzOf = [](const VoiceSettings& settings, int note)
@@ -650,7 +651,7 @@ private:
             return measureFrequency(out.left, 9600, out.left.size());
         };
 
-        beginTest("eg_target_pitch_moves_every_source_pitch_2_the_second_alone_cutoff_no_pitch");
+        beginTest("eg_target_pitch_moves_every_source_cutoff_no_pitch");
         {
             auto settings = basicSettings(Wave::sine); // Env 2 held at 1: EG int 50 % is 12 semitones (the curve, 0.23.0)
             settings.env2ToP1 = 0.5f;
@@ -658,11 +659,11 @@ private:
             expect(std::abs(cents(hzOf(settings, 57), 220.0)) < 2.0, "Cutoff: the pitch stays");
             settings.env2Target = env2Target::pitch;
             expect(std::abs(cents(hzOf(settings, 57), 440.0)) < 2.0, "Pitch: source 1 an octave up");
-            settings.env2Target = env2Target::pitch2;
-            expect(std::abs(cents(hzOf(settings, 57), 220.0)) < 2.0, "Pitch 2: source 1 stays");
+            settings.env2Target = env2Target::cutoffPitch;
+            expect(std::abs(cents(hzOf(settings, 57), 440.0)) < 2.0, "C + P: source 1 an octave up");
             settings.generators[0].level = 0.0f;
             settings.generators[1] = vaGenerator(Wave::sine);
-            expect(std::abs(cents(hzOf(settings, 57), 440.0)) < 2.0, "Pitch 2: source 2 an octave up");
+            expect(std::abs(cents(hzOf(settings, 57), 440.0)) < 2.0, "C + P: source 2 an octave up");
             settings.env2Target = env2Target::pitch;
             expect(std::abs(cents(hzOf(settings, 57), 440.0)) < 2.0, "Pitch: source 2 an octave up too");
             settings.generators[1].keyTrack = false; // a source that does not follow the keys moves as well
@@ -770,37 +771,54 @@ private:
             expectEquals(egIntPitchCurve(-0.5f), -0.25f, "the sign kept");
         }
 
-        beginTest("eg_target_cutoff_and_pitch_2_moves_both_with_one_amount");
+        const auto tailOf = [](VoiceSettings s, int target)
         {
-            // CoolSynth 0.23.0: the fourth stop, the cutoff as Cutoff moves it and source 2's pitch as Pitch 2 moves it
-            auto pitchOnly = basicSettings(Wave::sine);
-            pitchOnly.generators[0].level = 0.0f;
-            pitchOnly.generators[1] = vaGenerator(Wave::sine);
-            pitchOnly.env2ToP1 = 0.5f;
-            pitchOnly.env2Target = env2Target::cutoffPitch2;
-            expect(std::abs(cents(hzOf(pitchOnly, 57), 440.0)) < 2.0, "source 2 an octave up");
-            pitchOnly.generators[0] = vaGenerator(Wave::sine);
-            pitchOnly.generators[1].level = 0.0f;
-            expect(std::abs(cents(hzOf(pitchOnly, 57), 220.0)) < 2.0, "source 1 stays");
+            s.env2Target = target;
+            auto voice = makeVoice();
+            voice->start(noteAt(33));
+            const auto out = renderVoice(*voice, s, 28800);
+            return std::vector<float>(out.left.begin() + 9600, out.left.end());
+        };
 
-            const auto levelOf = [](VoiceSettings s, int target)
-            {
-                s.env2Target = target;
-                auto voice = makeVoice();
-                voice->start(noteAt(33));
-                const auto out = renderVoice(*voice, s, 28800);
-                return std::vector<float>(out.left.begin() + 9600, out.left.end());
-            };
+        beginTest("eg_target_cutoff_and_pitch_moves_both_with_one_amount");
+        {
+            // C + P: the cutoff as Cutoff moves it and every source's pitch as Pitch moves it (0.31.0)
             auto filtered = basicSettings(Wave::saw);
             filtered.processors[0] = ladder(400.0f, 0.0f);
             filtered.env2ToP1 = 0.3f;
-            const auto cutoffAlone = levelOf(filtered, env2Target::cutoff);
-            const auto both = levelOf(filtered, env2Target::cutoffPitch2);
-            const auto none = levelOf(filtered, env2Target::pitch2);
-            expect(cutoffAlone == both, "source 1 through the filter: the same as Cutoff, sample for sample");
-            const float opened = rms(both, 0, both.size()), closed = rms(none, 0, none.size());
-            logMessage("Cutoff + Pitch 2 through a 400 Hz ladder: " + juce::String(20.0f * std::log10(opened / closed), 2) + " dB over Pitch 2 alone");
-            expect(opened > 1.1f * closed, "the cutoff opened"); // measured 1.43 dB at EG int 30 % with the envelope's sustain
+            const auto pitchAlone = tailOf(filtered, env2Target::pitch);
+            const auto both = tailOf(filtered, env2Target::cutoffPitch);
+            const float opened = rms(both, 0, both.size()), closed = rms(pitchAlone, 0, pitchAlone.size());
+            logMessage("C + P through a 400 Hz ladder: " + juce::String(20.0f * std::log10(opened / closed), 2) + " dB over Pitch alone");
+            expect(opened > 1.1f * closed, "the cutoff opened");
+            auto sine = basicSettings(Wave::sine);
+            sine.env2ToP1 = 0.5f;
+            sine.env2Target = env2Target::cutoffPitch;
+            expect(std::abs(cents(hzOf(sine, 57), 440.0)) < 2.0, "and the pitch an octave up");
+        }
+
+        beginTest("eg_target_cutoff_moves_every_filter_with_a_cutoff_and_nothing_else");
+        {
+            // 0.31.0: Cutoff moves the cutoff of every filter slot of the layer (Ladder, SVF, Diode), not only slot 1's
+            auto settings = basicSettings(Wave::saw);
+            settings.processors[0] = ladder(20000.0f, 0.0f); // wide open: the second filter decides the level
+            settings.processors[1] = ladder(400.0f, 0.0f);
+            settings.env2ToP1 = 0.3f;
+            auto still = settings;
+            still.env2ToP1 = 0.0f;
+            const auto moved = tailOf(settings, env2Target::cutoff), plain = tailOf(still, env2Target::cutoff);
+            const float opened = rms(moved, 0, moved.size()), closed = rms(plain, 0, plain.size());
+            logMessage("Cutoff on filter slot 2: " + juce::String(20.0f * std::log10(opened / closed), 2) + " dB over EG int 0");
+            expect(opened > 1.1f * closed, "slot 2's cutoff opened");
+
+            // a slot without a cutoff in slot 1 (a Drive, whose first setting EG int moved before 0.31.0) is not moved:
+            // the same sound as EG int 0, sample for sample
+            auto noFilter = basicSettings(Wave::saw);
+            noFilter.processors[0].type = processorType::drive;
+            noFilter.env2ToP1 = 0.6f;
+            auto noFilterStill = noFilter;
+            noFilterStill.env2ToP1 = 0.0f;
+            expect(tailOf(noFilter, env2Target::cutoff) == tailOf(noFilterStill, env2Target::cutoff), "no filter: nothing moves");
         }
     }
 };

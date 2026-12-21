@@ -62,10 +62,14 @@ namespace coolsynth::synth::v3
         std::array<float, 3> envelopeLevel {};
         std::array<std::int32_t, 3> envelopeStage {};
         std::array<float, 3> envelopeProgress {}; // how far through its stage, 0..1 (WP10, D397); 0 in sustain and idle
+        // the note's peak, the level its attack climbs to (below 1 where Velocity scales it): a picture drawn to 1 reads
+        // the level over it (CoolSynth 0.31.0, the Amp EG dot that stopped short of the peak under a soft key)
+        std::array<float, 3> envelopePeak {};
         std::array<float, 2> lfoPhase {}, globalLfoPhase {};
         float globalEnvelope = 0.0f;
         std::int32_t globalEnvelopeStage = 0;  // Envelope::Stage, as envelopeStage (WP10, D397)
         float globalEnvelopeProgress = 0.0f;   // as envelopeProgress
+        float globalEnvelopePeak = 0.0f;       // as envelopePeak
         std::int32_t stepPosition = 0;
         std::array<std::array<float, 12>, 6> inserts {}; // each insert's values as processed: after the effect routes and Space, last step of the block
         std::int32_t voices = 0;
@@ -153,15 +157,17 @@ namespace coolsynth::synth::v3
     // traces add 4280; WP32's meters 224 and scope 404, D504's two arps 2 x 84.
     static_assert(sizeof(LiveTrace) == 132 && sizeof(LiveMeters) == 224 && sizeof(LiveScope) == 404 && sizeof(LiveArp) == 84,
                   "the blocks' sizes, as the docs give them");
-    static_assert(sizeof(LiveFrame) == 7160, "the record's size, as the docs give it (0.27.0's two followers after 7152)");
-    // Every field before WP32 where it was (6356 bytes), the new blocks after it.
+    // CoolSynth 0.31.0: each layer's envelope peaks (16 bytes) in LiveLayer, beside the envelopes they belong to; the
+    // record is read in this process only, so the blocks after them moved by 32.
+    static_assert(sizeof(LiveFrame) == 7192, "the record's size, as the docs give it (0.27.0's two followers after 7152, 0.31.0's peaks)");
+    // Every field before WP32 where it was (6388 bytes since 0.31.0's peaks, 6356 before), the new blocks after it.
     static_assert(offsetof(LiveFrame, layers) == 0 && offsetof(LiveFrame, master) == 2 * sizeof(LiveLayer)
                       && offsetof(LiveFrame, peakLeft) == 2 * sizeof(LiveLayer) + 288 && offsetof(LiveFrame, peakRight) == offsetof(LiveFrame, peakLeft) + 4
                       && offsetof(LiveFrame, outputPeakLeft) == offsetof(LiveFrame, peakLeft) + 8
                       && offsetof(LiveFrame, outputPeakRight) == offsetof(LiveFrame, peakLeft) + 12
                       && offsetof(LiveFrame, outputClipped) == offsetof(LiveFrame, peakLeft) + 16
                       && offsetof(LiveFrame, masterTraces) == offsetof(LiveFrame, peakLeft) + 20
-                      && offsetof(LiveFrame, meters) == 6356 && offsetof(LiveFrame, scope) == 6580 && offsetof(LiveFrame, arps) == 6984,
+                      && offsetof(LiveFrame, meters) == 6388 && offsetof(LiveFrame, scope) == 6612 && offsetof(LiveFrame, arps) == 7016,
                   "the old fields keep their offsets");
 
     class LiveTap final

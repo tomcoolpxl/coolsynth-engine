@@ -35,27 +35,28 @@ namespace coolsynth::synth::v3
     inline constexpr int learnedIntervalCount = maxChordNotes - 1;
     inline constexpr int maxLearnedInterval = 36;
 
+    // The chord's types (CoolSynth 0.31.0: "Off" is no type any more; ChordSettings::enabled turns the chord on and off,
+    // so every type moved one place down from 0.29.0's numbers, Off having been 0).
     namespace chordType
     {
-        inline constexpr int off = 0;
-        inline constexpr int octave = 1;
-        inline constexpr int fifth = 2;
-        inline constexpr int major = 3;
-        inline constexpr int minor = 4;
-        inline constexpr int sus2 = 5;
-        inline constexpr int sus4 = 6;
-        inline constexpr int major7 = 7;
-        inline constexpr int minor7 = 8;
-        inline constexpr int dominant7 = 9;
-        inline constexpr int major9 = 10;
-        inline constexpr int minor9 = 11;
-        inline constexpr int minor11 = 12;
+        inline constexpr int octave = 0;
+        inline constexpr int fifth = 1;
+        inline constexpr int major = 2;
+        inline constexpr int minor = 3;
+        inline constexpr int sus2 = 4;
+        inline constexpr int sus4 = 5;
+        inline constexpr int major7 = 6;
+        inline constexpr int minor7 = 7;
+        inline constexpr int dominant7 = 8;
+        inline constexpr int major9 = 9;
+        inline constexpr int minor9 = 10;
+        inline constexpr int minor11 = 11;
         // Custom 1, 2 and 3 (CoolSynth 0.29.0, the designer's note item 8): three learned chords; Custom 1 is what was
-        // "Learned" before, at the same index.
-        inline constexpr int custom1 = 13;
-        inline constexpr int custom2 = 14;
-        inline constexpr int custom3 = 15;
-        inline constexpr int count = 16;
+        // "Learned" before.
+        inline constexpr int custom1 = 12;
+        inline constexpr int custom2 = 13;
+        inline constexpr int custom3 = 14;
+        inline constexpr int count = 15;
         inline constexpr int customCount = 3;
 
         [[nodiscard]] constexpr bool isCustom(int type) noexcept { return type >= custom1 && type <= custom3; }
@@ -63,7 +64,8 @@ namespace coolsynth::synth::v3
 
     struct ChordSettings
     {
-        int type = chordType::off;
+        bool enabled = false; // the Chord switch: off, a key plays itself alone (0.31.0; type Off before)
+        int type = chordType::octave;
         float strumMs = 0.0f; // from one note to the next; negative strums downwards
         // Custom 1 to 3: semitones above the played key, 0 = unused
         std::array<std::array<int, learnedIntervalCount>, chordType::customCount> custom {};
@@ -82,7 +84,6 @@ namespace coolsynth::synth::v3
     [[nodiscard]] inline ChordShape chordShape(const ChordSettings& settings) noexcept
     {
         static constexpr ChordShape shapes[chordType::custom1] = {
-            { 1, { 0 } },                   // Off
             { 2, { 0, 12 } },               // Octave
             { 3, { 0, 7, 12 } },            // Fifth
             { 3, { 0, 4, 7 } },             // Major
@@ -96,6 +97,8 @@ namespace coolsynth::synth::v3
             { 5, { 0, 3, 7, 10, 14 } },     // Minor 9
             { 6, { 0, 3, 7, 10, 14, 17 } }, // Minor 11
         };
+        if (! settings.enabled)
+            return {}; // the key alone
         if (! chordType::isCustom(settings.type))
             return shapes[std::clamp(settings.type, 0, chordType::custom1 - 1)];
 
@@ -164,8 +167,9 @@ namespace coolsynth::synth::v3
             if (numSamples <= 0)
                 return 0;
 
-            // Learn works on Custom 1, 2 and 3 only (CoolSynth 0.29.0): on a built-in chord it collects nothing.
-            const bool learnNow = settings.learn && chordType::isCustom(settings.type);
+            // Learn works on Custom 1, 2 and 3 only (CoolSynth 0.29.0), with the chord on: on a built-in chord, or with
+            // the chord switched off, it collects nothing.
+            const bool learnNow = settings.learn && settings.enabled && chordType::isCustom(settings.type);
             if (learnNow && ! learning)
             {
                 learnKeyDown.fill(false);
