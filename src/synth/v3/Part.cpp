@@ -122,6 +122,9 @@ namespace coolsynth::synth::v3
         monoNote = -1;
         monoVoiceCount = 0;
         globals = {};
+        globals.host = hostModulation; // the host's table stays (0.30.0); the keys' notes go
+        globals.layer = hostLayer;
+        keyHostNote.fill(0);
         for (auto& l : globalLfos)
             l.reset();
         globalEnvelope.reset();
@@ -442,6 +445,7 @@ namespace coolsynth::synth::v3
             for (const auto& event : played)
                 if (event.type == EngineMidiEventType::noteOn)
                 {
+                    keyHostNote[event.noteNumber & 127u] = event.hostNote; // its steps belong to it (0.30.0)
                     arpeggiator.onNoteOn(static_cast<int>(event.noteNumber), std::clamp(event.value, 0.0f, 1.0f),
                                          std::clamp(event.sampleOffset, 0, n - 1));
                     arpGain = event.gain;
@@ -461,11 +465,14 @@ namespace coolsynth::synth::v3
                 {
                     case EngineMidiEventType::noteOff:
                         arpeggiator.onNoteOff(static_cast<int>(event.noteNumber));
+                        keyHostNote[event.noteNumber & 127u] = 0;
                         break;
                     case EngineMidiEventType::allNotesOff:
                     case EngineMidiEventType::allSoundOff:
                     case EngineMidiEventType::resetControllers:
                         arpeggiator.onAllNotesOff();
+                        if (event.type != EngineMidiEventType::resetControllers)
+                            keyHostNote.fill(0);
                         break;
                     default:
                         break;
@@ -775,6 +782,16 @@ namespace coolsynth::synth::v3
     void Part::handleEvent(const EngineMidiEvent& event, const PartSettings& settings) noexcept
     {
         const int note = static_cast<int>(event.noteNumber);
+        // A key's host note (0.30.0), kept while the key is down: the voices it starts, now or when it comes back, hold it
+        if (! event.fromArp && note >= 0 && note < 128)
+        {
+            if (event.type == EngineMidiEventType::noteOn)
+                keyHostNote[static_cast<std::size_t>(note)] = event.hostNote;
+            else if (event.type == EngineMidiEventType::noteOff)
+                keyHostNote[static_cast<std::size_t>(note)] = 0;
+        }
+        if (event.type == EngineMidiEventType::allNotesOff || event.type == EngineMidiEventType::allSoundOff)
+            keyHostNote.fill(0);
         switch (event.type)
         {
             case EngineMidiEventType::noteOn:
@@ -925,6 +942,7 @@ namespace coolsynth::synth::v3
             start.slideModulated = slideRouted;
         }
         start.fromArp = fromArp;
+        start.hostNote = hostNoteFor(note, fromArp); // 0.30.0
         markAccent(start, settings);
         const auto order = ++counter;
 
@@ -1083,6 +1101,7 @@ namespace coolsynth::synth::v3
             start.unisonIndex = i;
             start.unisonCount = count;
             start.fromArp = fromArp;
+            start.hostNote = hostNoteFor(note, fromArp); // 0.30.0
 
             auto& v = voices[static_cast<std::size_t>(i)];
             if (! v.isActive())
@@ -1106,12 +1125,24 @@ namespace coolsynth::synth::v3
         start.velocity = velocity;
         start.gain = startGain;
         start.fromArp = fromArp;
+        start.hostNote = hostNoteFor(note, fromArp); // 0.30.0
         markAccent(start, settings);
         auto& v = voices[0];
         v.strikeKit(start);
         v.release(0.0f);
         state[0] = { note, false, false, ++counter };
         lastNote = note;
+    }
+
+    std::uint32_t Part::hostNoteFor(int note, bool fromArp) const noexcept
+    {
+        const auto at = [this](int n) { return n >= 0 && n < 128 ? keyHostNote[static_cast<std::size_t>(n)] : 0u; };
+        if (! fromArp)
+            return at(note);
+        for (int n = note; n >= 0 && n >= note - 48; n -= 12)
+            if (const auto handle = at(n); handle != 0)
+                return handle;
+        return 0;
     }
 
     bool layerEmpty(const PartSettings& settings) noexcept

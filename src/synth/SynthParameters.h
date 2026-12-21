@@ -140,6 +140,7 @@ namespace coolsynth::synth
         float value = 0.0f;
         bool fromArp = false;
         float gain = 1.0f; // a note-on's share in a velocity split between the layers (D190)
+        std::uint32_t hostNote = 0; // a note-on's host note (CoolSynth 0.30.0, v3/HostModulation.h), 0 none
     };
 
     /** A fader's position (0 bottom, 1 top) as a gain (D184): the cube, an audio taper: the top as designed (0 dB),

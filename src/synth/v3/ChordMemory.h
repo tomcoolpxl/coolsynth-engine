@@ -185,7 +185,7 @@ namespace coolsynth::synth::v3
                 switch (event.type)
                 {
                     case EngineMidiEventType::noteOn:
-                        keyDown(key, event.value, event.gain, offset, inputs, settings, writer);
+                        keyDown(key, event.value, event.gain, event.hostNote, offset, inputs, settings, writer);
                         break;
                     case EngineMidiEventType::noteOff:
                         keyUp(key, event.value, offset, inputs, writer);
@@ -251,7 +251,8 @@ namespace coolsynth::synth::v3
                 ++count;
             }
 
-            void note(EngineMidiEventType type, int note, float value, int offset, int inputs, float gain = 1.0f) noexcept
+            void note(EngineMidiEventType type, int note, float value, int offset, int inputs, float gain = 1.0f,
+                      std::uint32_t hostNote = 0) noexcept
             {
                 EngineMidiEvent event;
                 event.type = type;
@@ -259,6 +260,7 @@ namespace coolsynth::synth::v3
                 event.noteNumber = static_cast<std::uint8_t>(note);
                 event.value = value;
                 event.gain = gain; // a key's share in a velocity split reaches every note of its chord (D190)
+                event.hostNote = hostNote; // and its host note (0.30.0)
                 write(event, inputs);
             }
         };
@@ -278,9 +280,11 @@ namespace coolsynth::synth::v3
             std::uint8_t slot = 0;
             std::uint8_t note = 0;
             float gain = 1.0f;
+            std::uint32_t hostNote = 0; // 0.30.0
         };
 
-        void keyDown(int k, float velocity, float gain, int offset, int inputs, const ChordSettings& settings, Writer& writer) noexcept
+        void keyDown(int k, float velocity, float gain, std::uint32_t hostNote, int offset, int inputs, const ChordSettings& settings,
+                     Writer& writer) noexcept
         {
             auto& key = keys[static_cast<std::size_t>(k)];
 
@@ -342,12 +346,12 @@ namespace coolsynth::synth::v3
                         key.started = static_cast<std::uint8_t>(key.started | (1u << m));
                         ++sounding[note];
                     }
-                    writer.note(EngineMidiEventType::noteOn, note, velocity, offset, inputs, gain);
+                    writer.note(EngineMidiEventType::noteOn, note, velocity, offset, inputs, gain, hostNote);
                 }
                 else
                 {
                     pending[static_cast<std::size_t>(pendingCount++)] = { offset + delay, velocity, static_cast<std::uint8_t>(k),
-                                                                         static_cast<std::uint8_t>(m), note, gain };
+                                                                         static_cast<std::uint8_t>(m), note, gain, hostNote };
                 }
             }
         }
@@ -409,7 +413,7 @@ namespace coolsynth::synth::v3
                     key.started = static_cast<std::uint8_t>(key.started | (1u << p.slot));
                     ++sounding[p.note];
                 }
-                writer.note(EngineMidiEventType::noteOn, p.note, p.velocity, std::max(0, p.due), inputs, p.gain);
+                writer.note(EngineMidiEventType::noteOn, p.note, p.velocity, std::max(0, p.due), inputs, p.gain, p.hostNote);
             }
         }
 

@@ -25,6 +25,7 @@
 #include "GrainGenerator.h"
 #include "LadderProcessor.h"
 #include "Lfo.h"
+#include "HostModulation.h"
 #include "ModMatrix.h"
 #include "ModalGenerator.h"
 #include "Modulation.h"
@@ -277,6 +278,9 @@ namespace coolsynth::synth::v3
         // render call's start, as the traces (as heard, the two sides' mean), and the stage, 0 .. 5 a slot, 6 the Amp.
         float* scope = nullptr;
         int scopeStage = -1;
+        // CoolSynth 0.30.0: the host's modulation (HostModulation.h), null for none, and this part's layer in it
+        const HostModulation* host = nullptr;
+        int layer = 0;
     };
     inline constexpr int voiceTraceBuses = 6; // G1 G2 G3 P1 P2 P3
 
@@ -339,6 +343,8 @@ namespace coolsynth::synth::v3
         // A Matrix row moves the layer's Slide (0.23.0): the slide's time is slideSeconds with the row's offset, read
         // each cell; a slide that comes to 0 is Glide's.
         bool slideModulated = false;
+        // CoolSynth 0.30.0: the host note that started it (HostModulation.h), whose per-note offsets the voice adds; 0 none
+        std::uint32_t hostNote = 0;
     };
 
     /** What the matrix's note-start rows give a note: each envelope's time factor and the Accent amount's offset. */
@@ -428,6 +434,22 @@ namespace coolsynth::synth::v3
         [[nodiscard]] bool isReleased() const noexcept { return released; }
         [[nodiscard]] bool isStealing() const noexcept { return stealRemaining > 0; }
         [[nodiscard]] int currentNote() const noexcept { return pending ? pendingNote.note : note.note; }
+        /** CoolSynth 0.30.0: the host notes this voice holds, 0 for none: the note sounding (also while a steal fades it)
+            and the one waiting to start. An idle voice holds none. */
+        void hostNotes(std::uint32_t& sounding, std::uint32_t& waiting) const noexcept
+        {
+            sounding = waiting = 0;
+            if (! isActive())
+                return;
+            if (! pending)
+                sounding = note.hostNote;
+            else
+            {
+                waiting = pendingNote.hostNote;
+                if (stealRemaining > 0)
+                    sounding = note.hostNote;
+            }
+        }
         /** What the scope syncs to on this voice (CoolSynth's WP32), from its last cell: a generator stage (0 .. 2) its
             own frequency, a processor or the Amp (3 .. 6) the lowest of its generators that are on, heard, key-tracked
             and pitched; a unison voice's own detune taken off, so a stack syncs to its centre. 0: run free. */
@@ -506,6 +528,12 @@ namespace coolsynth::synth::v3
         std::array<LiveSlot, generatorSlotCount + processorSlotCount> liveSlots {}; // what each slot was given, while live
 
         NoteStart note, pendingNote;
+        // CoolSynth 0.30.0: the host's offsets this voice adds (HostModulation.h), from the table its last render named
+        HostVoiceOffsets hostOffsets;
+        const HostModulation* hostTable = nullptr;
+        int hostLayer = 0;
+        /** Moves hostOffsets toward the host's values for the note `handle` over `samples` (snap: at once). */
+        void followHost(std::uint32_t handle, int samples, bool snap) noexcept;
         /** The kit's strikes that came while a note waited to start, played right after it starts (D252). */
         static constexpr int maxQueuedStrikes = 8;
         std::array<NoteStart, maxQueuedStrikes> queuedStrikes {};

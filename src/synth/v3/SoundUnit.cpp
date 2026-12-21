@@ -371,7 +371,8 @@ namespace coolsynth::synth::v3
             events[static_cast<std::size_t>(count++)] = event;
     }
 
-    void SoundUnit::pushNote(int partIndex, EngineMidiEventType type, int note, float value, int offset, float gain) noexcept
+    void SoundUnit::pushNote(int partIndex, EngineMidiEventType type, int note, float value, int offset, float gain,
+                             std::uint32_t hostNote) noexcept
     {
         EngineMidiEvent event;
         event.type = type;
@@ -379,6 +380,7 @@ namespace coolsynth::synth::v3
         event.noteNumber = static_cast<std::uint8_t>(note);
         event.value = value;
         event.gain = gain;
+        event.hostNote = hostNote;
         pushEvent(partIndex, event);
     }
 
@@ -448,7 +450,7 @@ namespace coolsynth::synth::v3
                         }
                         if (plays)
                         {
-                            pushNote(p, EngineMidiEventType::noteOn, note, event.value, event.sampleOffset, gain);
+                            pushNote(p, EngineMidiEventType::noteOn, note, event.value, event.sampleOffset, gain, event.hostNote);
                             sent = static_cast<std::int8_t>(note);
                         }
                     }

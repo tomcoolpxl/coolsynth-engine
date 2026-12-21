@@ -104,6 +104,21 @@ namespace coolsynth::synth::v3
             others. A unit that has it and finds it wanted fills its record over the block; the engine adds the main
             output's peak and publishes it (CoolSynth's D382). */
         void setLiveTap(LiveTap* t) noexcept { liveTap = t; }
+        /** CoolSynth 0.30.0: the host's modulation (HostModulation.h) every voice of both layers adds; null for none. */
+        void setHostModulation(const HostModulation* table) noexcept
+        {
+            for (std::size_t p = 0; p < parts.size(); ++p)
+                if (parts[p] != nullptr)
+                    parts[p]->setHostModulation(table, static_cast<int>(p));
+        }
+        /** The host notes the voices of both layers hold, each through `mark` (Part::markHostNotes). */
+        template <typename Mark>
+        void markHostNotes(Mark&& mark) const
+        {
+            for (const auto& p : parts)
+                if (p != nullptr)
+                    p->markHostNotes(mark);
+        }
         /** The record the last block filled, for the engine to finish and publish; null when the tap was not wanted. */
         [[nodiscard]] LiveFrame* filledLiveFrame() noexcept { return liveFilled ? &liveFrame : nullptr; }
         /** That record took the traces anew; between, the tap keeps the last ones (D423). */
@@ -209,7 +224,8 @@ namespace coolsynth::synth::v3
         void routeEvents(std::span<const EngineMidiEvent> events, const EngineSettings& settings,
                          const std::array<bool, partCount>& active) noexcept;
         void pushEvent(int partIndex, const EngineMidiEvent& event) noexcept;
-        void pushNote(int partIndex, EngineMidiEventType type, int note, float value, int offset, float gain = 1.0f) noexcept;
+        void pushNote(int partIndex, EngineMidiEventType type, int note, float value, int offset, float gain = 1.0f,
+                      std::uint32_t hostNote = 0) noexcept; // hostNote: the host's note it belongs to (0.30.0)
     public:
         /** A note-on's share for a layer (0 A, 1 B) in Velocity mode (D190): soft A, hard B, an equal-power crossfade. */
         [[nodiscard]] static float velocityShare(int layer, int velocity, int split, int fade) noexcept;

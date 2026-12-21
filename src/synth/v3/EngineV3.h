@@ -94,6 +94,22 @@ namespace coolsynth::synth::v3
             liveHolder = current;
             units[static_cast<std::size_t>(current)]->setLiveTap(t);
         }
+        /** CoolSynth 0.30.0: the host's modulation (HostModulation.h) the voices of every unit add, null (the default) for
+            none. Set it before playing; the table outlives the engine's use of it, and is written only between renders. */
+        void setHostModulation(const HostModulation* table) noexcept
+        {
+            for (auto& u : units)
+                if (u != nullptr)
+                    u->setHostModulation(table);
+        }
+        /** The host notes any voice holds, sounding or waiting to start, each through `mark`: after a render, so a host
+            note none holds and whose key is up has ended. Audio thread. */
+        template <typename Mark>
+        void markHostNotes(Mark&& mark) const
+        {
+            for (int u = 0; u < unitsHeld; ++u)
+                units[static_cast<std::size_t>(u)]->markHostNotes(mark);
+        }
         void releaseResources() noexcept {}
         void render(juce::AudioBuffer<float>& buffer,
                     std::span<const EngineMidiEvent> events,

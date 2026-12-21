@@ -124,6 +124,18 @@ namespace coolsynth::synth::v3
         env2WeightsPrimed = false;
         silentSamples = 0;
         cellDone = 0;
+        hostOffsets.reset();
+        note.hostNote = pendingNote.hostNote = 0;
+    }
+
+    void Voice::followHost(std::uint32_t handle, int samples, bool snap) noexcept
+    {
+        const HostOffsets* own = hostTable != nullptr ? hostTable->note(handle, hostLayer) : nullptr;
+        if (own != nullptr && own->empty())
+            own = nullptr;
+        if (own == nullptr && hostOffsets.idle())
+            return; // no host modulation: nothing read, nothing added, the sound bit for bit
+        hostOffsets.follow(own, samples, sampleRate, snap);
     }
 
     bool Voice::isActive() const noexcept
@@ -175,6 +187,10 @@ namespace coolsynth::synth::v3
         env2WeightsPrimed = false; // and EG int's target as it is now (D582)
         if (liveBuffer != nullptr)
             liveBuffer->clear(); // a live grain cloud starts from this note, not the last one's tail
+        // The host's offsets (0.30.0): a fresh note starts at its note's and its layer's values, as the host set them
+        hostTable = globals.host;
+        hostLayer = globals.layer;
+        followHost(pendingNote.hostNote, 0, true);
         ModSources base = globals.sources;
         if (globals.frames != nullptr && globals.frameCount > 0)
             for (std::size_t k = 0; k < trackedGlobalSources.size(); ++k)
@@ -203,7 +219,10 @@ namespace coolsynth::synth::v3
             Voice::start(start);
             return;
         }
+        const bool otherHostNote = start.hostNote != note.hostNote;
         note = start;
+        if (otherHostNote)
+            followHost(note.hostNote, 0, true); // another host note: its offsets, not the last one's (0.30.0)
         released = false;
         releaseWaiting = false;
         lfoRestartPending = true;
@@ -240,7 +259,7 @@ namespace coolsynth::synth::v3
     {
         NoteStartOffsets result;
         auto& factors = result.timeFactors;
-        if (noteSlotCount == 0)
+        if (noteSlotCount == 0 && hostOffsets.idle())
             return result;
 
         ModSources s = base;
@@ -261,6 +280,13 @@ namespace coolsynth::synth::v3
                                                                     : value; // the Accent amount Env 2 starts with (0.23.0)
             else
                 octaves[static_cast<std::size_t>(slot.destination - modDestination::envelopeTimeBase)] += value * matrixRateOctaves;
+        }
+        // the host's offsets on the envelopes' times and the Accent amount, as a row's (0.30.0)
+        if (! hostOffsets.idle())
+        {
+            for (int e = 0; e < std::min(envelopeCount, modDestination::envelopeTimes); ++e)
+                octaves[static_cast<std::size_t>(e)] += hostOffsets.at(modDestination::envelopeTimeBase + e) * matrixRateOctaves;
+            result.accent += hostOffsets.at(modDestination::accent);
         }
         for (std::size_t i = 0; i < factors.size(); ++i)
             factors[i] = std::exp2(std::clamp(octaves[i], -8.0f, 8.0f));
@@ -297,8 +323,11 @@ namespace coolsynth::synth::v3
             pendingNote.accentBuild = start.accentBuild;
             pendingNote.slideSeconds = start.slideSeconds;
             pendingNote.slideModulated = start.slideModulated;
+            pendingNote.hostNote = start.hostNote;
             return;
         }
+        // Another key under the same voice (0.30.0): the host's offsets of its note from here on, gliding there
+        note.hostNote = start.hostNote;
         note.note = start.note;
         note.detuneCents = start.detuneCents;
         // A slid-into note brings its own accent (D588): its level glides there, its dose rides the envelope as it is.
@@ -581,6 +610,8 @@ namespace coolsynth::synth::v3
             for (int i = 0; i < settings.matrix.count; ++i)
                 if (settings.matrix.slots[static_cast<std::size_t>(i)].destination == resonance)
                     return false;
+            if (hostOffsets.at(resonance) > 0.0f) // the host raising it (0.30.0) as a row would
+                return false;
         }
         return true;
     }
@@ -660,6 +691,12 @@ namespace coolsynth::synth::v3
         sources.set(ModSource::env3, env3);
 
         evaluateMatrix(settings.matrix, sources, matrixOffsets);
+        // The host's modulation (0.30.0): its layer's and its note's offsets, summed as one more row; none, none read
+        hostTable = globals.host;
+        hostLayer = globals.layer;
+        followHost(note.hostNote, length, false);
+        if (! hostOffsets.idle())
+            hostOffsets.addTo(matrixOffsets);
 
         // The Accent amount with the Matrix's Accent rows (0.23.0); with none, the layer's own, bit for bit.
         accentNow = matrixOffsets.accent == 0.0f ? accentAmount : std::clamp(accentAmount + matrixOffsets.accent, 0.0f, 1.0f);

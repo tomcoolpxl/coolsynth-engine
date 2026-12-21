@@ -142,6 +142,29 @@ namespace coolsynth::synth::v3
 
         /** Panic: silence, empty note stack, controllers at rest. */
         void reset() noexcept;
+        /** CoolSynth 0.30.0: the host's modulation its voices add (HostModulation.h), null for none, and the layer this part
+            is in it (0 A, 1 B). Message thread, before playing; the table outlives the part's use of it. */
+        void setHostModulation(const HostModulation* table, int layer) noexcept
+        {
+            hostModulation = table;
+            hostLayer = layer;
+            globals.host = table;
+            globals.layer = layer;
+        }
+        /** The host notes its voices hold (Voice::hostNotes), each through `mark`. */
+        template <typename Mark>
+        void markHostNotes(Mark&& mark) const
+        {
+            for (const auto& v : voices)
+            {
+                std::uint32_t sounding = 0, waiting = 0;
+                v.hostNotes(sounding, waiting);
+                if (sounding != 0)
+                    mark(sounding);
+                if (waiting != 0)
+                    mark(waiting);
+            }
+        }
         /** The layer's envelope follower now (0.27.0, ModSource::follower, 0..1): the sound unit's detector sets it before a
             render; every frame that begins in it takes it. */
         void setFollower(float value) noexcept { followerNow = value; }
@@ -279,6 +302,9 @@ namespace coolsynth::synth::v3
         void playMono(int note, float velocity, float gain, bool overlapping, bool fromArp, const PartSettings& settings) noexcept;
         void kitNoteOn(int note, float velocity, bool fromArp, const PartSettings& settings) noexcept;
         [[nodiscard]] int pickVoice(int limit) const noexcept;
+        /** The host note a voice for `note` belongs to (0.30.0): its key's while held; an arp step's from the held key it
+            plays, an octave or more under it when the arp moved it up; 0 for none. */
+        [[nodiscard]] std::uint32_t hostNoteFor(int note, bool fromArp) const noexcept;
 
     public:
         /**
@@ -332,6 +358,9 @@ namespace coolsynth::synth::v3
         std::vector<std::uint16_t> chordInputsBefore; // per chord event: the played events read by then
         Arpeggiator arpeggiator;
         VoiceGlobals globals;
+        const HostModulation* hostModulation = nullptr; // 0.30.0
+        int hostLayer = 0;
+        std::array<std::uint32_t, 128> keyHostNote {}; // per key held: the host note it came with, 0 none (0.30.0)
         std::uint32_t takeTurn = 0; // the takes of a sampled instrument come round in turn, counted per part (D162 rule 3)
         std::array<FolderTurn, generatorSlotCount> folderTurns {}; // each slot's place in its folder of files, per part
         std::array<Lfo, globalLfoCount> globalLfos;

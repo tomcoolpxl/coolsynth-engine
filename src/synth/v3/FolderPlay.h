@@ -9,7 +9,7 @@
 
 /*
     How a Sample slot plays a folder of the player's files (D613, D614): the slot's Files setting ("pA.g1.files",
-    "A G1 Files" in a host), one choice. The folder is the editor: which file plays where is done with folders and
+    "A Source 1 Files" in a host), one choice. The folder is the editor: which file plays where is done with folders and
     file names in the file manager.
 
         Kit       one file a key from First Key, in name order, each at its own speed, to its end (D207). As every
