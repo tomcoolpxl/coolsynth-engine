@@ -820,6 +820,39 @@ private:
             noFilterStill.env2ToP1 = 0.0f;
             expect(tailOf(noFilter, env2Target::cutoff) == tailOf(noFilterStill, env2Target::cutoff), "no filter: nothing moves");
         }
+
+        beginTest("velocity_to_cutoff_moves_every_filter_with_a_cutoff_and_nothing_else");
+        {
+            // CoolSynth 0.34.0 (D664): Velocity to Cutoff opens every Ladder, SVF and Diode of the layer, in any slot,
+            // as Env Amount does; before, it moved slot 1's first parameter whatever its type and never slots 2 and 3
+            auto settings = basicSettings(Wave::saw);
+            settings.processors[0] = ladder(20000.0f, 0.0f); // wide open: the second filter decides the level
+            settings.processors[1] = ladder(400.0f, 0.0f);
+            settings.env2ToP1 = 0.0f;
+            settings.velocityToP1 = 0.3f;
+            auto still = settings;
+            still.velocityToP1 = 0.0f;
+            const auto moved = tailOf(settings, env2Target::cutoff), plain = tailOf(still, env2Target::cutoff);
+            const float opened = rms(moved, 0, moved.size()), closed = rms(plain, 0, plain.size());
+            logMessage("Velocity to Cutoff on filter slot 2: " + juce::String(20.0f * std::log10(opened / closed), 2) + " dB over 0");
+            expect(opened > 1.1f * closed, "slot 2's cutoff opened");
+
+            // a Crusher in slot 1 (its first setting, Bits, moved before) is not moved: the same sound as 0, sample for
+            // sample
+            auto crushed = basicSettings(Wave::saw);
+            auto& crusher = crushed.processors[0];
+            crusher.type = processorType::crusher;
+            const auto& d = ProcessorSlot::descriptorFor(processorType::crusher);
+            for (int i = 0; i < d.usedParams; ++i)
+                crusher.p[static_cast<std::size_t>(i)] = unitsToNormalised(d.params[static_cast<std::size_t>(i)], d.params[static_cast<std::size_t>(i)].def);
+            crushed.env2ToP1 = 0.0f;
+            crushed.velocityToP1 = 0.8f;
+            auto crushedStill = crushed;
+            crushedStill.velocityToP1 = 0.0f;
+            const auto crushedOut = tailOf(crushed, env2Target::cutoff);
+            expect(rms(crushedOut, 0, crushedOut.size()) > 0.01f, "the crushed note sounds");
+            expect(crushedOut == tailOf(crushedStill, env2Target::cutoff), "a Crusher in slot 1: nothing moves");
+        }
     }
 };
 

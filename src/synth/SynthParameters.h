@@ -199,8 +199,6 @@ namespace coolsynth::synth
         std::atomic<float>* masterGainDb = nullptr;
         std::atomic<float>* brightness = nullptr;
         std::atomic<float>* space = nullptr;
-        std::atomic<float>* volumeA = nullptr;
-        std::atomic<float>* volumeB = nullptr;
         std::atomic<float>* volumeFx = nullptr;
         std::atomic<float>* volumeMaster = nullptr;
         std::atomic<float>* masterBoost = nullptr; // dB, D225

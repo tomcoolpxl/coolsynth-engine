@@ -49,7 +49,7 @@ namespace coolsynth::synth::v3
             static const ModuleDescriptor d {
                 "FM2", 1,
                 {{ { "ratio",    "Ratio",    0.25f, 16.0f,  1.0f, Skew::logarithmic, Unit::generic, true },
-                   { "fine",     "Fine",     -100.0f, 100.0f, 0.0f, Skew::linear,    Unit::cents,   true },
+                   { "fine",     "Ratio Fine", -100.0f, 100.0f, 0.0f, Skew::linear,  Unit::cents,   true }, // "Fine" before CoolSynth 0.34.0: the source's own Fine beside it
                    { "index",    "Index",    0.0f,  10.0f,  1.0f, Skew::squared,     Unit::generic, true },
                    { "feedback", "Feedback", 0.0f,  1.0f,   0.0f, Skew::linear,      Unit::percent, true },
                    { "carrier",  "Carrier",  0.25f, 8.0f,   1.0f, Skew::logarithmic, Unit::generic, true },

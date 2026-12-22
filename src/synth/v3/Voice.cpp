@@ -832,16 +832,15 @@ namespace coolsynth::synth::v3
             p.base.step(length);
             p.slot.beginSubBlock();
             SlotOffsets offsets = matrixOffsets.processors[j];
-            // EG int towards the cutoff moves every filter of the layer with a cutoff (0.31.0; a slot without one is not
-            // moved); Velocity's amount stays on P1's first parameter, slot 1's, as before. Slot 1 adds the two in the
-            // order it always did, so a sound with EG int on one filter plays bit for bit.
+            // Env Amount towards the cutoff (0.31.0) and Velocity to Cutoff (CoolSynth 0.34.0, D664) move the cutoff of
+            // every filter of the layer with one (Ladder, SVF, Diode) in any slot; a slot without a cutoff is not moved
+            // (Velocity moved slot 1's first parameter whatever its type before). Every slot adds the two in the order
+            // slot 1 always did, so a sound with a filter in slot 1 plays bit for bit.
             const int type = settings.processors[j].type;
             const bool hasCutoff = type == processorType::ladder || type == processorType::svf || type == processorType::diode;
             const float egCutoff = hasCutoff ? egInt * env2 * cutoffWeight : 0.0f;
-            if (j == 0)
+            if (hasCutoff)
                 offsets.p[0] += egCutoff + settings.velocityToP1 * note.velocity;
-            else if (hasCutoff)
-                offsets.p[0] += egCutoff;
             // Brightness opens or closes every filter of the sound together (D176); a filter's cutoff is its first
             // parameter, ramped per sample.
             if (hasCutoff)
