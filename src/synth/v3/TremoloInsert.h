@@ -10,7 +10,7 @@
 /*
     V3 Tremolo (CoolSynth 0.33.0): the level swung up and down by a wave of its own, on a layer's effects or the master's.
 
-    One wave sets the gain of both sides; the right side reads it Stereo Phase later (0 to 180 degrees), so at 180 the
+    One wave sets the gain of both sides; the right side reads it Phase later (0 to 180 degrees), so at 180 the
     level moves from side to side, an auto-pan. Shape turns the wave from a sine (0) to a square (1): the sine crossfaded
     with a tanh of itself driven ever harder, tanh(k sin) / tanh(k) with k from 1 to 25, so even the full square keeps
     a rounded edge of under a millisecond at 10 Hz. Depth 1 takes the level down to silence at the wave's foot, 0

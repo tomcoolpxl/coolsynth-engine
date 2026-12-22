@@ -182,12 +182,12 @@ namespace coolsynth::synth::v3
                  { "width",  "Width",   0.0f,  1.0f,    1.0f,   Skew::linear,      Unit::percent, true },
                  { "lowcut", "Low Cut", 20.0f, 1000.0f, 200.0f, Skew::logarithmic, Unit::hertz,   true } }}, 5 },
             // CoolSynth 0.33.0: the level swung by a wave of its own, a sine to a square, free or synced as the Delay;
-            // Stereo Phase sets the right side's wave later, 180 degrees an auto-pan.
+            // Phase sets the right side's wave later, 180 degrees an auto-pan.
             { "Tremolo", 1,
               {{ { "rate",     "Rate",         0.05f, 20.0f,  4.0f, Skew::logarithmic, Unit::hertz,   true },
                  { "depth",    "Depth",        0.0f,  1.0f,   0.5f, Skew::linear,      Unit::percent, true },
                  { "shape",    "Shape",        0.0f,  1.0f,   0.0f, Skew::linear,      Unit::percent, true },
-                 { "phase",    "Stereo Phase", 0.0f,  180.0f, 0.0f, Skew::linear,      Unit::degrees, true },
+                 { "phase",    "Phase", 0.0f,  180.0f, 0.0f, Skew::linear,      Unit::degrees, true },
                  { "mix",      "Mix",          0.0f,  1.0f,   1.0f, Skew::linear,      Unit::percent, true },
                  { "sync",     "Sync",         0.0f,  1.0f,   0.0f, Skew::linear,      Unit::choice,  false, "Off|On" },
                  { "division", "Division",     0.0f,  13.0f,  5.0f, Skew::linear,      Unit::choice,  false, divisions } }}, 7 },
