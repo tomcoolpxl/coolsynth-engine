@@ -68,6 +68,10 @@ namespace coolsynth::synth
             int euclidSlot = -1;
             int noteCount = 0;
             std::array<int, maxArpLatchedNotes> notes {};
+            // the step lanes (CoolSynth 0.33.0): the step just played (-1 none yet) and the note each step last played
+            // since the arp started (-1 none; a rest or a dropped step keeps the last)
+            int stepSlot = -1;
+            std::array<int, maxArpSteps> stepNotes = arpStepsAll(-1);
         };
         [[nodiscard]] LiveView liveView(int blockSamples, double sampleRate) const noexcept;
 
@@ -201,6 +205,9 @@ namespace coolsynth::synth
         int noteLength = 1;
         long long clockStep = 0;
         long long lastStep = -1;
+        std::array<int, maxArpSteps> notesByStep = arpStepsAll(-1); // LiveView's stepNotes
+        /** The step lanes' step at clock step k: k mod Steps. */
+        [[nodiscard]] int stepSlotOf(long long k) const noexcept;
         juce::Random rng;
         std::int64_t seedValue = 0x4A2B9;
     };

@@ -33,7 +33,7 @@ namespace coolsynth::synth::v3
     inline constexpr int generatorLatencySamples = 2;
 
     enum class Skew { linear, logarithmic, squared };
-    enum class Unit { generic, hertz, milliseconds, decibels, semitones, cents, percent, choice };
+    enum class Unit { generic, hertz, milliseconds, decibels, semitones, cents, percent, choice, degrees };
 
     struct ParameterDescriptor
     {

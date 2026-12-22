@@ -10,6 +10,7 @@
 
 #include "synth/GlobalFxRack.h"
 #include "GrainInsert.h"
+#include "TremoloInsert.h"
 #include "VintageChorusInsert.h"
 #include "Modulation.h"
 #include "Module.h"
@@ -22,12 +23,13 @@
     voices and its place in the mix. A slot holds one effect at a time, any of the ten the master
     rack has. It runs that effect's own code (a rack of its own with only that stage switched
     on), so an insert sounds exactly as the same effect does in the master section, with the
-    same smoothing when a value moves or the effect is switched. Five more types have code of
+    same smoothing when a value moves or the effect is switched. Six more types have code of
     their own: Grain, the granular effect on a part (GrainInsert.h, decision D82), Room, a small
     room around an instrument (RoomInsert.h, decision D108), Pitch, a pitch shifter with a
     delay (PitchInsert.h, decision D205), Stutter, slices caught and repeated on the beat
-    (StutterInsert.h, decision D220), and Vintage Chorus, a chorus of the Juno's kind that leaves
-    the bass alone (VintageChorusInsert.h, decisions D609, D610, D612).
+    (StutterInsert.h, decision D220), Vintage Chorus, a chorus of the Juno's kind that leaves
+    the bass alone (VintageChorusInsert.h, decisions D609, D610, D612), and Tremolo, the level
+    swung by a wave of its own, free or on the beat (TremoloInsert.h, CoolSynth 0.33.0).
 
     A slot has a type and twelve generic values, named and ranged by the type's descriptor, like a
     generator or processor slot. Values arrive normalised 0..1. A synced delay and the pump take
@@ -63,7 +65,8 @@ namespace coolsynth::synth::v3
         inline constexpr int pitch = 13;
         inline constexpr int stutter = 14;
         inline constexpr int vintageChorus = 15;
-        inline constexpr int count = 16; // new types only at the end: the index is saved in patches
+        inline constexpr int tremolo = 16;
+        inline constexpr int count = 17; // new types only at the end: the index is saved in patches
     }
 
     /** The length of the tail a reverb's Size gives, for the Size knob to show (CoolSynth's D373). */
@@ -178,6 +181,16 @@ namespace coolsynth::synth::v3
                  { "mix",    "Mix",     0.0f,  1.0f,    0.5f,   Skew::linear,      Unit::percent, true },
                  { "width",  "Width",   0.0f,  1.0f,    1.0f,   Skew::linear,      Unit::percent, true },
                  { "lowcut", "Low Cut", 20.0f, 1000.0f, 200.0f, Skew::logarithmic, Unit::hertz,   true } }}, 5 },
+            // CoolSynth 0.33.0: the level swung by a wave of its own, a sine to a square, free or synced as the Delay;
+            // Stereo Phase sets the right side's wave later, 180 degrees an auto-pan.
+            { "Tremolo", 1,
+              {{ { "rate",     "Rate",         0.05f, 20.0f,  4.0f, Skew::logarithmic, Unit::hertz,   true },
+                 { "depth",    "Depth",        0.0f,  1.0f,   0.5f, Skew::linear,      Unit::percent, true },
+                 { "shape",    "Shape",        0.0f,  1.0f,   0.0f, Skew::linear,      Unit::percent, true },
+                 { "phase",    "Stereo Phase", 0.0f,  180.0f, 0.0f, Skew::linear,      Unit::degrees, true },
+                 { "mix",      "Mix",          0.0f,  1.0f,   1.0f, Skew::linear,      Unit::percent, true },
+                 { "sync",     "Sync",         0.0f,  1.0f,   0.0f, Skew::linear,      Unit::choice,  false, "Off|On" },
+                 { "division", "Division",     0.0f,  13.0f,  5.0f, Skew::linear,      Unit::choice,  false, divisions } }}, 7 },
         }};
         return table[static_cast<std::size_t>(std::clamp(typeIndex, 0, insertType::count - 1))];
     }
@@ -284,6 +297,27 @@ namespace coolsynth::synth::v3
         return s;
     }
 
+    /** A Tremolo slot's values in the effect's own terms (CoolSynth 0.33.0): a synced wave's length from its Division. */
+    [[nodiscard]] inline TremoloInsert::Settings tremoloSettings(const InsertSettings& settings, double bpm) noexcept
+    {
+        const auto& d = insertDescriptor(insertType::tremolo);
+        auto units = [&](int index)
+        {
+            return descriptorToUnits(d.params[static_cast<std::size_t>(index)], settings.p[static_cast<std::size_t>(index)]);
+        };
+        TremoloInsert::Settings s;
+        s.rateHz = units(0);
+        s.depth = units(1);
+        s.shape = units(2);
+        s.phaseDegrees = units(3);
+        s.mix = units(4);
+        s.sync = std::lround(units(5)) == 1;
+        const int division = std::clamp(static_cast<int>(std::lround(units(6))), 0, static_cast<int>(coolsynth::synth::delayDivisions.size()) - 1);
+        s.divisionBeats = coolsynth::synth::delayDivisions[static_cast<std::size_t>(division)].beats;
+        s.bpm = bpm;
+        return s;
+    }
+
     /** How long a slot keeps sounding once its input is silent: what the plugin reports to a host as its tail. */
     [[nodiscard]] inline double insertTailSeconds(const InsertSettings& settings, double bpm = 120.0) noexcept
     {
@@ -352,12 +386,13 @@ namespace coolsynth::synth::v3
             pitch.prepare(sampleRate);
             stutter.prepare(sampleRate);
             vintageChorus.prepare(sampleRate);
+            tremolo.prepare(sampleRate);
             dry.setSize(2, std::max(1, maxBlockSize), false, true, true);
             fadeSamples = std::max(1, static_cast<int>(std::lround(typeFadeSeconds * sampleRate)));
             lastType = insertType::off;
             change = Change::none;
             quiet = true;
-            rackUsed = grainUsed = roomUsed = pitchUsed = stutterUsed = vintageChorusUsed = false; // prepared silent
+            rackUsed = grainUsed = roomUsed = pitchUsed = stutterUsed = vintageChorusUsed = tremoloUsed = false; // prepared silent
         }
 
         /** The compressor's input level for the live record (CoolSynth's WP32), through the slot's rack. */
@@ -487,7 +522,9 @@ namespace coolsynth::synth::v3
                 stutter.clear();
             if (vintageChorusUsed)
                 vintageChorus.clear();
-            rackUsed = grainUsed = roomUsed = pitchUsed = stutterUsed = vintageChorusUsed = false;
+            if (tremoloUsed)
+                tremolo.clear();
+            rackUsed = grainUsed = roomUsed = pitchUsed = stutterUsed = vintageChorusUsed = tremoloUsed = false;
             quiet = true;
         }
 
@@ -623,6 +660,22 @@ namespace coolsynth::synth::v3
                 vintageChorusUsed = false;
             }
 
+            // And the Tremolo, on the beat the engine passes in when synced.
+            if (type == insertType::tremolo)
+            {
+                if (lastType != insertType::tremolo)
+                    clear();
+                tremolo.process(stereo, tremoloSettings(settings, context.bpm), context.beatsAtStart, context.beatsPerSample);
+                tremoloUsed = true;
+                lastType = type;
+                return;
+            }
+            if (lastType == insertType::tremolo)
+            {
+                tremolo.clear();
+                tremoloUsed = false;
+            }
+
             coolsynth::synth::DriveParametersV2 drive;
             coolsynth::synth::PhaserParametersV2 phaser;
             coolsynth::synth::ChorusParametersV2 chorus;
@@ -732,6 +785,7 @@ namespace coolsynth::synth::v3
         PitchInsert pitch;
         StutterInsert stutter;
         VintageChorusInsert vintageChorus;
+        TremoloInsert tremolo;
         int lastType = insertType::off;
         Change change = Change::none;
         static constexpr float quietLevel = 1.0e-6f; // -120 dB
@@ -740,6 +794,6 @@ namespace coolsynth::synth::v3
         int fadeSamples = 480, fadeDone = 0;
         InsertSettings heldSettings {};     // what the type playing was last given: it fades out with these
         juce::AudioBuffer<float> dry;       // the block as it came in, during a change
-        bool rackUsed = false, grainUsed = false, roomUsed = false, pitchUsed = false, stutterUsed = false, vintageChorusUsed = false; // played since its last clear (D160)
+        bool rackUsed = false, grainUsed = false, roomUsed = false, pitchUsed = false, stutterUsed = false, vintageChorusUsed = false, tremoloUsed = false; // played since its last clear (D160)
     };
 }

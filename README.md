@@ -59,7 +59,8 @@ ctest --test-dir coolsynth-engine/build -C Debug --output-on-failure
   - Since CoolSynth's WP32, at its end: every stage's peak held until the panel takes the record (the voices' stages
     before the Amp, the buses after each effect, the layer faders, the effects bus, the compressors' input), the scope
     (`ScopeRing` in `LiveTrace.h`: two cycles of the newest voice or a bus, period-locked, 192 min/max columns, the stage
-    asked through `LiveTap::askScope`), and each layer's arp as it plays (D504). 7192 bytes a record.
+    asked through `LiveTap::askScope`), and each layer's arp as it plays (D504); since CoolSynth 0.33.0 each layer's arp step lanes, the step playing and the
+    note each step last played. 7232 bytes a record.
 - A slot's switch (`on` in `GeneratorSettings`, `ProcessorSettings`, `InsertSettings`): off, the slot plays as the
   Off type through its type crossfade, so a source is silent and a filter or effect is passed by, without a click.
 - The arpeggiator takes each key's sample in its block: no step plays a key before it, and on its own clock the

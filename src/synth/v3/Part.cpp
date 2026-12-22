@@ -781,6 +781,18 @@ namespace coolsynth::synth::v3
             into.notes[static_cast<std::size_t>(i)] = static_cast<std::int8_t>(std::clamp(view.notes[static_cast<std::size_t>(i)], 0, 127));
     }
 
+    void Part::fillLiveArpSteps(LiveArpSteps& into, const PartSettings& settings) const noexcept
+    {
+        into.slot = -1;
+        into.notes.fill(-1);
+        if (! settings.arp.enabled)
+            return;
+        const auto view = arpeggiator.liveView(0, hostRate);
+        into.slot = view.stepSlot;
+        for (std::size_t i = 0; i < into.notes.size(); ++i)
+            into.notes[i] = static_cast<std::int8_t>(std::clamp(view.stepNotes[i], -1, 127));
+    }
+
     void Part::updateGlobals(const PartSettings& settings) noexcept
     {
         globals.bendSemitones = bendNormalised * std::clamp(settings.bendRangeSemitones, 0.0f, 48.0f) + settings.tuneSemitones;

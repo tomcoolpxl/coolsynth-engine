@@ -116,6 +116,7 @@ namespace coolsynth::synth
         melodicStepIndex = 0;
         clockStep = 0;
         lastStep = -1;
+        notesByStep = arpStepsAll(-1);
         updateEuclideanCycle();
         previousHostIsPlaying = false;
         quietAfterHostStop = false;
@@ -180,6 +181,7 @@ namespace coolsynth::synth
             // The loops start at their first step with the key (CoolSynth 0.23.0): their count ran on through the
             // silence before, so a phrase began wherever the count had got to.
             clockStep = 0;
+            notesByStep = arpStepsAll(-1);
         }
 
         if (currentParameters.latch && heldNoteCount == 0)
@@ -259,6 +261,7 @@ namespace coolsynth::synth
             resetPatternWalkState();
             melodicStepIndex = 0;
             clockStep = 0;
+            notesByStep = arpStepsAll(-1);
         }
 
         previousEnabled = nowEnabled;
@@ -361,7 +364,9 @@ namespace coolsynth::synth
             // The clock's step k: from the song's start while a host plays, else from the key that started the arp.
             const long long k = hostSync ? hostStepIndex++ : clockStep++;
             lastStep = k;
-            const bool triggers = triggersAt(k);
+            // the step lanes (CoolSynth 0.33.0): a step sounds only where the trigger loop and its mark both allow it
+            const int slot = stepSlotOf(k);
+            const bool triggers = triggersAt(k) && currentParameters.stepOn[static_cast<size_t>(slot)];
             const bool moves = movesAt(k);
 
             if (triggers)
@@ -410,10 +415,21 @@ namespace coolsynth::synth
                     }
                 }
 
+                // The step's velocity scales the keys' (never to 0, a note-off's), its length the gate (CoolSynth 0.33.0).
+                const float stepVelocity = juce::jlimit(1.0f / 127.0f, 1.0f, currentParameters.stepVelocity[static_cast<size_t>(slot)]);
+                if (stepVelocity < 1.0f)
+                    for (int n = 0; n < noteCount; ++n)
+                        stepVelocities[static_cast<size_t>(n)] = juce::jmax(1.0f / 127.0f, stepVelocities[static_cast<size_t>(n)] * stepVelocity);
+                const float stepLength = juce::jlimit(0.01f, 1.0f, currentParameters.stepLength[static_cast<size_t>(slot)]);
+                const int stepGateSamples = stepLength >= 1.0f ? gateLengthSamples
+                                                               : juce::jmax(1, static_cast<int>(stepLengthSamples * gateFraction * stepLength));
                 // The note is read, then Chance is drawn: a step Chance drops still lets the note loop move on.
                 if (noteCount > 0 && (chance >= 1.0f || rng.nextFloat() < chance))
-                    emitStepNotes(stepNotes, stepVelocities, noteCount, juce::jmax(eventOffset, keyOffset), gateLengthSamples,
+                {
+                    emitStepNotes(stepNotes, stepVelocities, noteCount, juce::jmax(eventOffset, keyOffset), stepGateSamples,
                                   outEvents, outEventCount, blockSamples, maxEvents);
+                    notesByStep[static_cast<size_t>(slot)] = stepNotes[0];
+                }
             }
 
             // Then the note loop: play the current note, then move on.
@@ -694,6 +710,9 @@ namespace coolsynth::synth
     {
         LiveView view;
         view.steps = melodicStepIndex;
+        view.stepNotes = notesByStep;
+        if (lastStep >= 0)
+            view.stepSlot = stepSlotOf(lastStep);
 
         // The notes as played: the latched line while latch holds one, else the keys held.
         const bool latched = currentParameters.latch && latchedNoteCount > 0;
@@ -738,6 +757,11 @@ namespace coolsynth::synth
                 view.euclidSlot = loopIndex(lastStep, currentParameters.offset, triggerLength);
         }
         return view;
+    }
+
+    int Arpeggiator::stepSlotOf(long long k) const noexcept
+    {
+        return loopIndex(k, 0, juce::jlimit(1, maxArpSteps, currentParameters.steps));
     }
 
     void Arpeggiator::resetPatternWalkState() noexcept

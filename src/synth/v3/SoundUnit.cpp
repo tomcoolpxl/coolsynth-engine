@@ -1060,7 +1060,10 @@ namespace coolsynth::synth::v3
             // The meters as held (WP32) and the arps as they play (D504).
             live->meters = heldMeters;
             for (std::size_t p = 0; p < held; ++p)
+            {
                 parts[p]->fillLiveArp(live->arps[p], n, rendered[p] ? resolved[p] : settings.parts[p]);
+                parts[p]->fillLiveArpSteps(live->arpSteps[p], rendered[p] ? resolved[p] : settings.parts[p]);
+            }
             // What the scope syncs to and shows: a voice stage its layer's newest voice; a bus the newest voice's Amp
             // pitch in the layer in view (an insert's own layer), else the other's.
             const auto newestIn = [&](int layer, int stage, int& note) -> float

@@ -17,6 +17,17 @@ namespace coolsynth::synth
 {
     inline constexpr int maxEngineEventsPerBlock = 1024;
 
+    /** The arp's step lanes (CoolSynth 0.33.0): up to 16 steps, each on or off, with a velocity and a length. */
+    inline constexpr int maxArpSteps = 16;
+    template <typename T>
+    [[nodiscard]] inline constexpr std::array<T, maxArpSteps> arpStepsAll(T value) noexcept
+    {
+        std::array<T, maxArpSteps> a {};
+        for (auto& x : a)
+            x = value;
+        return a;
+    }
+
     struct ArpParametersV2
     {
         bool enabled = false;
@@ -39,6 +50,14 @@ namespace coolsynth::synth
         int noteSteps = 8;       // the note loop's Length
         int offset = 0;          // -8 to +8 steps
         bool latch = false;      // Hold
+        // The step lanes (CoolSynth 0.33.0, Bitwig's Arpeggiator's kind): the clock's step k is the lanes' step k mod
+        // Steps. An off step is a rest (the walk still moves on, as when Chance drops a step); with Euclid on a step
+        // sounds only where the trigger loop and its mark both allow it. A step's velocity scales the key's; its length
+        // scales the gate (Gate 100 % plays the lengths as drawn). All on at full velocity and length: as before.
+        int steps = maxArpSteps;
+        std::array<bool, maxArpSteps> stepOn = arpStepsAll(true);
+        std::array<float, maxArpSteps> stepVelocity = arpStepsAll(1.0f);
+        std::array<float, maxArpSteps> stepLength = arpStepsAll(1.0f);
 
         bool operator==(const ArpParametersV2&) const = default;
     };
@@ -168,6 +187,9 @@ namespace coolsynth::synth
         std::atomic<float>* notePulses = nullptr;
         std::atomic<float>* noteSteps = nullptr;
         std::atomic<float>* latch = nullptr;
+        // the step lanes (CoolSynth 0.33.0)
+        std::atomic<float>* steps = nullptr;
+        std::array<std::atomic<float>*, maxArpSteps> stepOn {}, stepVelocity {}, stepLength {};
     };
 
     /** Raw values of the parameters outside a part, resolved by ID once. */

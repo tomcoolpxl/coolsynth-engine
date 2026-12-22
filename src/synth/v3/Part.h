@@ -222,6 +222,8 @@ namespace coolsynth::synth::v3
         [[nodiscard]] float newestHz(int stage, const PartSettings& settings) const noexcept;
         /** The arp as it plays (D504), after a render of `n` samples. */
         void fillLiveArp(LiveArp& into, int n, const PartSettings& settings) const noexcept;
+        /** CoolSynth 0.33.0: the arp's step lanes as they play. */
+        void fillLiveArpSteps(LiveArpSteps& into, const PartSettings& settings) const noexcept;
 
         /** True once after an All Sound Off, so the engine clears its effect tails too. */
         [[nodiscard]] bool consumeSoundOff() noexcept
