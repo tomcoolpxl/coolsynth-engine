@@ -159,6 +159,9 @@ namespace coolsynth::synth::v3
         std::array<float, 2> followers {};
         // CoolSynth 0.33.0: each layer's arp step lanes, appended so every field above keeps its place
         std::array<LiveArpSteps, 2> arpSteps {};
+        // CoolSynth 0.35.0: per layer, where each generator slot's sample plays in the newest sounding voice, 0 to 1 of
+        // its recording, -1 none (Part::fillLiveSamplePlaces); appended so every field above keeps its place
+        std::array<std::array<float, 3>, 2> samplePlaces {};
     };
 
     static_assert(std::is_trivially_copyable_v<LiveFrame>, "the record is copied word by word");
@@ -170,7 +173,7 @@ namespace coolsynth::synth::v3
     // CoolSynth 0.31.0: each layer's envelope peaks (16 bytes) in LiveLayer, beside the envelopes they belong to; the
     // record is read in this process only, so the blocks after them moved by 32.
     static_assert(sizeof(LiveArpSteps) == 20, "the step lanes' block, as the docs give it");
-    static_assert(sizeof(LiveFrame) == 7232, "the record's size, as the docs give it (0.27.0's two followers after 7152, 0.31.0's peaks, 0.33.0's step lanes)");
+    static_assert(sizeof(LiveFrame) == 7256, "the record's size, as the docs give it (0.27.0's two followers after 7152, 0.31.0's peaks, 0.33.0's step lanes, 0.35.0's sample places)");
     // Every field before WP32 where it was (6388 bytes since 0.31.0's peaks, 6356 before), the new blocks after it.
     static_assert(offsetof(LiveFrame, layers) == 0 && offsetof(LiveFrame, master) == 2 * sizeof(LiveLayer)
                       && offsetof(LiveFrame, peakLeft) == 2 * sizeof(LiveLayer) + 288 && offsetof(LiveFrame, peakRight) == offsetof(LiveFrame, peakLeft) + 4

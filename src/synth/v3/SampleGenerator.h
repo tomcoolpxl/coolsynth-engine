@@ -275,6 +275,20 @@ namespace coolsynth::synth::v3
         [[nodiscard]] double positionForTesting() const noexcept { return position; }
         [[nodiscard]] const SampleZone* zoneForTesting() const noexcept { return zone; }
 
+        /** CoolSynth 0.35.0 (the sample's big screen, D667): where the note plays now, 0 to 1 of the recording as it is
+            stored (a generated sample's frames with Reverse undone, a recording's zone's frames); -1 while silent. */
+        [[nodiscard]] float playedPlace() const noexcept
+        {
+            if (finished || startPending)
+                return -1.0f;
+            if (zone != nullptr)
+                return zone->frames > 0 ? static_cast<float>(std::clamp(position / static_cast<double>(zone->frames), 0.0, 1.0)) : -1.0f;
+            constexpr double frames = SampleBank::length;
+            double p = generatedBackwards ? frames - position : position;
+            p -= frames * std::floor(p / frames);
+            return static_cast<float>(p / frames);
+        }
+
         void process(float* left, float* right, int numSamples, const SlotParams& params) noexcept
         {
             blockSamples = numSamples; // emit()'s combine amount ramps across this block
@@ -513,7 +527,10 @@ namespace coolsynth::synth::v3
                 emit(left, right, s, value * panRamp.leftAt(s), value * panRamp.rightAt(s), value, params);
             }
             if (! capturing)
+            {
                 lastGenerated = which;
+                generatedBackwards = reversed; // 0.35.0: playedPlace's direction
+            }
         }
 
         /** End's place (0.28.0) in the `frames` the note plays, in the direction it plays: never past the sample's end,
@@ -927,6 +944,7 @@ namespace coolsynth::synth::v3
         static constexpr int noSource = -1000, instrumentSource = -1, userSource = -2;
         int sourcePlaying = noSource;
         int lastGenerated = 0; // the generated sample the last block played
+        bool generatedBackwards = false; // the last block played a generated sample reversed (0.35.0, playedPlace)
         int blockSamples = 1;  // the block process() is rendering, for emit()'s combine amount ramp
         // A generated sample's loop points while its play position is in their crossfade, and a jump into the loop.
         struct LoopHeld

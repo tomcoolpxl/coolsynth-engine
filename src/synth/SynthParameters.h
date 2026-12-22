@@ -58,6 +58,11 @@ namespace coolsynth::synth
         std::array<bool, maxArpSteps> stepOn = arpStepsAll(true);
         std::array<float, maxArpSteps> stepVelocity = arpStepsAll(1.0f);
         std::array<float, maxArpSteps> stepLength = arpStepsAll(1.0f);
+        // A step's own note (CoolSynth 0.35.0, D672): -1 follows the order; else the held note it plays, 0 the lowest
+        // (past the notes held it counts round them again, in the same octave), with its octave shift (-2 to +2). The
+        // order walks on underneath. None set: as before.
+        std::array<std::int8_t, maxArpSteps> stepNote = arpStepsAll<std::int8_t>(-1);
+        std::array<std::int8_t, maxArpSteps> stepOctave = arpStepsAll<std::int8_t>(0);
 
         bool operator==(const ArpParametersV2&) const = default;
     };

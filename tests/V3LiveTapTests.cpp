@@ -638,7 +638,10 @@ public:
                 expectWithinAbsoluteError(frame->layers[0].inserts[0][2], std::min(1.0f, 0.3f * factor), 1.0e-6f, at + "the delay's Mix");
                 expectWithinAbsoluteError(frame->master[0][2], std::min(1.0f, 0.4f * factor), 1.0e-6f, at + "the reverb's Mix");
                 expectWithinAbsoluteError(frame->master[1][3], std::min(1.0f, 0.6f * factor), 1.0e-6f, at + "the room's Mix");
-                expect(frame->layers[0].inserts[1] == settings.inserts[0][1].p, at + "a drive is as set");
+                const auto& shown = frame->layers[0].inserts[1];
+                const auto& set = settings.inserts[0][1].p;
+                expect(std::equal(shown.begin(), shown.begin() + static_cast<std::ptrdiff_t>(std::min(shown.size(), set.size())), set.begin()),
+                       at + "a drive is as set");
                 expect(frame->master[0][0] == settings.master[0].p[0], at + "the reverb's other values as set");
             }
         }
@@ -1411,7 +1414,7 @@ public:
         {
             // CoolSynth 0.31.0: each layer's envelope peaks (16 bytes) beside its envelopes move the blocks after them by 32
             expectEquals(static_cast<int>(offsetof(LiveFrame, meters)), 6388, "the meters after the old record and the peaks");
-            expectEquals(static_cast<int>(sizeof(LiveFrame)), 7232, "7232 bytes (0.27.0's two followers appended, 0.31.0's peaks, 0.33.0's step lanes)");
+            expectEquals(static_cast<int>(sizeof(LiveFrame)), 7256, "7256 bytes (0.27.0's two followers appended, 0.31.0's peaks, 0.33.0's step lanes, 0.35.0's sample places)");
             expectEquals(static_cast<int>(offsetof(LiveFrame, followers)), 7184, "the followers after the old record");
             // the seqlock with the larger record: a writer publishing records whose words all hold one number, a
             // reader that must never see two numbers in one record

@@ -9,6 +9,7 @@
 #include <juce_audio_basics/juce_audio_basics.h>
 
 #include "synth/GlobalFxRack.h"
+#include "EqInsert.h"
 #include "GrainInsert.h"
 #include "TremoloInsert.h"
 #include "VintageChorusInsert.h"
@@ -121,10 +122,28 @@ namespace coolsynth::synth::v3
             { "Compressor", 1,
               {{ { "amount", "Amount", 0.0f, 1.0f, 0.3f, Skew::linear, Unit::percent, true },
                  { "mix",    "Mix",    0.0f, 1.0f, 1.0f, Skew::linear, Unit::percent, true } }}, 2 },
+            // CoolSynth 0.35.0 (EqInsert.h): four bands, each Freq, Gain and Width (Q) in P1 to P12, so the effect routes
+            // reach them; the bands' types and Output after them. The defaults the drawing's: a low shelf at 100 Hz, bells
+            // at 1.2 and 2.4 kHz, a high shelf at 8 kHz, all at 0 dB. An older sound's Low, Tilt and High are converted
+            // on load (eqFromOld).
             { "EQ", 1,
-              {{ { "low",  "Low",  -12.0f, 12.0f, 0.0f, Skew::linear, Unit::decibels, true },
-                 { "tilt", "Tilt", -6.0f,  6.0f,  0.0f, Skew::linear, Unit::decibels, true },
-                 { "high", "High", -12.0f, 12.0f, 0.0f, Skew::linear, Unit::decibels, true } }}, 3 },
+              {{ { "freq1",  "Band 1 Freq",  20.0f,  20000.0f, 100.0f,   Skew::logarithmic, Unit::hertz,    true },
+                 { "gain1",  "Band 1 Gain",  -18.0f, 18.0f,    0.0f,     Skew::linear,      Unit::decibels, true },
+                 { "q1",     "Band 1 Width", 0.1f,   18.0f,    EqInsert::shelfQ, Skew::logarithmic, Unit::generic, true },
+                 { "freq2",  "Band 2 Freq",  20.0f,  20000.0f, 1200.0f,  Skew::logarithmic, Unit::hertz,    true },
+                 { "gain2",  "Band 2 Gain",  -18.0f, 18.0f,    0.0f,     Skew::linear,      Unit::decibels, true },
+                 { "q2",     "Band 2 Width", 0.1f,   18.0f,    1.4f,     Skew::logarithmic, Unit::generic,  true },
+                 { "freq3",  "Band 3 Freq",  20.0f,  20000.0f, 2400.0f,  Skew::logarithmic, Unit::hertz,    true },
+                 { "gain3",  "Band 3 Gain",  -18.0f, 18.0f,    0.0f,     Skew::linear,      Unit::decibels, true },
+                 { "q3",     "Band 3 Width", 0.1f,   18.0f,    2.0f,     Skew::logarithmic, Unit::generic,  true },
+                 { "freq4",  "Band 4 Freq",  20.0f,  20000.0f, 8000.0f,  Skew::logarithmic, Unit::hertz,    true },
+                 { "gain4",  "Band 4 Gain",  -18.0f, 18.0f,    0.0f,     Skew::linear,      Unit::decibels, true },
+                 { "q4",     "Band 4 Width", 0.1f,   18.0f,    EqInsert::shelfQ, Skew::logarithmic, Unit::generic, true },
+                 { "type1",  "Band 1 Type",  0.0f,   5.0f,     1.0f,     Skew::linear,      Unit::choice,   false, EqInsert::typeNames },
+                 { "type2",  "Band 2 Type",  0.0f,   5.0f,     2.0f,     Skew::linear,      Unit::choice,   false, EqInsert::typeNames },
+                 { "type3",  "Band 3 Type",  0.0f,   5.0f,     2.0f,     Skew::linear,      Unit::choice,   false, EqInsert::typeNames },
+                 { "type4",  "Band 4 Type",  0.0f,   5.0f,     4.0f,     Skew::linear,      Unit::choice,   false, EqInsert::typeNames },
+                 { "output", "Output",       -18.0f, 18.0f,    0.0f,     Skew::linear,      Unit::decibels, true } }}, 17 },
             { "Pump", 1,
               {{ { "depth",    "Depth",    0.0f,  1.0f,  0.6f, Skew::linear, Unit::percent, true },
                  { "division", "Division", 0.0f,  13.0f, 8.0f, Skew::linear, Unit::choice,  false, divisions },
@@ -201,7 +220,7 @@ namespace coolsynth::synth::v3
     struct InsertSettings
     {
         int type = insertType::off;
-        std::array<float, maxSlotParameters> p {};
+        std::array<float, maxEffectParameters> p {}; // 0.35.0: seventeen, the EQ's (EqInsert.h)
         // Switched off (CoolSynth's WP10, D390, D415): bypassed, its settings kept; the engine plays it as Off, through the
         // slot's type fade, so off and on never click (its tail goes with it, as at a type change).
         bool on = true;
@@ -232,6 +251,67 @@ namespace coolsynth::synth::v3
             return s;
         }
     };
+
+    /** The EQ's places among a slot's values (CoolSynth 0.35.0): band k's (0 to 3) Freq, Gain and Width, its Type, Output. */
+    namespace eqParameter
+    {
+        [[nodiscard]] constexpr int freq(int band) noexcept { return 3 * band; }
+        [[nodiscard]] constexpr int gain(int band) noexcept { return 3 * band + 1; }
+        [[nodiscard]] constexpr int width(int band) noexcept { return 3 * band + 2; }
+        [[nodiscard]] constexpr int type(int band) noexcept { return 12 + band; }
+        inline constexpr int output = 16;
+    }
+
+    /** An EQ slot's values in the effect's own terms (0.35.0). */
+    [[nodiscard]] inline EqInsert::Settings eqSettings(const InsertSettings& settings) noexcept
+    {
+        const auto& d = insertDescriptor(insertType::eq);
+        auto units = [&](int index)
+        {
+            return descriptorToUnits(d.params[static_cast<std::size_t>(index)], settings.p[static_cast<std::size_t>(index)]);
+        };
+        EqInsert::Settings s;
+        for (int k = 0; k < EqInsert::bandCount; ++k)
+        {
+            auto& b = s.bands[static_cast<std::size_t>(k)];
+            b.type = std::clamp(static_cast<int>(std::lround(units(eqParameter::type(k)))), 0, EqInsert::typeCount - 1);
+            b.hz = units(eqParameter::freq(k));
+            b.gainDb = units(eqParameter::gain(k));
+            b.q = units(eqParameter::width(k));
+        }
+        s.outputDb = units(eqParameter::output);
+        return s;
+    }
+
+    /** An EQ slot set to these bands and Output (their units), normalised. */
+    [[nodiscard]] inline InsertSettings eqSlotOf(const EqInsert::Settings& s) noexcept
+    {
+        const auto& d = insertDescriptor(insertType::eq);
+        InsertSettings out;
+        out.type = insertType::eq;
+        const auto set = [&](int index, float units)
+        {
+            out.p[static_cast<std::size_t>(index)] = unitsToNormalised(d.params[static_cast<std::size_t>(index)], units);
+        };
+        for (int k = 0; k < EqInsert::bandCount; ++k)
+        {
+            const auto& b = s.bands[static_cast<std::size_t>(k)];
+            set(eqParameter::type(k), static_cast<float>(b.type));
+            set(eqParameter::freq(k), b.hz);
+            set(eqParameter::gain(k), b.gainDb);
+            set(eqParameter::width(k), b.q);
+        }
+        set(eqParameter::output, s.outputDb);
+        return out;
+    }
+
+    /** CoolSynth 0.35.0: the values of an EQ slot saved before the four bands (Low, Tilt and High, normalised in their
+        old ranges: +-12, +-6, +-12 dB) as the four bands that play the same (EqInsert::oldEqAsBands), normalised. */
+    [[nodiscard]] inline std::array<float, maxEffectParameters> eqFromOld(float lowNormalised, float tiltNormalised, float highNormalised) noexcept
+    {
+        const auto old = [](float n, float most) { return -most + 2.0f * most * std::clamp(n, 0.0f, 1.0f); };
+        return eqSlotOf(EqInsert::oldEqAsBands(old(lowNormalised, 12.0f), old(tiltNormalised, 6.0f), old(highNormalised, 12.0f))).p;
+    }
 
     /** A Pitch slot's values in the effect's own terms; a synced delay takes its time from the tempo. */
     [[nodiscard]] inline PitchInsert::Settings pitchSettings(const InsertSettings& settings, double bpm) noexcept
@@ -387,6 +467,8 @@ namespace coolsynth::synth::v3
             stutter.prepare(sampleRate);
             vintageChorus.prepare(sampleRate);
             tremolo.prepare(sampleRate);
+            eq.prepare(sampleRate);
+            eqUsed = false;
             dry.setSize(2, std::max(1, maxBlockSize), false, true, true);
             fadeSamples = std::max(1, static_cast<int>(std::lround(typeFadeSeconds * sampleRate)));
             lastType = insertType::off;
@@ -524,6 +606,9 @@ namespace coolsynth::synth::v3
                 vintageChorus.clear();
             if (tremoloUsed)
                 tremolo.clear();
+            if (eqUsed)
+                eq.clear();
+            eqUsed = false;
             rackUsed = grainUsed = roomUsed = pitchUsed = stutterUsed = vintageChorusUsed = tremoloUsed = false;
             quiet = true;
         }
@@ -660,6 +745,22 @@ namespace coolsynth::synth::v3
                 vintageChorusUsed = false;
             }
 
+            // And the four-band EQ (CoolSynth 0.35.0, EqInsert.h).
+            if (type == insertType::eq)
+            {
+                if (lastType != insertType::eq)
+                    clear();
+                eq.process(stereo, eqSettings(settings));
+                eqUsed = true;
+                lastType = type;
+                return;
+            }
+            if (lastType == insertType::eq)
+            {
+                eq.clear();
+                eqUsed = false;
+            }
+
             // And the Tremolo, on the beat the engine passes in when synced.
             if (type == insertType::tremolo)
             {
@@ -746,12 +847,6 @@ namespace coolsynth::synth::v3
                     compressor.amount = units(0);
                     compressor.mix = units(1);
                     break;
-                case insertType::eq:
-                    extra.eq.enabled = true;
-                    extra.eq.lowDb = units(0);
-                    extra.eq.tiltDb = units(1);
-                    extra.eq.highDb = units(2);
-                    break;
                 case insertType::pump:
                 {
                     extra.pump.enabled = true;
@@ -786,6 +881,8 @@ namespace coolsynth::synth::v3
         StutterInsert stutter;
         VintageChorusInsert vintageChorus;
         TremoloInsert tremolo;
+        EqInsert eq;          // 0.35.0
+        bool eqUsed = false;  // played since its last clear
         int lastType = insertType::off;
         Change change = Change::none;
         static constexpr float quietLevel = 1.0e-6f; // -120 dB

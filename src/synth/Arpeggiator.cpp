@@ -415,6 +415,24 @@ namespace coolsynth::synth
                     }
                 }
 
+                // A step's own note (CoolSynth 0.35.0, D672) plays in place of the order's, alone; the order's note stays
+                // the step lanes' record, so the lane can show it under the edit.
+                const int orderNote = noteCount > 0 ? stepNotes[0] : -1;
+                if (const int own = currentParameters.stepNote[static_cast<size_t>(slot)]; own >= 0)
+                {
+                    float velocity = 0.0f;
+                    int ownOffset = 0;
+                    const int note = ownStepNote(own, currentParameters.stepOctave[static_cast<size_t>(slot)], velocity, ownOffset);
+                    noteCount = 0;
+                    if (note >= 0)
+                    {
+                        stepNotes[0] = note;
+                        stepVelocities[0] = velocity;
+                        noteCount = 1;
+                        keyOffset = ownOffset;
+                    }
+                }
+
                 // The step's velocity scales the keys' (never to 0, a note-off's), its length the gate (CoolSynth 0.33.0).
                 const float stepVelocity = juce::jlimit(1.0f / 127.0f, 1.0f, currentParameters.stepVelocity[static_cast<size_t>(slot)]);
                 if (stepVelocity < 1.0f)
@@ -428,7 +446,7 @@ namespace coolsynth::synth
                 {
                     emitStepNotes(stepNotes, stepVelocities, noteCount, juce::jmax(eventOffset, keyOffset), stepGateSamples,
                                   outEvents, outEventCount, blockSamples, maxEvents);
-                    notesByStep[static_cast<size_t>(slot)] = stepNotes[0];
+                    notesByStep[static_cast<size_t>(slot)] = orderNote; // the order's: stepNotes[0] on a step left to the order
                 }
             }
 
@@ -646,7 +664,22 @@ namespace coolsynth::synth
         waitingHitCount = writeIndex;
     }
 
-    int Arpeggiator::buildOrderedWorkingSet(std::array<HeldEntry, maxArpLatchedNotes>& ordered) const noexcept
+    int Arpeggiator::ownStepNote(int index, int octave, float& outVelocity, int& outKeyOffset) const noexcept
+    {
+        std::array<HeldEntry, maxArpLatchedNotes> ordered {};
+        const int n = buildOrderedWorkingSet(ordered, true);
+        if (n <= 0 || index < 0)
+            return -1;
+        const auto& entry = ordered[static_cast<size_t>(index % n)];
+        const int note = entry.noteNumber + 12 * juce::jlimit(-2, 2, octave);
+        if (note < 0 || note > 127)
+            return -1;
+        outVelocity = entry.velocity;
+        outKeyOffset = entry.blockOffset;
+        return note;
+    }
+
+    int Arpeggiator::buildOrderedWorkingSet(std::array<HeldEntry, maxArpLatchedNotes>& ordered, bool lowToHigh) const noexcept
     {
         const HeldEntry* workingSet = nullptr;
         int workingSetSize = 0;
@@ -676,7 +709,7 @@ namespace coolsynth::synth
                       return a.order < b.order;
                   });
 
-        if (! usesPlayOrder(currentParameters.pattern))
+        if (lowToHigh || ! usesPlayOrder(currentParameters.pattern))
         {
             // The other patterns play each note once, with its last press's velocity: of a long latched line the 16
             // pressed last, which is what the step arrays and a chord hold.
@@ -739,7 +772,9 @@ namespace coolsynth::synth
                 case Pattern::chord:      view.cycle = octaves; break;
                 case Pattern::random:     view.cycle = 1; break;
                 case Pattern::randomWalk: view.cycle = juce::jmax(1, total - 1); break;
-                default:                  view.cycle = total; break;
+                default:                  view.cycle = coolsynth::parameters::isArpOrder0350(currentParameters.pattern)
+                                                           ? coolsynth::parameters::arpOrderCycle(currentParameters.pattern, total) : total;
+                                          break;
             }
 
         // The trigger loop's slot of the step just played (the note loop is not shown).
@@ -1016,6 +1051,21 @@ namespace coolsynth::synth
             }
             case coolsynth::parameters::ArpPatternChoice::chord:
                 return -1;
+            case coolsynth::parameters::ArpPatternChoice::downUp:
+            case coolsynth::parameters::ArpPatternChoice::upThenDown:
+            case coolsynth::parameters::ArpPatternChoice::downThenUp:
+            case coolsynth::parameters::ArpPatternChoice::thumbUp:
+            case coolsynth::parameters::ArpPatternChoice::thumbDown:
+            case coolsynth::parameters::ArpPatternChoice::pinkyUp:
+            case coolsynth::parameters::ArpPatternChoice::pinkyDown:
+            case coolsynth::parameters::ArpPatternChoice::divergeUp:
+            {
+                // CoolSynth 0.35.0 (D672): over the whole sweep, as Converge and Diverge
+                const int sweepIndex = coolsynth::parameters::arpOrderIndex(pattern, melodicStepIndex, totalSweepLength);
+                octaveShift = sweepIndex / notesPerOctaveSweep;
+                linearIndex = sweepIndex % notesPerOctaveSweep;
+                break;
+            }
         }
 
         const auto& entry = ordered[static_cast<size_t>(juce::jlimit(0, notesPerOctaveSweep - 1, linearIndex))];

@@ -28,6 +28,11 @@ namespace coolsynth::synth::v3
         numbers: see firstSlotParameters in ModMatrix.h. */
     inline constexpr int maxSlotParameters = 12;
 
+    /** CoolSynth 0.35.0: an effect slot (a layer's insert or a master effect) holds five more, for the four-band EQ's
+        band types and Output (EqInsert.h). Sources and filters keep twelve; the matrix and the effect routes reach the
+        first twelve only (ModMatrix.h, EffectRoutes.h), so no saved destination moves. */
+    inline constexpr int maxEffectParameters = 17;
+
     /** Every generator's output runs this many samples late, so layered generators stay aligned;
         the voice holds its envelopes for as long at a note's start so the onset meets the sound. */
     inline constexpr int generatorLatencySamples = 2;
@@ -55,7 +60,7 @@ namespace coolsynth::synth::v3
     {
         const char* name = "";
         int cost = 0;            // cost class, summed per voice to cap polyphony
-        std::array<ParameterDescriptor, maxSlotParameters> params {};
+        std::array<ParameterDescriptor, maxEffectParameters> params {}; // a source's or filter's at most maxSlotParameters
         int usedParams = 0;
     };
 
@@ -446,6 +451,19 @@ namespace coolsynth::synth::v3
                     return module.holdsRelease();
                 else
                     return false;
+            }, instances[active].module);
+        }
+
+        /** CoolSynth 0.35.0: where a sample plays now, 0 to 1 of its recording (SampleGenerator::playedPlace); -1 for
+            every other type and while silent. */
+        [[nodiscard]] float playedPlace() const noexcept
+        {
+            return std::visit([](const auto& module)
+            {
+                if constexpr (requires { module.playedPlace(); })
+                    return module.playedPlace();
+                else
+                    return -1.0f;
             }, instances[active].module);
         }
 

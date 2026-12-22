@@ -224,6 +224,9 @@ namespace coolsynth::synth::v3
         void fillLiveArp(LiveArp& into, int n, const PartSettings& settings) const noexcept;
         /** CoolSynth 0.33.0: the arp's step lanes as they play. */
         void fillLiveArpSteps(LiveArpSteps& into, const PartSettings& settings) const noexcept;
+        /** CoolSynth 0.35.0: where each generator slot's sample plays in the newest sounding voice, 0 to 1 of its
+            recording; -1 for a slot that plays none, and all -1 while no voice sounds. */
+        void fillLiveSamplePlaces(std::array<float, 3>& into) const noexcept;
 
         /** True once after an All Sound Off, so the engine clears its effect tails too. */
         [[nodiscard]] bool consumeSoundOff() noexcept

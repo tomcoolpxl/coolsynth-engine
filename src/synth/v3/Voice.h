@@ -458,6 +458,8 @@ namespace coolsynth::synth::v3
         /** The live tap (LiveTap.h): this voice's sources, its slots as given in its last sub-block (kept while
             VoiceGlobals::live is on), its own offsets, its envelopes and its LFOs. */
         void fillLive(LiveLayer& into) const noexcept;
+        /** CoolSynth 0.35.0: where generator slot `slot`'s sample plays now, 0 to 1 of its recording; -1 none. */
+        [[nodiscard]] float samplePlace(int slot) const noexcept { return generators[static_cast<std::size_t>(slot)].slot.playedPlace(); }
 
         [[nodiscard]] const ModSources& sourcesForTesting() const noexcept { return sources; }
         [[nodiscard]] float pitchForTesting() const noexcept { return currentPitch; }

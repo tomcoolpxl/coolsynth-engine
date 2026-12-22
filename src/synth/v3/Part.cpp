@@ -793,6 +793,19 @@ namespace coolsynth::synth::v3
             into.notes[i] = static_cast<std::int8_t>(std::clamp(view.stepNotes[i], -1, 127));
     }
 
+    void Part::fillLiveSamplePlaces(std::array<float, 3>& into) const noexcept
+    {
+        into.fill(-1.0f);
+        int newest = -1;
+        for (std::size_t i = 0; i < voices.size(); ++i)
+            if (voices[i].isActive() && (newest < 0 || state[i].order > state[static_cast<std::size_t>(newest)].order))
+                newest = static_cast<int>(i);
+        if (newest < 0)
+            return;
+        for (int s = 0; s < static_cast<int>(into.size()) && s < generatorSlotCount; ++s)
+            into[static_cast<std::size_t>(s)] = voices[static_cast<std::size_t>(newest)].samplePlace(s);
+    }
+
     void Part::updateGlobals(const PartSettings& settings) noexcept
     {
         globals.bendSemitones = bendNormalised * std::clamp(settings.bendRangeSemitones, 0.0f, 48.0f) + settings.tuneSemitones;

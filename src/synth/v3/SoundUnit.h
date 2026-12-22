@@ -307,7 +307,7 @@ namespace coolsynth::synth::v3
         };
         struct SlotGlide
         {
-            std::array<ValueGlide, maxSlotParameters> values;
+            std::array<ValueGlide, maxEffectParameters> values;
             int type = -1;
             void follow(const InsertSettings& s, int length, bool snapAll) noexcept;
             [[nodiscard]] bool moving() const noexcept;

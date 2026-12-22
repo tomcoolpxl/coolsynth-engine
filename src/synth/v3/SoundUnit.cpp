@@ -37,6 +37,15 @@ namespace coolsynth::synth::v3
             }
         }
 
+        /** An effect's first twelve values, as the live record keeps them (0.35.0: the EQ's band types and Output, P13 to
+            P17, are not in it). */
+        std::array<float, maxSlotParameters> liveValues(const std::array<float, maxEffectParameters>& p) noexcept
+        {
+            std::array<float, maxSlotParameters> out {};
+            std::copy_n(p.begin(), maxSlotParameters, out.begin());
+            return out;
+        }
+
         /** Knob 8, Space (D176): a reverb's, delay's or room's wet share times 2^space, so twice at the top and half
             at the bottom; other effects as they are. The effects smooth their mix themselves. */
         InsertSettings withSpace(const InsertSettings& settings, float space) noexcept
@@ -771,7 +780,7 @@ namespace coolsynth::synth::v3
                     const auto spaced = withSpace(set, settings.space);
                     inserts[p][slot].process(partAudio, spaced.played(), beat);
                     if (live != nullptr)
-                        live->layers[p].inserts[slot] = spaced.p;
+                        live->layers[p].inserts[slot] = liveValues(spaced.p);
                 }
                 else
                     runInSteps(partAudio, n, beat, [&](juce::AudioBuffer<float>& piece, float t, const InsertContext& at, int end)
@@ -781,7 +790,7 @@ namespace coolsynth::synth::v3
                             applyEffectRoutes(moved, false, static_cast<int>(slot), routes, between(sourcesBefore[p], after, t));
                         const auto spaced = withSpace(moved, spaceGlide.at(end));
                         if (live != nullptr)
-                            live->layers[p].inserts[slot] = spaced.p; // the block's last step is the one kept
+                            live->layers[p].inserts[slot] = liveValues(spaced.p); // the block's last step is the one kept
                         inserts[p][slot].process(piece, spaced.played(), at);
                     });
                 glide.skip(n);
@@ -927,7 +936,7 @@ namespace coolsynth::synth::v3
                 const auto spaced = withSpace(set, settings.space);
                 (*masterSlots)[slot].process(stereo, spaced.played(), beat);
                 if (live != nullptr)
-                    live->master[slot] = spaced.p;
+                    live->master[slot] = liveValues(spaced.p);
             }
             else
                 runInSteps(stereo, n, beat, [&](juce::AudioBuffer<float>& piece, float t, const InsertContext& at, int end)
@@ -938,7 +947,7 @@ namespace coolsynth::synth::v3
                                           between(sourcesBefore[p], parts[p]->effectSources(), t));
                     const auto spaced = withSpace(moved, spaceGlide.at(end));
                     if (live != nullptr)
-                        live->master[slot] = spaced.p; // the block's last step is the one kept
+                        live->master[slot] = liveValues(spaced.p); // the block's last step is the one kept
                     (*masterSlots)[slot].process(piece, spaced.played(), at);
                 });
             glide.skip(n);
@@ -1059,10 +1068,13 @@ namespace coolsynth::synth::v3
         {
             // The meters as held (WP32) and the arps as they play (D504).
             live->meters = heldMeters;
+            for (auto& places : live->samplePlaces)
+                places.fill(-1.0f);
             for (std::size_t p = 0; p < held; ++p)
             {
                 parts[p]->fillLiveArp(live->arps[p], n, rendered[p] ? resolved[p] : settings.parts[p]);
                 parts[p]->fillLiveArpSteps(live->arpSteps[p], rendered[p] ? resolved[p] : settings.parts[p]);
+                parts[p]->fillLiveSamplePlaces(live->samplePlaces[p]); // 0.35.0: the sample's play line
             }
             // What the scope syncs to and shows: a voice stage its layer's newest voice; a bus the newest voice's Amp
             // pitch in the layer in view (an insert's own layer), else the other's.

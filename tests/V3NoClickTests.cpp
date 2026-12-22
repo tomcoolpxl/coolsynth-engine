@@ -1720,7 +1720,8 @@ namespace
             slot.p[static_cast<std::size_t>(i)] = unitsToNormalised(d.params[static_cast<std::size_t>(i)], d.params[static_cast<std::size_t>(i)].def);
     }
 
-    void setUnits(std::array<float, maxSlotParameters>& p, const ModuleDescriptor& d, int index, float units)
+    template <std::size_t count> // twelve for a source or filter, seventeen for an effect (0.35.0)
+    void setUnits(std::array<float, count>& p, const ModuleDescriptor& d, int index, float units)
     {
         p[static_cast<std::size_t>(index)] = unitsToNormalised(d.params[static_cast<std::size_t>(index)], units);
     }
@@ -3121,8 +3122,8 @@ private:
             { "LoFi Bits", insertType::lofi, { { 0, 0.2f }, { 1, 0.1f }, { 4, 0.8f }, { 5, 16.0f } }, 5 },
             { "LoFi Mix", insertType::lofi, { { 0, 0.2f }, { 1, 0.1f }, { 4, 0.8f }, { 7, 1.0f } }, 7 },
             { "LoFi Bandwidth", insertType::lofi, { { 0, 0.0f }, { 1, 0.0f }, { 4, 0.95f } }, 4 },
-            { "EQ High", insertType::eq, { { 0, 3.0f }, { 1, 0.0f }, { 2, 3.0f } }, 2 },
-            { "EQ Low", insertType::eq, { { 0, 3.0f }, { 1, 0.0f }, { 2, 3.0f } }, 0 },
+            { "EQ High", insertType::eq, { { 1, 3.0f }, { 10, 3.0f } }, 10 }, // 0.35.0: band 4's Gain
+            { "EQ Low", insertType::eq, { { 1, 3.0f }, { 10, 3.0f } }, 1 },   // band 1's Gain
             { "Pump Depth", insertType::pump, { { 0, 0.6f }, { 1, 8.0f }, { 2, 0.5f } }, 0 },
             { "Pump Release", insertType::pump, { { 0, 0.6f }, { 1, 8.0f }, { 2, 0.5f } }, 2 },
             { "Grain Mix", insertType::grain, { { 0, 120.0f }, { 1, 20.0f }, { 2, 250.0f }, { 3, 0.2f }, { 7, 0.5f } }, 7 },

@@ -30,6 +30,7 @@ namespace coolsynth::synth::v3
         inline constexpr int off = 0;
         inline constexpr int insertSlots = insertSlotCount; // six since D194: old states' F destinations move up
         inline constexpr int masterSlots = 6;
+        // P1..P12: a saved route's number keeps its place (0.35.0: the EQ's band types and Output, P13 to P17, have none)
         inline constexpr int perSlot = maxSlotParameters;
         inline constexpr int insertBase = 1;
         inline constexpr int masterBase = insertBase + insertSlots * perSlot;

@@ -69,7 +69,8 @@ namespace coolsynth::synth
             int noteCount = 0;
             std::array<int, maxArpLatchedNotes> notes {};
             // the step lanes (CoolSynth 0.33.0): the step just played (-1 none yet) and the note each step last played
-            // since the arp started (-1 none; a rest or a dropped step keeps the last)
+            // since the arp started (-1 none; a rest or a dropped step keeps the last); on a step with its own note
+            // (0.35.0) the note the order gave it
             int stepSlot = -1;
             std::array<int, maxArpSteps> stepNotes = arpStepsAll(-1);
         };
@@ -138,7 +139,11 @@ namespace coolsynth::synth
                               int blockSamples,
                               int maxEvents) noexcept;
 
-        int buildOrderedWorkingSet(std::array<HeldEntry, maxArpLatchedNotes>& ordered) const noexcept;
+        /** lowToHigh: each note once, low to high, whatever the pattern (a step's own note, 0.35.0). */
+        int buildOrderedWorkingSet(std::array<HeldEntry, maxArpLatchedNotes>& ordered, bool lowToHigh = false) const noexcept;
+        /** A step's own note (0.35.0): the held note `index` from the lowest (round again past the notes held), `octave`
+            octaves up or down; -1 with nothing held or past 0..127. */
+        int ownStepNote(int index, int octave, float& outVelocity, int& outKeyOffset) const noexcept;
         [[nodiscard]] bool isHeld(int noteNumber) const noexcept;
         void resetPatternWalkState() noexcept;
         void updateEuclideanCycle() noexcept;
