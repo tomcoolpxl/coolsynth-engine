@@ -29,8 +29,154 @@
 */
 namespace coolsynth::synth::v3
 {
-    enum class LfoShape : int { sine = 0, triangle, sawUp, sawDown, square, sampleHold, smoothRandom, steps };
-    inline constexpr int lfoShapeCount = 8;
+    enum class LfoShape : int { sine = 0, triangle, sawUp, sawDown, square, sampleHold, smoothRandom, steps, drawn };
+    inline constexpr int lfoShapeCount = 9;
+
+    /**
+        A drawn shape (CoolSynth 0.33.0, D648 and D661, after Serum's LFO editor): points across one cycle, the first at
+        0 and the last at 1, each a level from 0 to 1 (the output -1 to 1); the line from each point to the next bent by
+        the envelopes' law (Envelope.h: a bend of -1 to 1 is an exponent of up to 8, negative moving fast first) or a
+        step (the point's level held to the next point's place, the next level taken there). At most 17 points, 16
+        lines: the 16 steps the Steps shape and the step modulator have fit as steps. Smooth (0 to 1) averages the shape
+        over up to half a cycle round each phase, so its corners round off and a step becomes a ramp. prepareDrawn()
+        puts a shape in order (the places rising, the levels and bends in range) and works out the area under it, once
+        a block; read per span as the other shapes are.
+    */
+    struct LfoDrawnShape
+    {
+        static constexpr int mostPoints = 17;
+        static constexpr float bendRange = 8.0f; // as Envelope::curveRange
+        int points = 4;
+        // the starting shape is the Triangle's: from the middle up, down to the foot, back to the middle
+        std::array<float, mostPoints> x { 0.0f, 0.25f, 0.75f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+        std::array<float, mostPoints> level { 0.5f, 1.0f, 0.0f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f };
+        std::array<float, mostPoints - 1> bend {};
+        std::array<bool, mostPoints - 1> step {};
+        float smooth = 0.0f;
+        // prepareDrawn's: the area under the shape from 0 to each point's place
+        std::array<double, mostPoints> area {};
+        bool prepared = false;
+
+        bool operator==(const LfoDrawnShape&) const = default;
+    };
+
+    /** The share of a line travelled at t (0 to 1) for a bend (-1 to 1): (e^(c t) - 1) / (e^c - 1), c = 8 bend, the
+        envelopes' law; a straight line near 0. */
+    [[nodiscard]] inline double drawnShare(double t, float bend) noexcept
+    {
+        const double c = static_cast<double>(std::clamp(bend, -1.0f, 1.0f)) * LfoDrawnShape::bendRange;
+        if (std::abs(c) < 1.0e-3)
+            return t;
+        return (std::exp(c * t) - 1.0) / (std::exp(c) - 1.0);
+    }
+
+    /** The area under drawnShare from 0 to u. */
+    [[nodiscard]] inline double drawnShareArea(double u, float bend) noexcept
+    {
+        const double c = static_cast<double>(std::clamp(bend, -1.0f, 1.0f)) * LfoDrawnShape::bendRange;
+        if (std::abs(c) < 1.0e-3)
+            return 0.5 * u * u;
+        return ((std::exp(c * u) - 1.0) / c - u) / (std::exp(c) - 1.0);
+    }
+
+    /** The bend whose line passes `share` of the way at its middle (0 to 1), the inverse of drawnShare at t = 0.5:
+        1 / (e^(c/2) + 1) = share. Clamped to -1 to 1. */
+    [[nodiscard]] inline float drawnBendThrough(double share) noexcept
+    {
+        const double s = std::clamp(share, 1.0e-6, 1.0 - 1.0e-6);
+        const double c = 2.0 * std::log(1.0 / s - 1.0);
+        return std::clamp(static_cast<float>(c / static_cast<double>(LfoDrawnShape::bendRange)), -1.0f, 1.0f);
+    }
+
+    /** Puts a shape in order: 2 to 17 points, the first at 0 and the last at 1, the places rising, levels 0 to 1, bends
+        -1 to 1, Smooth 0 to 1; the area under it to each point worked out. */
+    inline void prepareDrawn(LfoDrawnShape& d) noexcept
+    {
+        const int n = std::clamp(d.points, 2, LfoDrawnShape::mostPoints);
+        d.points = n;
+        for (int i = 0; i < LfoDrawnShape::mostPoints; ++i)
+        {
+            auto& x = d.x[static_cast<std::size_t>(i)];
+            x = i == 0 ? 0.0f : i >= n - 1 ? 1.0f : std::clamp(x, d.x[static_cast<std::size_t>(i - 1)], 1.0f);
+            d.level[static_cast<std::size_t>(i)] = std::clamp(d.level[static_cast<std::size_t>(i)], 0.0f, 1.0f);
+        }
+        for (auto& b : d.bend)
+            b = std::clamp(b, -1.0f, 1.0f);
+        d.smooth = std::clamp(d.smooth, 0.0f, 1.0f);
+        d.area[0] = 0.0;
+        for (int i = 0; i + 1 < LfoDrawnShape::mostPoints; ++i)
+        {
+            const auto at = static_cast<std::size_t>(i);
+            double piece = 0.0;
+            if (i + 1 < n)
+            {
+                const double w = static_cast<double>(d.x[at + 1] - d.x[at]);
+                const double l0 = d.level[at], l1 = d.level[at + 1];
+                piece = d.step[at] ? w * l0 : w * (l0 + (l1 - l0) * drawnShareArea(1.0, d.bend[at]));
+            }
+            d.area[at + 1] = d.area[at] + piece;
+        }
+        d.prepared = true;
+    }
+
+    /** The line a phase (0 to 1) lies on: the last point at or before it, short of the last point. */
+    [[nodiscard]] inline int drawnLineAt(const LfoDrawnShape& d, double p) noexcept
+    {
+        const int n = std::clamp(d.points, 2, LfoDrawnShape::mostPoints);
+        int i = 0;
+        while (i + 2 < n && static_cast<double>(d.x[static_cast<std::size_t>(i + 1)]) <= p)
+            ++i;
+        return i;
+    }
+
+    /** The drawn shape's level (0 to 1) at a phase (0 to 1), Smooth aside. */
+    [[nodiscard]] inline float drawnLevelAt(const LfoDrawnShape& d, double p) noexcept
+    {
+        p = std::clamp(p, 0.0, 1.0);
+        const int i = drawnLineAt(d, p);
+        const auto at = static_cast<std::size_t>(i);
+        const double x0 = d.x[at], x1 = d.x[at + 1], w = x1 - x0;
+        const double l0 = d.level[at], l1 = d.level[at + 1];
+        if (w <= 1.0e-9)
+            return static_cast<float>(p >= x1 ? l1 : l0);
+        const double t = std::clamp((p - x0) / w, 0.0, 1.0);
+        if (d.step[at])
+            return static_cast<float>(t >= 1.0 ? l1 : l0);
+        return static_cast<float>(l0 + (l1 - l0) * drawnShare(t, d.bend[at]));
+    }
+
+    /** The area under the drawn shape from 0 to a phase (0 to 1); from the prepared areas. */
+    [[nodiscard]] inline double drawnAreaTo(const LfoDrawnShape& d, double p) noexcept
+    {
+        p = std::clamp(p, 0.0, 1.0);
+        const int i = drawnLineAt(d, p);
+        const auto at = static_cast<std::size_t>(i);
+        const double x0 = d.x[at], x1 = d.x[at + 1], w = x1 - x0;
+        const double l0 = d.level[at], l1 = d.level[at + 1];
+        if (w <= 1.0e-9)
+            return d.area[at];
+        const double t = std::clamp((p - x0) / w, 0.0, 1.0);
+        return d.area[at] + (d.step[at] ? w * l0 * t : w * (l0 * t + (l1 - l0) * drawnShareArea(t, d.bend[at])));
+    }
+
+    /** The drawn shape's output (-1 to 1) at a phase, Smooth's average applied: the mean of the level over a box
+        Smooth x half a cycle wide round the phase, the cycle repeating. A shape not prepared is read without it. */
+    [[nodiscard]] inline float drawnValueAt(const LfoDrawnShape& d, double p) noexcept
+    {
+        p -= std::floor(p);
+        const double half = 0.25 * static_cast<double>(std::clamp(d.smooth, 0.0f, 1.0f));
+        if (! d.prepared || half < 1.0e-6)
+            return 2.0f * drawnLevelAt(d, p) - 1.0f;
+        const auto n = static_cast<std::size_t>(std::clamp(d.points, 2, LfoDrawnShape::mostPoints));
+        const double whole = d.area[n - 1];
+        const auto running = [&](double q)
+        {
+            const double turns = std::floor(q);
+            return turns * whole + drawnAreaTo(d, q - turns);
+        };
+        const double mean = (running(p + half) - running(p - half)) / (2.0 * half);
+        return static_cast<float>(2.0 * std::clamp(mean, 0.0, 1.0) - 1.0);
+    }
 
     struct LfoDivision
     {
@@ -57,6 +203,7 @@ namespace coolsynth::synth::v3
         float delaySeconds = 0.0f;
         float fadeSeconds = 0.0f;
         bool oneShot = false;
+        LfoDrawnShape drawn; // the Drawn shape's points (0.33.0)
 
         bool operator==(const LfoSettings&) const = default;
     };
@@ -192,7 +339,8 @@ namespace coolsynth::synth::v3
                 const double faded = sinceRestart - static_cast<double>(s.delaySeconds);
                 depth = s.fadeSeconds > 0.0f ? static_cast<float>(std::min(1.0, faded / static_cast<double>(s.fadeSeconds))) : 1.0f;
             }
-            lastValue = depth * shapeValue(s.shape, finished ? wrap(static_cast<double>(s.startPhase) + kJustBelowOne) : phase);
+            const double readAt = finished ? wrap(static_cast<double>(s.startPhase) + kJustBelowOne) : phase;
+            lastValue = depth * (s.shape == LfoShape::drawn ? drawnValueAt(s.drawn, readAt) : shapeValue(s.shape, readAt));
 
             const double seconds = static_cast<double>(std::max(0, numSamples)) / sampleRate;
             if (glideLeft > 0.0)
@@ -262,6 +410,8 @@ namespace coolsynth::synth::v3
                     const double level = std::min(static_cast<double>(stepCount - 1), std::floor(p * stepCount));
                     return static_cast<float>(level * (2.0 / (stepCount - 1)) - 1.0);
                 }
+                case LfoShape::drawn:
+                    return 0.0f; // its points are in the settings: drawnValueAt
             }
             return 0.0f;
         }
