@@ -220,10 +220,12 @@ namespace coolsynth::synth::v3
         /** The newest voice now: its key (-1 with none) and what the scope syncs to on `stage` (Voice::scopeHz). */
         [[nodiscard]] int newestNote() const noexcept;
         [[nodiscard]] float newestHz(int stage, const PartSettings& settings) const noexcept;
-        /** The arp as it plays (D504), after a render of `n` samples. */
-        void fillLiveArp(LiveArp& into, int n, const PartSettings& settings) const noexcept;
+        /** The arp as it plays (D504), after a render of `n` samples; with it its two Euclid loops as it built them,
+            whether it plays or not, the note loop's slot while it plays. */
+        void fillLiveArp(LiveArp& into, LiveArpLoops& loops, int n, const PartSettings& settings) const noexcept;
         /** CoolSynth 0.33.0: the arp's step lanes as they play. */
         void fillLiveArpSteps(LiveArpSteps& into, const PartSettings& settings) const noexcept;
+        void fillLiveArpLoops(LiveArpLoops& into, int noteSlot) const noexcept;
         /** CoolSynth 0.35.0: where each generator slot's sample plays in the newest sounding voice, 0 to 1 of its
             recording; -1 for a slot that plays none, and all -1 while no voice sounds. */
         void fillLiveSamplePlaces(std::array<float, 3>& into) const noexcept;

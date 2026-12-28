@@ -1408,13 +1408,23 @@ public:
             for (std::size_t i = 1; i < slots.size(); ++i)
                 walks = walks && slots[i] == (slots[i - 1] + 1) % 8;
             expect(walks, "the Euclidean slot walks 0 to 7 a step at a time");
+            // the loops as the arp built them, for the screen's dots: 5 hits in 8, the note loop's slot walking too
+            const auto& loops = rig.frame->arpLoops[0];
+            expectEquals(loops.on, 1, "Euclid on");
+            expectEquals(loops.triggerLength, 8);
+            int hits = 0;
+            for (int i = 0; i < loops.triggerLength; ++i)
+                hits += (loops.triggerHits >> i) & 1u ? 1 : 0;
+            expectEquals(hits, 5, "five triggers in eight");
+            expect((loops.triggerHits & 1u) != 0, "the first slot a hit");
+            expect(loops.noteLength >= 1 && loops.noteStep >= 0 && loops.noteStep < loops.noteLength, "the note loop's slot just played");
         }
 
         beginTest("the_record_keeps_its_old_fields_where_they_were_and_a_reader_still_never_sees_half_a_record");
         {
             // CoolSynth 0.31.0: each layer's envelope peaks (16 bytes) beside its envelopes move the blocks after them by 32
             expectEquals(static_cast<int>(offsetof(LiveFrame, meters)), 6388, "the meters after the old record and the peaks");
-            expectEquals(static_cast<int>(sizeof(LiveFrame)), 7256, "7256 bytes (0.27.0's two followers appended, 0.31.0's peaks, 0.33.0's step lanes, 0.35.0's sample places)");
+            expectEquals(static_cast<int>(sizeof(LiveFrame)), 7304, "7304 bytes (0.27.0's two followers appended, 0.31.0's peaks, 0.33.0's step lanes, 0.35.0's sample places, the Euclid loops)");
             expectEquals(static_cast<int>(offsetof(LiveFrame, followers)), 7184, "the followers after the old record");
             // the seqlock with the larger record: a writer publishing records whose words all hold one number, a
             // reader that must never see two numbers in one record

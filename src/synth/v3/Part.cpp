@@ -766,13 +766,17 @@ namespace coolsynth::synth::v3
         return newest >= 0 ? voices[static_cast<std::size_t>(newest)].scopeHz(stage, settings.voice) : 0.0f;
     }
 
-    void Part::fillLiveArp(LiveArp& into, int n, const PartSettings& settings) const noexcept
+    void Part::fillLiveArp(LiveArp& into, LiveArpLoops& loops, int n, const PartSettings& settings) const noexcept
     {
         into = {};
         into.on = settings.arp.enabled ? 1 : 0;
         if (! settings.arp.enabled)
+        {
+            fillLiveArpLoops(loops, -1);
             return;
+        }
         const auto view = arpeggiator.liveView(n, hostRate);
+        fillLiveArpLoops(loops, view.noteSlot);
         into.steps = view.steps;
         into.length = view.cycle;
         into.euclidStep = view.euclidSlot;
@@ -791,6 +795,26 @@ namespace coolsynth::synth::v3
         into.slot = view.stepSlot;
         for (std::size_t i = 0; i < into.notes.size(); ++i)
             into.notes[i] = static_cast<std::int8_t>(std::clamp(view.stepNotes[i], -1, 127));
+    }
+
+    void Part::fillLiveArpLoops(LiveArpLoops& into, int noteSlot) const noexcept
+    {
+        into = {};
+        const auto loops = arpeggiator.loops();
+        const auto bits = [](const std::array<bool, 16>& hits, int length)
+        {
+            std::uint32_t out = 0;
+            for (int i = 0; i < length; ++i)
+                if (hits[static_cast<std::size_t>(i)])
+                    out |= 1u << i;
+            return out;
+        };
+        into.on = loops.on ? 1 : 0;
+        into.triggerLength = loops.triggerLength;
+        into.noteLength = loops.noteLength;
+        into.triggerHits = bits(loops.trigger, loops.triggerLength);
+        into.noteHits = bits(loops.note, loops.noteLength);
+        into.noteStep = loops.on ? noteSlot : -1;
     }
 
     void Part::fillLiveSamplePlaces(std::array<float, 3>& into) const noexcept

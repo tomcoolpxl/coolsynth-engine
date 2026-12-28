@@ -1072,7 +1072,7 @@ namespace coolsynth::synth::v3
                 places.fill(-1.0f);
             for (std::size_t p = 0; p < held; ++p)
             {
-                parts[p]->fillLiveArp(live->arps[p], n, rendered[p] ? resolved[p] : settings.parts[p]);
+                parts[p]->fillLiveArp(live->arps[p], live->arpLoops[p], n, rendered[p] ? resolved[p] : settings.parts[p]);
                 parts[p]->fillLiveArpSteps(live->arpSteps[p], rendered[p] ? resolved[p] : settings.parts[p]);
                 parts[p]->fillLiveSamplePlaces(live->samplePlaces[p]); // 0.35.0: the sample's play line
             }

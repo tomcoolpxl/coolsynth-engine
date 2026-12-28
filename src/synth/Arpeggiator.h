@@ -66,6 +66,7 @@ namespace coolsynth::synth
             int steps = 0;
             int cycle = 0;
             int euclidSlot = -1;
+            int noteSlot = -1; // the note loop's slot of the same step, as euclidSlot is the trigger loop's
             int noteCount = 0;
             std::array<int, maxArpLatchedNotes> notes {};
             // the step lanes (CoolSynth 0.33.0): the step just played (-1 none yet) and the note each step last played
@@ -75,6 +76,16 @@ namespace coolsynth::synth
             std::array<int, maxArpSteps> stepNotes = arpStepsAll(-1);
         };
         [[nodiscard]] LiveView liveView(int blockSamples, double sampleRate) const noexcept;
+
+        /** The two loops as built from the settings last given (updateEuclideanCycle), for the screen: Euclid on or
+            off, each loop's length and its hits. */
+        struct Loops
+        {
+            bool on = false;
+            int triggerLength = 1, noteLength = 1;
+            std::array<bool, 16> trigger {}, note {};
+        };
+        [[nodiscard]] Loops loops() const noexcept { return { euclidOn(), triggerLength, noteLength, triggerCycle, noteCycle }; }
 
         // Test accessors
         [[nodiscard]] int getHeldNoteCountForTesting() const noexcept { return heldNoteCount; }

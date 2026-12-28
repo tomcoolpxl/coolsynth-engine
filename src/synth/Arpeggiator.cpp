@@ -777,19 +777,23 @@ namespace coolsynth::synth
                                           break;
             }
 
-        // The trigger loop's slot of the step just played (the note loop is not shown).
+        // Each loop's slot of the step just played.
         if (euclidOn())
         {
+            long long step = lastStep;
             if (useHostSync(currentTransport) && currentTransport.hostIsPlaying)
             {
                 const double beats = currentTransport.hostPpqAtBlockStart
                     + static_cast<double>(blockSamples) / juce::jmax(1.0, sampleRate) * currentTransport.hostBpm / 60.0;
                 const auto stepBeats = coolsynth::parameters::arpStepBeats(currentParameters.rate);
-                const auto step = static_cast<long long>(std::floor(beats * stepBeats.den / stepBeats.num - 1.0e-9));
-                view.euclidSlot = loopIndex(step, currentParameters.offset, triggerLength);
+                step = static_cast<long long>(std::floor(beats * stepBeats.den / stepBeats.num - 1.0e-9));
             }
-            else if (lastStep >= 0)
-                view.euclidSlot = loopIndex(lastStep, currentParameters.offset, triggerLength);
+            if (step >= 0 || (useHostSync(currentTransport) && currentTransport.hostIsPlaying))
+            {
+                const int offset = juce::jlimit(-8, 8, currentParameters.offset); // as the loops play (triggersAt, movesAt)
+                view.euclidSlot = loopIndex(step, offset, triggerLength);
+                view.noteSlot = loopIndex(step, offset, noteLength);
+            }
         }
         return view;
     }
