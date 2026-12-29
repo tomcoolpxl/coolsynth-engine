@@ -560,8 +560,12 @@ public:
             expectEquals(engine->earlierSoundsRinging(), 0);
         }
 
-        beginTest("the_clip_flag_is_up_only_while_the_clip_works");
+        beginTest("the_record_tells_the_limiter_from_the_clip");
         {
+            // D696, 0.43.0: outputLimitDb is the limiter's deepest reduction in the block, outputClipped whether the clip
+            // itself took more than 0.1 dB off a sample. A saw held 30 times too loud: the limiter holds it at the knee,
+            // its reduction the sound's own peak over the knee; the clip works only where the 0.3 ms attack lets a rise
+            // through, at the note's start.
             for (const float gain : { 0.3f, 30.0f })
             {
                 auto engine = std::make_unique<EngineV3>();
@@ -574,8 +578,8 @@ public:
                 settings.masterGainLinear = gain;
                 auto frame = std::make_unique<LiveFrame>();
                 juce::AudioBuffer<float> buffer(2, kBlock);
-                int up = 0, wrong = 0;
-                float loudest = 0.0f, loudestBefore = 0.0f;
+                int up = 0, wrong = 0, limiting = 0, limitOff = 0;
+                float loudest = 0.0f, loudestBefore = 0.0f, deepest = 0.0f;
                 for (int b = 0; b < 60; ++b)
                 {
                     buffer.clear();
@@ -586,20 +590,32 @@ public:
                     expectEquals(std::max(frame->outputPeakLeft, frame->outputPeakRight), peak);
                     const bool flag = frame->outputClipped != 0;
                     up += flag ? 1 : 0;
-                    // The limiter and the clip leave a sample of 0.8 or less as it is (D696): above 0.8 out means the sound
-                    // came in past the knee, and where it did the limiter holds the output near the knee.
-                    wrong += (peak > 0.8f && ! flag) || (flag && peak < 0.7f) ? 1 : 0;
+                    // the clip leaves a sample of 0.8 or less as it is: where it worked, the output went past the knee
+                    wrong += flag && peak <= 0.8f ? 1 : 0;
+                    const float before = std::max(frame->peakLeft, frame->peakRight);
+                    limiting += frame->outputLimitDb > 0.0f ? 1 : 0;
+                    deepest = std::max(deepest, frame->outputLimitDb);
+                    // held: the reduction is the sound's own peak over the knee, within a dB (the DC blocker, the hold)
+                    if (b >= 20 && before > 0.8f)
+                        limitOff = std::max(limitOff, juce::roundToInt(10.0f * std::abs(frame->outputLimitDb - juce::Decibels::gainToDecibels(before / 0.8f))));
                     loudest = std::max(loudest, peak);
-                    loudestBefore = std::max(loudestBefore, std::max(frame->peakLeft, frame->peakRight));
+                    loudestBefore = std::max(loudestBefore, before);
                 }
-                logMessage("master gain " + juce::String(gain, 1) + ": output peak " + juce::String(loudest, 3) + ", the sound before the clip "
-                           + juce::String(loudestBefore, 3) + ", the clip's flag up in " + juce::String(up) + " of 60 blocks");
-                expectEquals(wrong, 0, "the flag follows the clip");
+                logMessage("master gain " + juce::String(gain, 1) + ": output peak " + juce::String(loudest, 3) + ", the sound before the limiter "
+                           + juce::String(loudestBefore, 3) + "; the limiter working in " + juce::String(limiting) + " of 60 blocks, at most "
+                           + juce::String(deepest, 1) + " dB, held within " + juce::String(limitOff / 10.0f, 1) + " dB of the sound's own peak over "
+                           + "the knee; the clip working in " + juce::String(up));
+                expectEquals(wrong, 0, "the clip's flag only with the output past the knee");
                 if (gain < 1.0f)
-                    expectEquals(up, 0, "a quiet sound: never up");
+                {
+                    expectEquals(up, 0, "a quiet sound: the clip never works");
+                    expectEquals(limiting, 0, "a quiet sound: the limiter never works");
+                }
                 else
                 {
-                    expect(up > 40, "driven into the clip: up");
+                    expect(limiting >= 58, "driven past the knee: the limiter works from the note's start");
+                    expect(limitOff <= 10, "held: its reduction is the sound's own peak over the knee");
+                    expect(up <= 3, "the clip only at the note's start");
                     expect(loudest <= 1.0f && loudestBefore > 1.0f, "the output after the clip, the sound's own before it");
                 }
             }
@@ -1429,7 +1445,7 @@ public:
         {
             // CoolSynth 0.31.0: each layer's envelope peaks (16 bytes) beside its envelopes move the blocks after them by 32
             expectEquals(static_cast<int>(offsetof(LiveFrame, meters)), 6388, "the meters after the old record and the peaks");
-            expectEquals(static_cast<int>(sizeof(LiveFrame)), 7304, "7304 bytes (0.27.0's two followers appended, 0.31.0's peaks, 0.33.0's step lanes, 0.35.0's sample places, the Euclid loops)");
+            expectEquals(static_cast<int>(sizeof(LiveFrame)), 7308, "7308 bytes (0.27.0's two followers appended, 0.31.0's peaks, 0.33.0's step lanes, 0.35.0's sample places, the Euclid loops, 0.43.0's limiter)");
             expectEquals(static_cast<int>(offsetof(LiveFrame, followers)), 7184, "the followers after the old record");
             // the seqlock with the larger record: a writer publishing records whose words all hold one number, a
             // reader that must never see two numbers in one record

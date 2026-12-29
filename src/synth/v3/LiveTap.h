@@ -157,8 +157,8 @@ namespace coolsynth::synth::v3
         std::array<std::array<float, 12>, 6> master {}; // each master effect's values as processed: after the effect routes and Space
         float peakLeft = 0.0f, peakRight = 0.0f; // the playing sound alone, as it goes into the engine's sum
         // The main output (CoolSynth's D382): every sounding unit summed, earlier sounds' tails included, after the
-        // limiter and the soft clip; and 1 when a sample came in past the knee in the block (the limiter or the clip
-        // worked, D696), else 0.
+        // limiter and the soft clip; and 1 when the soft clip itself took more than 0.1 dB off a sample in the block
+        // (what the limiter's 0.3 ms attack lets through, D696), else 0. The limiter's work is outputLimitDb, below.
         float outputPeakLeft = 0.0f, outputPeakRight = 0.0f;
         std::int32_t outputClipped = 0;
         std::array<LiveTrace, 6> masterTraces {}; // WP10: each master effect's waveform, both layers' lowest note
@@ -176,6 +176,9 @@ namespace coolsynth::synth::v3
         std::array<std::array<float, 3>, 2> samplePlaces {};
         // Each layer's Euclid loops (the web screen's Arp window), appended so every field above keeps its place
         std::array<LiveArpLoops, 2> arpLoops {};
+        // CoolSynth 0.43.0: the output limiter's deepest gain reduction in the block, in dB (0 while it rests, D696),
+        // appended so every field above keeps its place
+        float outputLimitDb = 0.0f;
     };
 
     static_assert(std::is_trivially_copyable_v<LiveFrame>, "the record is copied word by word");
@@ -188,7 +191,7 @@ namespace coolsynth::synth::v3
     // record is read in this process only, so the blocks after them moved by 32.
     static_assert(sizeof(LiveArpSteps) == 20, "the step lanes' block, as the docs give it");
     static_assert(sizeof(LiveArpLoops) == 24, "the loops' block");
-    static_assert(sizeof(LiveFrame) == 7304, "the record's size, as the docs give it (0.27.0's two followers after 7152, 0.31.0's peaks, 0.33.0's step lanes, 0.35.0's sample places, the Euclid loops)");
+    static_assert(sizeof(LiveFrame) == 7308, "the record's size, as the docs give it (0.27.0's two followers after 7152, 0.31.0's peaks, 0.33.0's step lanes, 0.35.0's sample places, the Euclid loops, 0.43.0's limiter)");
     // Every field before WP32 where it was (6388 bytes since 0.31.0's peaks, 6356 before), the new blocks after it.
     static_assert(offsetof(LiveFrame, layers) == 0 && offsetof(LiveFrame, master) == 2 * sizeof(LiveLayer)
                       && offsetof(LiveFrame, peakLeft) == 2 * sizeof(LiveLayer) + 288 && offsetof(LiveFrame, peakRight) == offsetof(LiveFrame, peakLeft) + 4

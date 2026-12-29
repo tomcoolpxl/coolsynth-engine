@@ -643,9 +643,12 @@ namespace coolsynth::synth::v3
         }
 
         // The output's DC blocker (OutputDcBlocker, D426), the safety limiter (OutputLimiter, D696) and the soft clip.
-        // A sample past the knee still counts as clipped for the meter's red and the flight recorder: the player has
-        // turned the sound past its room, whichever of the two holds it.
+        // A sample past the knee still counts as clipped for the flight recorder: the player has turned the sound past its
+        // room, whichever of the two holds it. The live record tells them apart: the limiter's deepest reduction, and
+        // whether the clip itself took more than 0.1 dB off a sample (the screen's "Limit" and "Clip", 0.43.0).
         const int clippedBefore = clippedSamples;
+        float leastGain = 1.0f; // the limiter's deepest in the block, for the live record (D696)
+        bool clipWorked = false; // the soft clip took more than 0.1 dB off a sample: what the limiter let through
         for (int i = 0; i < n; ++i)
         {
             sl[i] = outputDc.process(0, sl[i]);
@@ -666,9 +669,13 @@ namespace coolsynth::synth::v3
             {
                 sl[i] *= g;
                 sr[i] *= g;
+                leastGain = std::min(leastGain, g);
             }
+            const float inLeft = sl[i], inRight = sr[i];
             sl[i] = softClip(sl[i]);
             sr[i] = softClip(sr[i]);
+            constexpr float tenthOfADb = 0.98855309f; // 10^(-0.1 / 20)
+            clipWorked = clipWorked || std::abs(sl[i]) < tenthOfADb * std::abs(inLeft) || std::abs(sr[i]) < tenthOfADb * std::abs(inRight);
         }
 
         // The live record, filled by the sound being played, finished here with what really leaves: the sum of every
@@ -684,7 +691,8 @@ namespace coolsynth::synth::v3
                 }
                 live->outputPeakLeft = peakLeft;
                 live->outputPeakRight = peakRight;
-                live->outputClipped = clippedSamples != clippedBefore ? 1 : 0;
+                live->outputClipped = clipWorked ? 1 : 0;
+                live->outputLimitDb = leastGain < 1.0f ? -20.0f * std::log10(leastGain) : 0.0f;
                 units[static_cast<std::size_t>(current)]->finishLive(sl, sr, n); // the scope (WP32)
                 liveTap->publish(*live, units[static_cast<std::size_t>(current)]->filledLiveTraces());
             }
