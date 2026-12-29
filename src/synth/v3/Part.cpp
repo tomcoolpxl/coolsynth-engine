@@ -106,6 +106,9 @@ namespace coolsynth::synth::v3
         heldCount = 0;
         chordMemory.reset();
         arpeggiator.panic();
+        arpKeys.reset();
+        arpShapeKnown = false;
+        chordLearnBefore = false;
         decimatorLeft.reset();
         decimatorRight.reset();
         decimator4Left.reset();
@@ -418,7 +421,10 @@ namespace coolsynth::synth::v3
         const bool arpEnabled = settings.arp.enabled;
         arpeggiator.setParameters(settings.arp);
         arpeggiator.setTransportInfo(transport);
+        arpKeys.followLatch(settings.arp.latch);
 
+        if (arpEnabled != previousArpEnabled)
+            arpKeys.arpSwitched(arpEnabled);
         if (arpEnabled && ! previousArpEnabled)
         {
             // Keys already down when the arp switches on now belong to it; the voices they started let go.
@@ -435,9 +441,37 @@ namespace coolsynth::synth::v3
         }
         previousArpEnabled = arpEnabled;
 
+        // The arp follows a changed chord at once (0.43.0): when the chord's notes change (its type, on or off, a custom
+        // chord's notes) the keys down play the new chord and the arp's line is built again from the keys it was given,
+        // the walk going on from its place; a step sounding ends by its gate. Not while a chord is being learned, nor
+        // without the arp (held chords keep their notes then). With the chord unchanged nothing happens here.
+        {
+            const ChordShape shape = chordShape(settings.chord);
+            const bool changed = arpShapeKnown && (shape.count != arpShape.count || shape.semitones != arpShape.semitones);
+            if (changed && arpEnabled && ! settings.chord.learn && ! chordLearnBefore && arpKeys.anything())
+            {
+                const bool downwards = settings.chord.strumMs < 0.0f;
+                std::array<std::uint8_t, maxChordNotes> notes {};
+                for (int k = 0; k < 128; ++k) // the keys' host notes leave their old notes for the new
+                    if (arpKeys.arpHolds(k))
+                        for (int i = 0, count = ChordMemory::notesOf(k, arpShape, downwards, notes); i < count; ++i)
+                            keyHostNote[notes[static_cast<std::size_t>(i)]] = 0;
+                chordMemory.revoice(settings.chord);
+                arpKeys.rebuild(arpeggiator, shape, downwards, settings.arp.latch);
+                for (int k = 0; k < 128; ++k)
+                    if (arpKeys.arpHolds(k))
+                        for (int i = 0, count = ChordMemory::notesOf(k, shape, downwards, notes); i < count; ++i)
+                            keyHostNote[notes[static_cast<std::size_t>(i)]] = arpKeys.arpHostNote(k);
+            }
+            arpShape = shape;
+            arpShapeKnown = true;
+            chordLearnBefore = settings.chord.learn;
+        }
+
         // Chord memory first: from here on the notes are what the keys play, offsets relative to the chunk.
         const int chordCount = chordMemory.process(events, offsetBase, n, settings.chord, chordEvents, chordInputsBefore);
         const std::span<const EngineMidiEvent> played(chordEvents.data(), static_cast<std::size_t>(chordCount));
+        arpKeys.follow(events, arpEnabled);
 
         // Note-ons reach the arp before it generates this block's steps, note-offs after. Each brings its own sample: a
         // step never plays a key before it went down, and the first key on the arp's own clock starts the clock there

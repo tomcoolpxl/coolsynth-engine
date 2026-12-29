@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include <juce_core/juce_core.h>
 
@@ -79,6 +80,105 @@ namespace coolsynth::synth
             }
             outEvents[insertIndex] = event;
             ++outEventCount;
+        }
+
+        /** The place step `melodicStepIndex` of the walk is on (its octave and its note among `notesPerOctaveSweep`), for the
+            patterns that walk in a fixed order: all but Random, Random Walk and Chord. */
+        void walkPlace(coolsynth::parameters::ArpPatternChoice pattern, int melodicStepIndex, int notesPerOctaveSweep, int octaveRange,
+                       int& octaveShift, int& linearIndex) noexcept
+        {
+            const int totalSweepLength = notesPerOctaveSweep * octaveRange;
+            switch (pattern)
+            {
+                case coolsynth::parameters::ArpPatternChoice::up:
+                {
+                    const int stepIndex = melodicStepIndex % totalSweepLength;
+                    octaveShift = stepIndex / notesPerOctaveSweep;
+                    linearIndex = stepIndex % notesPerOctaveSweep;
+                    break;
+                }
+                case coolsynth::parameters::ArpPatternChoice::down:
+                {
+                    const int stepIndex = melodicStepIndex % totalSweepLength;
+                    octaveShift = (octaveRange - 1) - (stepIndex / notesPerOctaveSweep);
+                    const int inOctaveIndex = stepIndex % notesPerOctaveSweep;
+                    linearIndex = (notesPerOctaveSweep - 1) - inOctaveIndex;
+                    break;
+                }
+                case coolsynth::parameters::ArpPatternChoice::upDown:
+                {
+                    // Length without endpoint repeats: 2 * total - 2 when total > 1,
+                    // else 1.
+                    const int reflectedLength = totalSweepLength > 1
+                        ? (2 * totalSweepLength - 2)
+                        : 1;
+                    const int reflectIndex = melodicStepIndex % reflectedLength;
+                    int sweepIndex = reflectIndex;
+                    if (reflectIndex >= totalSweepLength)
+                        sweepIndex = (2 * totalSweepLength - 2) - reflectIndex;
+
+                    octaveShift = sweepIndex / notesPerOctaveSweep;
+                    linearIndex = sweepIndex % notesPerOctaveSweep;
+                    break;
+                }
+                case coolsynth::parameters::ArpPatternChoice::asPlayed:
+                {
+                    const int stepIndex = melodicStepIndex % totalSweepLength;
+                    octaveShift = stepIndex / notesPerOctaveSweep;
+                    linearIndex = stepIndex % notesPerOctaveSweep;
+                    break;
+                }
+                case coolsynth::parameters::ArpPatternChoice::converge:
+                {
+                    const int stepIndex = melodicStepIndex % totalSweepLength;
+                    const int sweepIndex = convergeIndex(stepIndex, totalSweepLength);
+                    octaveShift = sweepIndex / notesPerOctaveSweep;
+                    linearIndex = sweepIndex % notesPerOctaveSweep;
+                    break;
+                }
+                case coolsynth::parameters::ArpPatternChoice::diverge:
+                {
+                    const int stepIndex = melodicStepIndex % totalSweepLength;
+                    const int sweepIndex = divergeIndex(stepIndex, totalSweepLength);
+                    octaveShift = sweepIndex / notesPerOctaveSweep;
+                    linearIndex = sweepIndex % notesPerOctaveSweep;
+                    break;
+                }
+                case coolsynth::parameters::ArpPatternChoice::inside:
+                {
+                    const int stepIndex = melodicStepIndex % totalSweepLength;
+                    octaveShift = stepIndex / notesPerOctaveSweep;
+                    linearIndex = convergeIndex(stepIndex % notesPerOctaveSweep,
+                                                notesPerOctaveSweep);
+                    break;
+                }
+                case coolsynth::parameters::ArpPatternChoice::outside:
+                {
+                    const int stepIndex = melodicStepIndex % totalSweepLength;
+                    octaveShift = stepIndex / notesPerOctaveSweep;
+                    linearIndex = (notesPerOctaveSweep - 1)
+                        - convergeIndex(stepIndex % notesPerOctaveSweep,
+                                        notesPerOctaveSweep);
+                    break;
+                }
+                case coolsynth::parameters::ArpPatternChoice::downUp:
+                case coolsynth::parameters::ArpPatternChoice::upThenDown:
+                case coolsynth::parameters::ArpPatternChoice::downThenUp:
+                case coolsynth::parameters::ArpPatternChoice::thumbUp:
+                case coolsynth::parameters::ArpPatternChoice::thumbDown:
+                case coolsynth::parameters::ArpPatternChoice::pinkyUp:
+                case coolsynth::parameters::ArpPatternChoice::pinkyDown:
+                case coolsynth::parameters::ArpPatternChoice::divergeUp:
+                {
+                    // CoolSynth 0.35.0 (D672): over the whole sweep, as Converge and Diverge
+                    const int sweepIndex = coolsynth::parameters::arpOrderIndex(pattern, melodicStepIndex, totalSweepLength);
+                    octaveShift = sweepIndex / notesPerOctaveSweep;
+                    linearIndex = sweepIndex % notesPerOctaveSweep;
+                    break;
+                }
+                default:
+                    break;
+            }
         }
     }
 
@@ -761,21 +861,7 @@ namespace coolsynth::synth
 
         // The walk's cycle, as the pattern walks melodicStepIndex (pickNextPatternNote).
         std::array<HeldEntry, maxArpLatchedNotes> ordered {};
-        const int n = buildOrderedWorkingSet(ordered);
-        const int octaves = juce::jlimit(1, 3, currentParameters.octaveRange);
-        const int total = n * octaves;
-        using Pattern = coolsynth::parameters::ArpPatternChoice;
-        if (n > 0)
-            switch (currentParameters.pattern)
-            {
-                case Pattern::upDown:     view.cycle = total > 1 ? 2 * total - 2 : 1; break;
-                case Pattern::chord:      view.cycle = octaves; break;
-                case Pattern::random:     view.cycle = 1; break;
-                case Pattern::randomWalk: view.cycle = juce::jmax(1, total - 1); break;
-                default:                  view.cycle = coolsynth::parameters::isArpOrder0350(currentParameters.pattern)
-                                                           ? coolsynth::parameters::arpOrderCycle(currentParameters.pattern, total) : total;
-                                          break;
-            }
+        view.cycle = cycleOf(buildOrderedWorkingSet(ordered));
 
         // Each loop's slot of the step just played.
         if (euclidOn())
@@ -796,6 +882,101 @@ namespace coolsynth::synth
             }
         }
         return view;
+    }
+
+    int Arpeggiator::cycleOf(int notes) const noexcept
+    {
+        if (notes <= 0)
+            return 0;
+        const int octaves = juce::jlimit(1, 3, currentParameters.octaveRange);
+        const int total = notes * octaves;
+        using Pattern = coolsynth::parameters::ArpPatternChoice;
+        switch (currentParameters.pattern)
+        {
+            case Pattern::upDown:     return total > 1 ? 2 * total - 2 : 1;
+            case Pattern::chord:      return octaves;
+            case Pattern::random:     return 1;
+            case Pattern::randomWalk: return juce::jmax(1, total - 1);
+            default:                  return coolsynth::parameters::isArpOrder0350(currentParameters.pattern)
+                                                 ? coolsynth::parameters::arpOrderCycle(currentParameters.pattern, total) : total;
+        }
+    }
+
+    int Arpeggiator::noteAt(const std::array<HeldEntry, maxArpLatchedNotes>& ordered, int notes, int index) const noexcept
+    {
+        using Pattern = coolsynth::parameters::ArpPatternChoice;
+        const auto pattern = currentParameters.pattern;
+        if (notes <= 0 || index < 0 || pattern == Pattern::random || pattern == Pattern::randomWalk || pattern == Pattern::chord)
+            return -1;
+        int octaveShift = 0, linearIndex = 0;
+        walkPlace(pattern, index, notes, juce::jlimit(1, 3, currentParameters.octaveRange), octaveShift, linearIndex);
+        return ordered[static_cast<size_t>(juce::jlimit(0, notes - 1, linearIndex))].noteNumber + 12 * octaveShift;
+    }
+
+    void Arpeggiator::beginRebuild() noexcept
+    {
+        std::array<HeldEntry, maxArpLatchedNotes> ordered {};
+        const int notes = buildOrderedWorkingSet(ordered);
+        walkKept = { melodicStepIndex, randomWalkIndex, randomIndex, randomOctave, pendingDraws, notes,
+                     melodicStepIndex > 0 ? noteAt(ordered, notes, melodicStepIndex - 1) : -1 };
+        heldNoteCount = 0;
+        nextHeldOrder = 0;
+        latchedNoteCount = 0;
+        nextLatchedOrder = 0;
+    }
+
+    void Arpeggiator::rebuildHeld(int noteNumber, float velocity) noexcept
+    {
+        if (noteNumber >= 0 && noteNumber <= 127)
+            addNoteToHeld(noteNumber, juce::jlimit(0.0f, 1.0f, velocity));
+    }
+
+    void Arpeggiator::rebuildLatched(int noteNumber, float velocity) noexcept
+    {
+        if (noteNumber >= 0 && noteNumber <= 127)
+            addNoteToLatched(noteNumber, juce::jlimit(0.0f, 1.0f, velocity));
+    }
+
+    void Arpeggiator::endRebuild() noexcept
+    {
+        // The walk goes on from where it is (the adds above restarted nothing that stays). The step just played, k of a
+        // cycle of n steps, is placed at the same share of the new cycle, k * n' / n rounded down; where the new notes
+        // have that step's note, at its step nearest that place (Up after E goes on to G, Down after G to E, whatever
+        // notes came or went), and the next step follows it. Whole cycles done are kept.
+        std::array<HeldEntry, maxArpLatchedNotes> ordered {};
+        const int notes = buildOrderedWorkingSet(ordered);
+        melodicStepIndex = walkKept.melodicStepIndex;
+        randomWalkIndex = walkKept.randomWalkIndex;
+        randomIndex = walkKept.randomIndex;
+        randomOctave = walkKept.randomOctave;
+        pendingDraws = walkKept.pendingDraws;
+        const int before = cycleOf(walkKept.notes), after = cycleOf(notes);
+        if (before > 0 && after > 0 && melodicStepIndex > 0
+            && currentParameters.pattern != coolsynth::parameters::ArpPatternChoice::chord)
+        {
+            const long long played = melodicStepIndex - 1;
+            const int share = static_cast<int>(played % before * after / before);
+            int place = share;
+            if (walkKept.lastNote >= 0)
+            {
+                int nearest = after;
+                for (int q = 0; q < after; ++q)
+                    if (noteAt(ordered, notes, q) == walkKept.lastNote)
+                        if (const int d = std::min(std::abs(q - share), after - std::abs(q - share)); d < nearest)
+                        {
+                            nearest = d;
+                            place = q;
+                        }
+            }
+            const long long moved = played / before * after + place + 1;
+            melodicStepIndex = static_cast<int>(juce::jmin(moved, static_cast<long long>(std::numeric_limits<int>::max() / 2)));
+        }
+        const int octaves = juce::jlimit(1, 3, currentParameters.octaveRange);
+        if (const int totalBefore = walkKept.notes * octaves, totalAfter = notes * octaves; totalBefore > 0 && totalAfter > 0)
+            randomWalkIndex = juce::jlimit(0, totalAfter - 1, randomWalkIndex * totalAfter / totalBefore);
+        // Random draws afresh over the new notes at the next step
+        if (currentParameters.pattern == coolsynth::parameters::ArpPatternChoice::random && notes != walkKept.notes)
+            pendingDraws = juce::jmax(pendingDraws, 1);
     }
 
     int Arpeggiator::stepSlotOf(long long k) const noexcept
@@ -939,77 +1120,6 @@ namespace coolsynth::synth
 
         switch (pattern)
         {
-            case coolsynth::parameters::ArpPatternChoice::up:
-            {
-                const int stepIndex = melodicStepIndex % totalSweepLength;
-                octaveShift = stepIndex / notesPerOctaveSweep;
-                linearIndex = stepIndex % notesPerOctaveSweep;
-                break;
-            }
-            case coolsynth::parameters::ArpPatternChoice::down:
-            {
-                const int stepIndex = melodicStepIndex % totalSweepLength;
-                octaveShift = (octaveRange - 1) - (stepIndex / notesPerOctaveSweep);
-                const int inOctaveIndex = stepIndex % notesPerOctaveSweep;
-                linearIndex = (notesPerOctaveSweep - 1) - inOctaveIndex;
-                break;
-            }
-            case coolsynth::parameters::ArpPatternChoice::upDown:
-            {
-                // Length without endpoint repeats: 2 * total - 2 when total > 1,
-                // else 1.
-                const int reflectedLength = totalSweepLength > 1
-                    ? (2 * totalSweepLength - 2)
-                    : 1;
-                const int reflectIndex = melodicStepIndex % reflectedLength;
-                int sweepIndex = reflectIndex;
-                if (reflectIndex >= totalSweepLength)
-                    sweepIndex = (2 * totalSweepLength - 2) - reflectIndex;
-
-                octaveShift = sweepIndex / notesPerOctaveSweep;
-                linearIndex = sweepIndex % notesPerOctaveSweep;
-                break;
-            }
-            case coolsynth::parameters::ArpPatternChoice::asPlayed:
-            {
-                const int stepIndex = melodicStepIndex % totalSweepLength;
-                octaveShift = stepIndex / notesPerOctaveSweep;
-                linearIndex = stepIndex % notesPerOctaveSweep;
-                break;
-            }
-            case coolsynth::parameters::ArpPatternChoice::converge:
-            {
-                const int stepIndex = melodicStepIndex % totalSweepLength;
-                const int sweepIndex = convergeIndex(stepIndex, totalSweepLength);
-                octaveShift = sweepIndex / notesPerOctaveSweep;
-                linearIndex = sweepIndex % notesPerOctaveSweep;
-                break;
-            }
-            case coolsynth::parameters::ArpPatternChoice::diverge:
-            {
-                const int stepIndex = melodicStepIndex % totalSweepLength;
-                const int sweepIndex = divergeIndex(stepIndex, totalSweepLength);
-                octaveShift = sweepIndex / notesPerOctaveSweep;
-                linearIndex = sweepIndex % notesPerOctaveSweep;
-                break;
-            }
-            case coolsynth::parameters::ArpPatternChoice::inside:
-            {
-                const int stepIndex = melodicStepIndex % totalSweepLength;
-                octaveShift = stepIndex / notesPerOctaveSweep;
-                linearIndex = convergeIndex(stepIndex % notesPerOctaveSweep,
-                                            notesPerOctaveSweep);
-                break;
-            }
-            case coolsynth::parameters::ArpPatternChoice::outside:
-            {
-                const int stepIndex = melodicStepIndex % totalSweepLength;
-                octaveShift = stepIndex / notesPerOctaveSweep;
-                linearIndex = (notesPerOctaveSweep - 1)
-                    - convergeIndex(stepIndex % notesPerOctaveSweep,
-                                    notesPerOctaveSweep);
-                break;
-            }
             case coolsynth::parameters::ArpPatternChoice::random:
             {
                 // One draw per move since the last trigger (the first trigger after a start draws once); with none,
@@ -1055,21 +1165,10 @@ namespace coolsynth::synth
             }
             case coolsynth::parameters::ArpPatternChoice::chord:
                 return -1;
-            case coolsynth::parameters::ArpPatternChoice::downUp:
-            case coolsynth::parameters::ArpPatternChoice::upThenDown:
-            case coolsynth::parameters::ArpPatternChoice::downThenUp:
-            case coolsynth::parameters::ArpPatternChoice::thumbUp:
-            case coolsynth::parameters::ArpPatternChoice::thumbDown:
-            case coolsynth::parameters::ArpPatternChoice::pinkyUp:
-            case coolsynth::parameters::ArpPatternChoice::pinkyDown:
-            case coolsynth::parameters::ArpPatternChoice::divergeUp:
-            {
-                // CoolSynth 0.35.0 (D672): over the whole sweep, as Converge and Diverge
-                const int sweepIndex = coolsynth::parameters::arpOrderIndex(pattern, melodicStepIndex, totalSweepLength);
-                octaveShift = sweepIndex / notesPerOctaveSweep;
-                linearIndex = sweepIndex % notesPerOctaveSweep;
+            default:
+                // the patterns that walk in a fixed order
+                walkPlace(pattern, melodicStepIndex, notesPerOctaveSweep, octaveRange, octaveShift, linearIndex);
                 break;
-            }
         }
 
         const auto& entry = ordered[static_cast<size_t>(juce::jlimit(0, notesPerOctaveSweep - 1, linearIndex))];

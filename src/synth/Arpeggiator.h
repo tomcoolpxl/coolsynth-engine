@@ -48,6 +48,16 @@ namespace coolsynth::synth
         void onNoteOff(int noteNumber) noexcept;
         void onAllNotesOff() noexcept;
 
+        /** The line built again from the keys (CoolSynth 0.43.0, v3/ArpKeys.h): beginRebuild empties the held and
+            latched notes and remembers where the walk is; rebuildHeld and rebuildLatched give them again, as a key
+            and a latched press would, with no clock or walk restarted; endRebuild puts the walk at the same place
+            of its cycle over the new notes (the step k of n is the step k * n' / n of n', whole cycles kept). The
+            notes ringing end by their gates. */
+        void beginRebuild() noexcept;
+        void rebuildHeld(int noteNumber, float velocity) noexcept;
+        void rebuildLatched(int noteNumber, float velocity) noexcept;
+        void endRebuild() noexcept;
+
         [[nodiscard]] bool isEnabled() const noexcept { return currentParameters.enabled; }
 
         // Writes up to maxEvents events into outEvents (already sorted by sampleOffset)
@@ -157,6 +167,10 @@ namespace coolsynth::synth
         int ownStepNote(int index, int octave, float& outVelocity, int& outKeyOffset) const noexcept;
         [[nodiscard]] bool isHeld(int noteNumber) const noexcept;
         void resetPatternWalkState() noexcept;
+        /** The walk's cycle in steps over `notes` notes (liveView's cycle), 0 with none. */
+        [[nodiscard]] int cycleOf(int notes) const noexcept;
+        /** The note step `index` of the walk plays over `ordered`, for a pattern of a fixed order; -1 for the others. */
+        [[nodiscard]] int noteAt(const std::array<HeldEntry, maxArpLatchedNotes>& ordered, int notes, int index) const noexcept;
         void updateEuclideanCycle() noexcept;
         [[nodiscard]] bool euclidOn() const noexcept;
         [[nodiscard]] bool triggersAt(long long k) const noexcept;
@@ -213,6 +227,12 @@ namespace coolsynth::synth
         int randomOctave = 0;
         int pendingDraws = 1;     // Random and Random Walk: the moves whose draws wait for the next trigger
         int melodicStepIndex = 0; // position within the melodic walk; restarts on a new chord
+        // The walk as beginRebuild found it (0.43.0): its place, its draws and the line's size then.
+        struct WalkKept
+        {
+            int melodicStepIndex = 0, randomWalkIndex = 0, randomIndex = 0, randomOctave = 0, pendingDraws = 1, notes = 0;
+            int lastNote = -1; // the note of the step before, -1 with none or no fixed order
+        } walkKept {};
         // The two loops (CoolSynth 0.29.0) and the clock's step: from the starting key on the arp's own clock, from the
         // song's start while a host plays.
         std::array<bool, 16> triggerCycle {};

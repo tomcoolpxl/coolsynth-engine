@@ -65,6 +65,21 @@ ctest --test-dir coolsynth-engine/build -C Debug --output-on-failure
   Off type through its type crossfade, so a source is silent and a filter or effect is passed by, without a click.
 - The arpeggiator takes each key's sample in its block: no step plays a key before it, and on its own clock the
   first key after silence starts the clock (CoolSynth's D416).
+- The arp follows a changed chord at once (CoolSynth 0.43.0, `src/synth/v3/ArpKeys.h`). Chord memory runs before the
+  arp, so the arp holds the chords' notes; `ArpKeys` keeps the keys it was given (velocity, host note, order) and the
+  Hold line's presses, each with the keys down at it. When the chord's notes change (type, on or off, a custom chord's
+  notes), the keys down take the new chord in chord memory (`ChordMemory::revoice`, no event), and the arp's held and
+  latched notes are built again as if the keys had been played with it:
+  - A key pressed again under Hold adds its notes again (D373); a note the keys down at a press already held is not
+    added, as when played. The line keeps the latest 64 presses; As Played keeps the press order and its 64 notes.
+  - The walk goes on from where it was (`Arpeggiator::endRebuild`): the step just played, k of a cycle of n steps, is
+    placed at k * n' / n of the new cycle, or at the nearest step there with the same note when the new notes have it,
+    and the next step follows. Up after E goes on to G, Down after G to E; As Played stays on the same key's notes.
+    Chord keeps its octave count; Random draws afresh; Random Walk keeps its share of the sweep.
+  - The step sounding ends by its gate; the next step plays from the new line. Strum does not apply to a rebuilt line.
+  - Chord off: the line becomes the keys themselves.
+  - Not while Learn is on or in the block after; not without the arp (held chords keep their notes then, as before).
+  - With the chord unchanged nothing reaches the arp: a sound plays bit for bit as before.
 - `src/sync`: the beat sync (CoolSynth's D361), our own code that keeps one tempo, beat grid and play state with
   other programs on the local network, wire-compatible with the protocol DAWs speak. Its own target,
   `coolsynth_sync`, which the engine links; an app uses `BeatSync` on the message thread and `BeatSyncAudio` on the

@@ -7,6 +7,7 @@
 
 #include "synth/Arpeggiator.h"
 #include "synth/HalfBand2x.h"
+#include "ArpKeys.h"
 #include "ChordMemory.h"
 #include "EffectRoutes.h"
 #include "GlobalModulators.h"
@@ -266,6 +267,7 @@ namespace coolsynth::synth::v3
         [[nodiscard]] int arpHeldNoteCountForTesting() const noexcept { return arpeggiator.getHeldNoteCountForTesting(); }
         [[nodiscard]] int arpLatchedNoteCountForTesting() const noexcept { return arpeggiator.getLatchedNoteCountForTesting(); }
         [[nodiscard]] int arpRingingNoteCountForTesting() const noexcept { return arpeggiator.getRingingNoteCountForTesting(); }
+        [[nodiscard]] Arpeggiator::LiveView arpViewForTesting() const noexcept { return arpeggiator.liveView(0, hostRate); }
         [[nodiscard]] const Lfo& globalLfoForTesting(int index) const noexcept { return globalLfos[static_cast<std::size_t>(index)]; }
         [[nodiscard]] double tempoForTesting() const noexcept { return chunkClock.bpm; }
         [[nodiscard]] const Envelope& globalEnvelopeForTesting() const noexcept { return globalEnvelope; }
@@ -364,6 +366,11 @@ namespace coolsynth::synth::v3
         std::vector<EngineMidiEvent> chordEvents;     // one chunk's events after chord memory
         std::vector<std::uint16_t> chordInputsBefore; // per chord event: the played events read by then
         Arpeggiator arpeggiator;
+        // The keys the arp was given and the chord it last built from them (0.43.0): a changed chord rebuilds its line.
+        ArpKeys arpKeys;
+        ChordShape arpShape {};
+        bool arpShapeKnown = false;
+        bool chordLearnBefore = false;
         VoiceGlobals globals;
         const HostModulation* hostModulation = nullptr; // 0.30.0
         int hostLayer = 0;

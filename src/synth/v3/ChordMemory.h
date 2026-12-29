@@ -17,7 +17,8 @@
     Every note-on becomes the chord's notes on that key; with Strum they follow one another
     (a positive time from the bottom up, a negative one from the top down), and the notes still
     waiting are dropped if the key goes up first. Each key remembers what it started, so its
-    release ends exactly those notes even if the chord type changed meanwhile. A note two keys
+    release ends exactly those notes even if the chord type changed meanwhile (under the arp, revoice
+    gives the keys the new chord: CoolSynth 0.43.0, ArpKeys.h). A note two keys
     share is struck again by the second key and ends when the last of them lets go. Everything
     that is not a note passes through in place; All Notes Off and All Sound Off also forget
     every key.
@@ -236,6 +237,41 @@ namespace coolsynth::synth::v3
             return result;
         }
 
+        /** The notes key `k` plays with `shape`, in the order struck (from the top down with a negative Strum); notes past
+            127 are left out. Returns how many. */
+        static int notesOf(int k, const ChordShape& shape, bool downwards, std::array<std::uint8_t, maxChordNotes>& notes) noexcept
+        {
+            int count = 0;
+            for (int i = 0; i < shape.count; ++i)
+                if (const int note = k + shape.semitones[static_cast<std::size_t>(i)]; note <= 127)
+                    notes[static_cast<std::size_t>(count++)] = static_cast<std::uint8_t>(note);
+            if (downwards)
+                std::reverse(notes.begin(), notes.begin() + count);
+            return count;
+        }
+
+        /** Every key down plays the chord `settings` makes now, at once and with no event (CoolSynth 0.43.0: the arp,
+            which was given the keys' notes again, follows a changed chord; its release then ends the new notes). The
+            notes a Strum still had waiting are struck with the rest. Not while learning. */
+        void revoice(const ChordSettings& settings) noexcept
+        {
+            if (learning)
+                return;
+            const ChordShape shape = chordShape(settings);
+            pendingCount = 0;
+            sounding.fill(0);
+            for (int k = 0; k < 128; ++k)
+            {
+                auto& key = keys[static_cast<std::size_t>(k)];
+                if (key.count == 0)
+                    continue;
+                key.count = static_cast<std::uint8_t>(notesOf(k, shape, settings.strumMs < 0.0f, key.notes));
+                key.started = static_cast<std::uint8_t>((1u << key.count) - 1u);
+                for (int i = 0; i < key.count; ++i)
+                    ++sounding[key.notes[static_cast<std::size_t>(i)]];
+            }
+        }
+
         [[nodiscard]] int pendingCountForTesting() const noexcept { return pendingCount; }
         [[nodiscard]] int soundingCountForTesting(int note) const noexcept { return sounding[static_cast<std::size_t>(std::clamp(note, 0, 127))]; }
 
@@ -306,14 +342,8 @@ namespace coolsynth::synth::v3
                 }
             }
 
-            const ChordShape shape = learning ? ChordShape {} : chordShape(settings);
             std::array<std::uint8_t, maxChordNotes> notes {};
-            int count = 0;
-            for (int i = 0; i < shape.count; ++i)
-                if (const int note = k + shape.semitones[static_cast<std::size_t>(i)]; note <= 127)
-                    notes[static_cast<std::size_t>(count++)] = static_cast<std::uint8_t>(note);
-            if (settings.strumMs < 0.0f)
-                std::reverse(notes.begin(), notes.begin() + count);
+            const int count = notesOf(k, learning ? ChordShape {} : chordShape(settings), settings.strumMs < 0.0f, notes);
 
             // A key struck again without a release in between: it keeps the notes the new chord
             // shares with the old one and lets the others go.
