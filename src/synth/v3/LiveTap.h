@@ -156,8 +156,9 @@ namespace coolsynth::synth::v3
         std::array<LiveLayer, 2> layers {};
         std::array<std::array<float, 12>, 6> master {}; // each master effect's values as processed: after the effect routes and Space
         float peakLeft = 0.0f, peakRight = 0.0f; // the playing sound alone, as it goes into the engine's sum
-        // The main output (CoolSynth's D382): every sounding unit summed, earlier sounds' tails included, after the soft
-        // clip; and 1 when the clip worked in the block (a sample above its threshold), else 0.
+        // The main output (CoolSynth's D382): every sounding unit summed, earlier sounds' tails included, after the
+        // limiter and the soft clip; and 1 when a sample came in past the knee in the block (the limiter or the clip
+        // worked, D696), else 0.
         float outputPeakLeft = 0.0f, outputPeakRight = 0.0f;
         std::int32_t outputClipped = 0;
         std::array<LiveTrace, 6> masterTraces {}; // WP10: each master effect's waveform, both layers' lowest note

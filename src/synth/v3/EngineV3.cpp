@@ -76,6 +76,7 @@ namespace coolsynth::synth::v3
         const int block = std::max(1, maxBlockSize);
         hostRate = std::max(1000.0, sampleRate);
         outputDc.prepare(hostRate);
+        outputLimiter.prepare(hostRate);
         // Every unit the seeds unit 0 always had (0x5EED and 0xB5EED), so rendered presets stay as they were: a sound's
         // random numbers are the sound's, whichever unit plays it (D222), as each unit reseeds when it takes a new one.
         for (int u = 0; u < unitsHeld; ++u)
@@ -120,6 +121,7 @@ namespace coolsynth::synth::v3
         controllers = {};
         sum.clear();
         outputDc.reset(); // the output's DC blocker from rest, as every sound is (D426)
+        outputLimiter.reset();
         killKind = Kill::none;
         soundOffWaiting = false;
         switchWaiting = false;
@@ -640,7 +642,9 @@ namespace coolsynth::synth::v3
             }
         }
 
-        // The soft clip, and before it the output's DC blocker (OutputDcBlocker, D426).
+        // The output's DC blocker (OutputDcBlocker, D426), the safety limiter (OutputLimiter, D696) and the soft clip.
+        // A sample past the knee still counts as clipped for the meter's red and the flight recorder: the player has
+        // turned the sound past its room, whichever of the two holds it.
         const int clippedBefore = clippedSamples;
         for (int i = 0; i < n; ++i)
         {
@@ -651,9 +655,18 @@ namespace coolsynth::synth::v3
                 sl[i] *= killGains[static_cast<std::size_t>(i)];
                 sr[i] *= killGains[static_cast<std::size_t>(i)];
                 if (killGains[static_cast<std::size_t>(i)] == 0.0f)
+                {
                     outputDc.reset(); // silent: what it held would ring on into the silence
+                    outputLimiter.reset(); // and the next sound starts at its own level
+                }
             }
-            clippedSamples += (std::abs(sl[i]) > 0.8f ? 1 : 0) + (std::abs(sr[i]) > 0.8f ? 1 : 0);
+            const float left = std::abs(sl[i]), right = std::abs(sr[i]);
+            clippedSamples += (left > 0.8f ? 1 : 0) + (right > 0.8f ? 1 : 0);
+            if (const float g = outputLimiter.next(std::max(left, right)); g != 1.0f)
+            {
+                sl[i] *= g;
+                sr[i] *= g;
+            }
             sl[i] = softClip(sl[i]);
             sr[i] = softClip(sr[i]);
         }

@@ -52,6 +52,61 @@ namespace coolsynth::synth::v3
         std::array<double, 2> in {}, out {};
     };
 
+    /** The main output's safety limiter (CoolSynth's D696), after the DC blocker and before the soft clip. Under the
+        soft clip's knee it does nothing at all (its gain is exactly 1), so a sound that stays under it is unchanged to
+        the bit. Over it, the gain of both sides together falls towards what holds the peak at the knee (a one-pole of
+        attackSeconds), stays there for holdSeconds and comes back over releaseSeconds: a sound turned up past the room
+        its preset leaves (the Boost, the layer's volume) gets quieter peaks instead of a waveshaper on every one of
+        them, which on a chord of bells crackled (intermodulation of their inharmonic partials). No look-ahead, so no
+        latency: what passes the knee during the attack meets the soft clip after it, the last guard, once per new and
+        higher peak. A safety valve, as Pianoteq's limiter is (D153): the levelled sounds never reach it at a normal
+        touch. The times are the ones that measured cleanest on the bells turned up 12 and 21 dB (D696): an instant
+        attack flattens the rise of each strike (a hard clip of a few samples), a slower one leaves more to the clip. */
+    struct OutputLimiter
+    {
+        static constexpr float threshold = 0.8f;       // the soft clip's knee
+        static constexpr double attackSeconds = 0.0003;
+        static constexpr double holdSeconds = 0.1;     // longer than a cycle of the lowest note: no ripple within a wave
+        static constexpr double releaseSeconds = 1.0;  // the time constant of the way back
+        void prepare(double rate) noexcept
+        {
+            attackStep = 1.0 - std::exp(-1.0 / (attackSeconds * rate));
+            holdSamples = std::max(1, static_cast<int>(std::lround(holdSeconds * rate)));
+            releaseStep = 1.0 - std::exp(-1.0 / (releaseSeconds * rate));
+            reset();
+        }
+        void reset() noexcept
+        {
+            gain = 1.0;
+            held = 0;
+        }
+        /** The gain for this sample, from the louder side's magnitude before the gain. */
+        float next(float magnitude) noexcept
+        {
+            const double wanted = magnitude > threshold ? static_cast<double>(threshold) / static_cast<double>(magnitude) : 1.0;
+            if (wanted < gain)
+            {
+                gain += (wanted - gain) * attackStep;
+                held = holdSamples;
+            }
+            else if (held > 0)
+                --held;
+            else if (gain < 1.0)
+            {
+                gain += (1.0 - gain) * releaseStep;
+                if (gain > 0.999999)
+                    gain = 1.0;
+            }
+            return static_cast<float>(gain);
+        }
+        [[nodiscard]] bool limiting() const noexcept { return gain < 1.0; }
+        double gain = 1.0;
+        int held = 0;
+        int holdSamples = 1;
+        double attackStep = 1.0;
+        double releaseStep = 1.0;
+    };
+
     class EngineV3 final
     {
     public:
@@ -286,8 +341,9 @@ namespace coolsynth::synth::v3
         bool prepared = false;
         float load = 0.0f;
         StageTiming slowest;      // flight recorder: the last block's slowest stage
-        int clippedSamples = 0;   // flight recorder: samples into the soft clipper's knee since last asked
+        int clippedSamples = 0;   // flight recorder: samples past the knee coming into the limiter since last asked
         double hostRate = 48000.0;
         OutputDcBlocker outputDc; // forgets where the kill fade reaches silence
+        OutputLimiter outputLimiter; // D696
     };
 }

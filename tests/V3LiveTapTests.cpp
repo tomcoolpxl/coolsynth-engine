@@ -486,8 +486,8 @@ static V3EightMacrosTests v3EightMacrosTests;
 
 /*
     The record's main output and effects (CoolSynth's D382): the output's peak is that of what the engine wrote, after
-    the sum of every sounding unit and the soft clip, earlier sounds' tails included; the clip's flag is up only in a
-    block where the clip worked; an effect's values are those it is processed with, after Space. A class of its own:
+    the sum of every sounding unit, the limiter and the soft clip, earlier sounds' tails included; the clip's flag is up
+    only in a block where the sound came in past the knee (D696); an effect's values are those it is processed with, after Space. A class of its own:
     many engines on one runTest's stack overflow it in MSVC Debug.
 */
 class V3LiveOutputTests final : public juce::UnitTest
@@ -586,9 +586,9 @@ public:
                     expectEquals(std::max(frame->outputPeakLeft, frame->outputPeakRight), peak);
                     const bool flag = frame->outputClipped != 0;
                     up += flag ? 1 : 0;
-                    // The clip leaves a sample of 0.8 or less as it is and bends one above: above 0.8 out means the clip
-                    // worked, and where it worked the output reaches 0.8.
-                    wrong += (peak > 0.8f && ! flag) || (flag && peak < 0.8f) ? 1 : 0;
+                    // The limiter and the clip leave a sample of 0.8 or less as it is (D696): above 0.8 out means the sound
+                    // came in past the knee, and where it did the limiter holds the output near the knee.
+                    wrong += (peak > 0.8f && ! flag) || (flag && peak < 0.7f) ? 1 : 0;
                     loudest = std::max(loudest, peak);
                     loudestBefore = std::max(loudestBefore, std::max(frame->peakLeft, frame->peakRight));
                 }
@@ -847,7 +847,12 @@ public:
                     if (which == Which::insert)
                         s.inserts[0][0] = InsertSettings::of(insertType::chorus);
                     if (which == Which::master)
+                    {
                         s.master[0] = InsertSettings::of(insertType::drive, { { 0, 0.6f } });
+                        // under the output's knee: the drive's loud part would otherwise leave the limiter's slow way
+                        // back (D696) in rig a alone, and the two would not meet bit for bit within the 2 s
+                        s.masterGainLinear = 0.5f;
+                    }
                     return s;
                 };
                 const juce::String name = which == Which::filter ? "P1" : which == Which::insert ? "I1" : "F1";
