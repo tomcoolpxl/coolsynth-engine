@@ -49,6 +49,14 @@ namespace coolsynth::synth::v3
         stopThread(4000);
     }
 
+    void UserLibrary::shutDown() { stopThread(4000); }
+
+    void UserLibrary::start()
+    {
+        if (! isThreadRunning())
+            startThread(juce::Thread::Priority::low);
+    }
+
     juce::File UserLibrary::folder() const
     {
         const juce::ScopedLock scoped(lock);

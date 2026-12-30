@@ -329,6 +329,21 @@ namespace coolsynth::synth::v3
         startThread(juce::Thread::Priority::low);
     }
 
+    void SampleLibrary::shutDown()
+    {
+        stopThread(4000);
+        decoders.reset();
+        dropAll();
+        memory.release();
+        planned = false;
+    }
+
+    void SampleLibrary::start()
+    {
+        if (! isThreadRunning())
+            startThread(juce::Thread::Priority::low);
+    }
+
     void SampleLibrary::prepareMemory() noexcept
     {
         memoryWanted.store(true, std::memory_order_relaxed);

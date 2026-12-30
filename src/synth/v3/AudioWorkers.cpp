@@ -160,6 +160,11 @@ namespace coolsynth::synth::v3
 
     AudioWorkers::~AudioWorkers()
     {
+        stopWorkers();
+    }
+
+    void AudioWorkers::stopWorkers()
+    {
         stopping.store(true, std::memory_order_release);
         generation.fetch_add(1, std::memory_order_acq_rel);
 #if JUCE_WINDOWS
@@ -169,6 +174,17 @@ namespace coolsynth::synth::v3
 #endif
         for (auto& worker : workers)
             worker->stopThread(2000);
+    }
+
+    void AudioWorkers::shutDown()
+    {
+        const juce::ScopedLock lock(prepareLock);
+        if (! prepared)
+            return;
+        stopWorkers();
+        workers.clear();
+        prepared = false;
+        stopping.store(false, std::memory_order_release);
     }
 
     void AudioWorkers::prepare()

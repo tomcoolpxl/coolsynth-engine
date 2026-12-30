@@ -69,6 +69,10 @@ namespace coolsynth::diag
 
         /** Starts writing to a new log file, once; later calls do nothing. Message thread or any thread. */
         void start();
+        /** Message thread, when the program's last plugin goes: the writer stopped, what waits written and the file
+            closed, so no thread of the recorder runs when a host unloads the plugin (SampleLibrary::shutDown). A
+            later start() begins a new file. */
+        void stop();
         [[nodiscard]] bool running() const noexcept { return started.load(std::memory_order_acquire); }
         [[nodiscard]] juce::File logFile() const { return file; }
 
