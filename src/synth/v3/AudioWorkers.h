@@ -51,9 +51,6 @@ namespace coolsynth::synth::v3
 
         /** Message thread: makes sure the pool exists and has its workers. */
         void prepare();
-        /** Message thread: the workers stopped and gone when the program's last plugin goes, as
-            SampleLibrary::shutDown; the next prepare makes them again. Only while no block is rendered. */
-        void shutDown();
         [[nodiscard]] int workerCount() const noexcept { return static_cast<int>(workers.size()); }
         [[nodiscard]] const CpuLayout& cpu() const noexcept { return layout; }
 
@@ -107,7 +104,6 @@ namespace coolsynth::synth::v3
         std::atomic<bool> busy { false }; // one engine at a time uses the helpers
         bool prepared = false;
         juce::CriticalSection prepareLock;
-        void stopWorkers();
         friend class Worker;
     };
 }

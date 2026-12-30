@@ -131,12 +131,6 @@ namespace coolsynth::synth::v3
         /** Points the library somewhere else, forgets what was read and gives the sample memory back. Only while
             nothing is playing. */
         void setRoot(const juce::File& folder);
-        /** Stops the loader and its decoders, forgets what was read and gives the sample memory back, when the
-            program's last plugin goes: no thread of the library is still running when a host unloads the plugin
-            (JUCE's threads are detached, so one stopped by a static's destructor at the unload still runs the
-            library's code as it is unmapped). start() starts the loader again. Only while nothing is playing. */
-        void shutDown();
-        void start();
 
         /** Takes the sample memory now, in the background (the app calls it at start; else the first ask does). */
         void prepareMemory() noexcept;

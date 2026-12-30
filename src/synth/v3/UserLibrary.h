@@ -86,10 +86,6 @@ namespace coolsynth::synth::v3
 
         static UserLibrary& instance();
 
-        /** Stops the loader when the program's last plugin goes, as SampleLibrary::shutDown; start() starts it again. */
-        void shutDown();
-        void start();
-
         /** The player's own folder, where new files go: Documents/CoolSynth/My Samples, unless setFolder named another. */
         [[nodiscard]] juce::File folder() const;
         /** The older User folder, "User" inside the sample library's root, still read after folder(); once setFolder

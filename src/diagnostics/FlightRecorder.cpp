@@ -240,17 +240,6 @@ namespace coolsynth::diag
 
     void FlightRecorder::flush() { drain(); }
 
-    void FlightRecorder::stop()
-    {
-        if (! running())
-            return;
-        stopThread(2000);
-        flush();
-        started.store(false, std::memory_order_release);
-        const juce::ScopedLock lock(writeLock);
-        out.reset();
-    }
-
     void FlightRecorder::run()
     {
         // Once a second, the program's memory: a line when pages were faulted in or the working set moved by a
