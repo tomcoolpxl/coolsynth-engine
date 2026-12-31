@@ -339,7 +339,11 @@ public:
             const auto fmStandard = best(fm, false, 0);
             line("FM4, Standard", fmStandard, empty);
             line("FM4, High", best(fm, true, 0), fmStandard);
-            line("empty voices, High", best(base(), true, 0), empty);
+            const auto emptyHigh = best(base(), true, 0);
+            line("empty voices, High", emptyHigh, empty);
+            auto strings = base();
+            strings.voice.generators[0] = generatorOf(generatorType::string, { { StringGenerator::decay, 10.0f } });
+            line("String, High", best(strings, true, 0), emptyHigh); // the slowest block is the one with the strikes
         }
 
         // Each effect once for the sound, at its defaults, on a loud stereo signal; Pitch in both modes.

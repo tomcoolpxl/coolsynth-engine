@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <span>
 
@@ -25,7 +26,8 @@
 
     A pluck injects one period of excitation into the loop. Noise: through a low-pass whose
     cutoff is counted in harmonics of the note (Pick: 1.5 harmonics, soft, to 40, bright); every
-    pluck is a little different and has a breath of noise in it, a plectrum or a nail. Click: one
+    pluck is a little different and has a breath of noise in it, a plectrum or a nail. The balance of
+    its harmonics is drawn afresh each time, their loudness together is not (PluckEvening). Click: one
     smooth pulse, half a period wide at Pick 0 and a twentieth at Pick 1; its harmonics fall
     away steeply and the same way every time, the pad of a finger. A recorded harp's first ten
     harmonics match the wide pulse within a few decibels and are 20 to 60 dB under the noise
@@ -37,6 +39,244 @@
 */
 namespace coolsynth::synth::v3
 {
+    /*
+        Even loudness from one noise pluck to the next (CoolSynth's decision D713).
+
+        A burst of noise draws the strength of every harmonic at random, and the note is as loud as the few harmonics
+        that ring on: equal notes were 1 dB apart at C3 and over 2 dB at C6 (standard deviation), as a high string keeps
+        fewer of them. At the strike the burst about to be played is run through once, from a copy of the random
+        numbers' state, and its first harmonics are measured, each weighed by what Pick Position lets out, by what the
+        loop keeps of it over the first 300 ms, and a little less the higher it is, as most sounds have a low-pass after
+        the string. One gain then brings their loudness together to what this pluck has on
+        average. A harmonic takes the gain by the share it rings on: the ones that last take all of it, the quick ones of
+        the attack stay as drawn, and the balance between the harmonics stays as random as it was.
+
+        The correction is those harmonics added to the burst, rising over the first period and falling over the second:
+        each period the loop then holds the whole of it, and it starts and ends at nothing. A strike while one still runs
+        lets the old one fall from where it is.
+    */
+    class PluckEvening final
+    {
+    public:
+        /** Everything the burst and the string will be at the strike, in the generator's own terms. */
+        struct Strike
+        {
+            std::uint32_t rng;
+            float state, coefficient; // the pick's low-pass
+            int length;               // the burst, samples
+            double period, hz, sampleRate;
+            float damping, loopGain;  // the loop's low-pass and gain
+            double delay, tap;        // the loop's read and Pick Position's, samples back
+        };
+
+        /** The next random number, -1..1. */
+        static float randomAfter(std::uint32_t& rng) noexcept
+        {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            return static_cast<float>(rng >> 8) * (2.0f / 16777216.0f) - 1.0f;
+        }
+
+        void reset() noexcept
+        {
+            at = 2.0f;
+            oldLevel = 0.0f;
+        }
+
+        [[nodiscard]] bool running() const noexcept { return at < 2.0f; }
+
+        /** The correction's next sample, in the units of the pick's low-pass. */
+        float next() noexcept
+        {
+            float out = sumOf(now) * (at < 1.0f ? at : 2.0f - at);
+            rotate(now, rotation);
+            if (oldLevel > 0.0f)
+            {
+                out += sumOf(old) * oldLevel;
+                rotate(old, rotation);
+                oldLevel -= step;
+            }
+            at += step;
+            return out;
+        }
+
+        void strike(const Strike& s) noexcept
+        {
+            leaveOld();
+            now = {};
+            step = static_cast<float>(1.0 / s.period);
+            at = 0.0f;
+
+            using Complex = std::complex<double>;
+            const double omega = 2.0 * juce::MathConstants<double>::pi * s.hz / s.sampleRate;
+            const auto count = static_cast<std::size_t>(std::clamp(audibleHz / s.hz, 1.0, static_cast<double>(harmonics)));
+
+            // The burst, summed in blocks of at most an eighth of the highest harmonic's own period.
+            const int block = std::max(1, static_cast<int>(s.period / (8.0 * harmonics)));
+            Bank burst {}, phasor {}, perBlock {};
+            const Complex blockTurn = std::polar(1.0, -omega * block), centre = std::polar(1.0, -0.5 * omega * (block - 1));
+            const Complex sampleTurn = std::polar(1.0, omega);
+            Complex turnOfBlock = blockTurn, start = centre, turnOfSample = sampleTurn;
+            for (std::size_t k = 0; k < harmonics; ++k)
+            {
+                perBlock.set(k, turnOfBlock);
+                phasor.set(k, start);
+                rotation.set(k, turnOfSample);
+                turnOfBlock *= blockTurn;
+                start *= centre;
+                turnOfSample *= sampleTurn;
+            }
+            std::uint32_t rng = s.rng;
+            float state = s.state;
+            for (int i = 0; i < s.length; i += block)
+            {
+                float sum = 0.0f;
+                for (int j = std::min(block, s.length - i); j > 0; --j)
+                {
+                    state += (randomAfter(rng) - state) * s.coefficient;
+                    sum += state;
+                }
+                for (std::size_t k = 0; k < harmonics; ++k)
+                {
+                    burst.re[k] += sum * phasor.re[k];
+                    burst.im[k] += sum * phasor.im[k];
+                }
+                rotate(phasor, perBlock);
+            }
+
+            // What of each harmonic is heard over the window (its energy, the comb and the passes round the loop), and what
+            // a burst from this low-pass holds of it on average: the sum over its random numbers of what each one leaves.
+            const double passes = std::max(1.0, windowSeconds * s.hz);
+            const double keep = 1.0 - static_cast<double>(s.coefficient);
+            const double keepAll = std::pow(keep, s.length);
+            const double squares = keep * keep * (1.0 - keepAll * keepAll) / (1.0 - keep * keep);
+            const double readAt = std::ceil(s.delay) - s.delay; // the loop's 4-point read: its loss by where it reads
+            const double r0 = ((-0.5 * readAt + 1.0) * readAt - 0.5) * readAt, r1 = (1.5 * readAt - 2.5) * readAt * readAt + 1.0;
+            const double r2 = ((-1.5 * readAt + 2.0) * readAt + 0.5) * readAt, r3 = (0.5 * readAt - 0.5) * readAt * readAt;
+            const Complex one = std::polar(1.0, -omega), oneTap = std::polar(1.0, -omega * s.tap), oneBurst = std::polar(1.0, -omega * s.length);
+            Complex z = one, tap = oneTap, whole = oneBurst;
+            std::array<double, harmonics> heard {}, share {};
+            double drawn = 0.0, mean = 0.0, meanSquares = 0.0, longest = 0.0;
+            for (std::size_t k = 0; k < count; ++k)
+            {
+                const double pass = std::norm(s.loopGain * (1.0 - static_cast<double>(s.damping)) / (1.0 - static_cast<double>(s.damping) * z)
+                                              * (r0 * z + r1 + (r2 + r3 * std::conj(z)) * std::conj(z)));
+                share[k] = pass < 1.0 - 1.0e-9 ? (1.0 - std::pow(pass, passes)) / (1.0 - pass) : passes;
+                longest = std::max(longest, share[k]);
+                const double weight = share[k] * std::norm(1.0 - tap) * std::pow(static_cast<double>(k + 1), -lowerCountMore);
+
+                const Complex q = keep * z, qAll = keepAll * whole;
+                const double fresh = static_cast<double>(s.coefficient) * s.coefficient / 3.0
+                                     * (s.length - 2.0 * (q * (1.0 - qAll) / (1.0 - q)).real() + squares);
+                const double left = static_cast<double>(s.state) * s.state * std::norm(keep * (1.0 - qAll)); // of the pluck before
+                const double expected = weight * (fresh + left) / std::norm(1.0 - q);
+
+                const double harmonic = 0.5 * omega * static_cast<double>(k + 1);
+                const double blockLoss = std::sin(block * harmonic) / (block * std::sin(harmonic));
+                burst.re[k] = static_cast<float>(burst.re[k] / blockLoss);
+                burst.im[k] = static_cast<float>(burst.im[k] / blockLoss);
+                heard[k] = weight * (static_cast<double>(burst.re[k]) * burst.re[k] + static_cast<double>(burst.im[k]) * burst.im[k]);
+
+                drawn += heard[k];
+                mean += expected;
+                meanSquares += expected * expected;
+                z *= one;
+                tap *= oneTap;
+                whole *= oneBurst;
+            }
+            if (! (drawn > 0.0 && mean > 0.0))
+                return;
+
+            // The target is the average in dB, not in energy, so the sound keeps its level: a sum of n equal random
+            // energies lies ln(n) - digamma(n) under its mean, n being how many harmonics count here.
+            const double n = mean * mean / meanSquares;
+            const double target = std::log(mean) - 0.5 / n - 1.0 / (12.0 * n * n);
+            constexpr double most = mostGainDb * 0.11512925464970229; // dB to the logarithm of a gain
+            double gain = 0.0;                                       // the logarithm of the gain, found by Newton's steps
+            for (int i = 0; i < 12; ++i)
+            {
+                double energy = 0.0, slope = 0.0;
+                for (std::size_t k = 0; k < count; ++k)
+                {
+                    const double e = heard[k] * std::exp(2.0 * share[k] / longest * gain);
+                    energy += e;
+                    slope += 2.0 * share[k] / longest * e;
+                }
+                const double move = (target - std::log(energy)) * energy / slope;
+                gain = std::clamp(gain + move, -most, most);
+                if (std::abs(move) < 1.0e-4)
+                    break;
+            }
+
+            for (std::size_t k = 0; k < count; ++k)
+            {
+                const auto add = static_cast<float>(2.0 / s.period * (std::exp(share[k] / longest * gain) - 1.0));
+                now.re[k] = add * burst.re[k]; // the harmonic as drawn, times what its gain adds
+                now.im[k] = add * burst.im[k];
+            }
+        }
+
+    private:
+        // Measured (D713): fewer harmonics leave the bass less even, more cost more at the strike; a shorter window leaves
+        // the 300 ms less even; a gain held to 20 dB leaves the highest keys less even, 30 dB is as good as none. The harmonics
+        // count by k^-0.25: evenly counted, a string behind a low-pass is less even; by k^-0.5, every string is.
+        static constexpr std::size_t harmonics = 32;
+        static constexpr double windowSeconds = 0.3;
+        static constexpr double audibleHz = 20000.0;
+        static constexpr double mostGainDb = 30.0;
+        static constexpr double lowerCountMore = 0.25;
+
+        struct Bank
+        {
+            // plain arrays: the compiler takes them four at a time in the optimised Debug build too
+            alignas(16) float re[harmonics] {};
+            alignas(16) float im[harmonics] {};
+
+            void set(std::size_t k, std::complex<double> v) noexcept
+            {
+                re[k] = static_cast<float>(v.real());
+                im[k] = static_cast<float>(v.imag());
+            }
+        };
+
+        static void rotate(Bank& bank, const Bank& by) noexcept
+        {
+            for (std::size_t k = 0; k < harmonics; ++k)
+            {
+                const float re = bank.re[k] * by.re[k] - bank.im[k] * by.im[k];
+                bank.im[k] = bank.re[k] * by.im[k] + bank.im[k] * by.re[k];
+                bank.re[k] = re;
+            }
+        }
+
+        /** What still runs, as it stands, falls to nothing over a period of its own while the new one rises. */
+        void leaveOld() noexcept
+        {
+            const float level = ! running() ? 0.0f : at < 1.0f ? at : 2.0f - at;
+            const float before = std::max(0.0f, oldLevel);
+            oldLevel = level > 0.0f || before > 0.0f ? 1.0f : 0.0f;
+            for (std::size_t k = 0; k < harmonics; ++k)
+            {
+                old.re[k] = now.re[k] * level + old.re[k] * before;
+                old.im[k] = now.im[k] * level + old.im[k] * before;
+            }
+        }
+
+        static float sumOf(const Bank& bank) noexcept
+        {
+            float lanes[4] {};
+            for (std::size_t k = 0; k < harmonics; k += 4)
+                for (std::size_t lane = 0; lane < 4; ++lane)
+                    lanes[lane] += bank.re[k + lane];
+            return lanes[0] + lanes[1] + (lanes[2] + lanes[3]);
+        }
+
+        Bank now, old, rotation;
+        float at = 2.0f, step = 0.0f; // how far now's rise and fall are, in periods
+        float oldLevel = 0.0f;        // old's, falling to 0
+    };
+
     class StringGenerator final
     {
     public:
@@ -91,6 +331,7 @@ namespace coolsynth::synth::v3
             write = 0;
             loopState = exciteState = dcIn = dcOut = 0.0f;
             exciteRemaining = exciteTotal = 0;
+            evening.reset();
             strikePending = false;
             gateOpen = false;
             primed = false;
@@ -123,6 +364,19 @@ namespace coolsynth::synth::v3
             return omega > 0.0 ? std::atan2(a * std::sin(omega), 1.0 - a * std::cos(omega)) / omega : a / (1.0 - a);
         }
 
+        /** The loop low-pass's coefficient at the voices' rate, for one meant for 96 kHz. A one-pole low-pass takes
+            1 + 4a / (1 - a)^2 * sin^2(omega / 2) of a harmonic's energy each time round, and at twice the rate the sine is
+            half as large: the same coefficient lets the string ring longer. So a / (1 - a)^2 goes by the square of the rate
+            (CoolSynth's D715). 88.2 and 96 kHz, the voices at Quality Standard, keep the coefficient as it is. */
+        [[nodiscard]] static float dampingAtRate(float a, double rate) noexcept
+        {
+            const double times = std::exp2(std::round(std::log2(rate / 96000.0)));
+            if (times == 1.0 || a <= 0.0f)
+                return a;
+            const double k = times * times * static_cast<double>(a) / ((1.0 - static_cast<double>(a)) * (1.0 - static_cast<double>(a)));
+            return static_cast<float>((2.0 * k + 1.0 - std::sqrt(4.0 * k + 1.0)) / (2.0 * k));
+        }
+
         void process(float* left, float* right, int numSamples, const SlotParams& params) noexcept
         {
             if (line.size() < static_cast<std::size_t>(length) || length < 16)
@@ -135,7 +389,7 @@ namespace coolsynth::synth::v3
             const double hz = juce::jlimit(static_cast<double>(lowestHz), 0.2 * sampleRate, static_cast<double>(params.frequencyHz));
             const double period = sampleRate / hz;
             const double omega = 2.0 * juce::MathConstants<double>::pi * hz / sampleRate;
-            const float a = 0.9f * juce::jlimit(0.0f, 1.0f, params.p[damping]);
+            const float a = dampingAtRate(0.9f * juce::jlimit(0.0f, 1.0f, params.p[damping]), sampleRate);
             const double targetDelay = juce::jlimit(2.0, static_cast<double>(length - 4), period - loopFilterDelay(a, omega));
 
             double t60 = juce::jlimit(0.1, 20.0, static_cast<double>(params.p[decay]));
@@ -161,6 +415,9 @@ namespace coolsynth::synth::v3
                 exciteTotal = std::max(8, static_cast<int>(std::ceil(period)));
                 exciteRemaining = exciteTotal;
                 strikePending = false;
+                if (! click)
+                    evening.strike({ rng, exciteState, exciteCoefficient, exciteTotal, period, hz, sampleRate, a, loopGain,
+                                     targetDelay, targetTap });
             }
             if (! primed)
             {
@@ -205,6 +462,9 @@ namespace coolsynth::synth::v3
                     }
                     --exciteRemaining;
                 }
+
+                if (evening.running())
+                    excite += 0.6f * exciteMakeup * evening.next();
 
                 const float delayed = read(delay);
                 loopState = (1.0f - a) * delayed + a * loopState;
@@ -258,13 +518,7 @@ namespace coolsynth::synth::v3
             return ((c3 * t + c2) * t + c1) * t + x0;
         }
 
-        float nextRandom() noexcept
-        {
-            rng ^= rng << 13;
-            rng ^= rng >> 17;
-            rng ^= rng << 5;
-            return static_cast<float>(rng >> 8) * (2.0f / 16777216.0f) - 1.0f;
-        }
+        float nextRandom() noexcept { return PluckEvening::randomAfter(rng); }
 
         double sampleRate = 96000.0;
         int length = 0;
@@ -280,6 +534,7 @@ namespace coolsynth::synth::v3
         std::array<float, 4> ring {};
         unsigned int cursor = 0;
         std::uint32_t rng = 1, rngStart = 1;
+        PluckEvening evening;
         std::span<float> line, signalTrack;
         GeneratorLink input {};
     };
