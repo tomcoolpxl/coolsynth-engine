@@ -85,6 +85,9 @@ ctest --test-dir coolsynth-engine/build -C Debug --output-on-failure
 - A latched arp's key presses may go on in the next sound (CoolSynth's D712), and only while the program calls
   `EngineV3::carryArpLineSince` before each render: a program that never calls it hears every sound change end the arp,
   as before. No voice, gate or unit crosses; the class comment in `EngineV3.h` lists what ends the line.
+- A phrase a program plays to let a sound be heard marks its note-ons `EngineMidiEvent::audition` and, for as long as it
+  plays, sets `EngineTransportInfo::auditionPlays` (CoolSynth's D719): a latched arp then plays it in its line's place and
+  never keeps its notes. Without the marks they are keys like any other.
 - `src/sync`: the beat sync (CoolSynth's D361), our own code that keeps one tempo, beat grid and play state with
   other programs on the local network, wire-compatible with the protocol DAWs speak. Its own target,
   `coolsynth_sync`, which the engine links; an app uses `BeatSync` on the message thread and `BeatSyncAudio` on the

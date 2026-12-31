@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
 
 #include <juce_core/juce_core.h>
 
@@ -221,6 +222,7 @@ namespace coolsynth::synth
         previousHostIsPlaying = false;
         quietAfterHostStop = false;
         previousEnabled = false;
+        phraseLeads = phraseOver = false;
     }
 
     void Arpeggiator::setSeedForTesting(uint64_t seed) noexcept
@@ -259,14 +261,44 @@ namespace coolsynth::synth
     void Arpeggiator::setTransportInfo(const EngineTransportInfo& transport) noexcept
     {
         currentTransport = transport;
+        phraseOver = phraseOver && transport.auditionPlays;
+        const bool led = std::exchange(phraseLeads, transport.auditionPlays && ! phraseOver);
+        if (led && ! phraseLeads && currentParameters.latch)
+        {
+            // the phrase is over: the line goes on from its first note, on the clock as it runs
+            melodicStepIndex = 0;
+            resetPatternWalkState();
+        }
     }
 
-    void Arpeggiator::onNoteOn(int noteNumber, float velocity, int sampleOffset) noexcept
+    void Arpeggiator::endPhrase() noexcept
+    {
+        phraseLeads = false;
+        phraseOver = true;
+        int kept = 0;
+        for (int i = 0; i < heldNoteCount; ++i)
+        {
+            auto entry = heldNotes[static_cast<size_t>(i)];
+            entry.audition = false;
+            if (entry.player)
+                heldNotes[static_cast<size_t>(kept++)] = entry;
+        }
+        heldNoteCount = kept;
+    }
+
+    void Arpeggiator::onNoteOn(int noteNumber, float velocity, int sampleOffset, bool audition) noexcept
     {
         const bool clampedNote = noteNumber >= 0 && noteNumber <= 127;
         if (! clampedNote)
             return;
-        quietAfterHostStop = false; // a key played while the host is stopped runs the arp at the host's tempo
+        if (audition && currentParameters.latch && ! phraseLeads)
+            return;
+        if (! audition)
+        {
+            quietAfterHostStop = false; // a key played while the host is stopped runs the arp at the host's tempo
+            if (currentParameters.latch && phraseLeads)
+                endPhrase();
+        }
         const int offset = juce::jmax(0, sampleOffset);
 
         // The first key on the arp's own clock starts the clock at its sample, as a hardware arp's key sync does
@@ -284,12 +316,12 @@ namespace coolsynth::synth
             notesByStep = arpStepsAll(-1);
         }
 
-        if (currentParameters.latch && heldNoteCount == 0)
+        if (currentParameters.latch && ! audition && ! playerHoldsAny())
             clearLatched();
 
         // A key that is down cannot be pressed again: a second note-on for it is the same press, not a new step.
-        const bool newPress = ! isHeld(noteNumber);
-        addNoteToHeld(noteNumber, velocity, offset);
+        const bool newPress = ! audition && ! isHeldByPlayer(noteNumber);
+        addNoteToHeld(noteNumber, velocity, offset, audition);
 
         if (currentParameters.latch && newPress)
             addNoteToLatched(noteNumber, velocity, offset);
@@ -303,10 +335,18 @@ namespace coolsynth::synth
             latchedNotes[static_cast<size_t>(i)].blockOffset = 0;
     }
 
-    bool Arpeggiator::isHeld(int noteNumber) const noexcept
+    bool Arpeggiator::isHeldByPlayer(int noteNumber) const noexcept
     {
         for (int i = 0; i < heldNoteCount; ++i)
-            if (heldNotes[static_cast<size_t>(i)].noteNumber == noteNumber)
+            if (const auto& entry = heldNotes[static_cast<size_t>(i)]; entry.player && entry.noteNumber == noteNumber)
+                return true;
+        return false;
+    }
+
+    bool Arpeggiator::playerHoldsAny() const noexcept
+    {
+        for (int i = 0; i < heldNoteCount; ++i)
+            if (heldNotes[static_cast<size_t>(i)].player)
                 return true;
         return false;
     }
@@ -398,8 +438,11 @@ namespace coolsynth::synth
         popRingingForBlock(outEvents, outEventCount, blockSamples, maxEvents);
         startWaitingHits(outEvents, outEventCount, blockSamples, maxEvents);
 
-        if (hostClock && ! hostSync && quietAfterHostStop)
+        if (hostClock && ! hostSync && quietAfterHostStop && ! phraseLeads)
+        {
+            internalClockArmed = false; // also after a phrase that ran it: the key that ends the quiet starts it
             return outEventCount;
+        }
 
         // A step of Div in beats, num / den (CoolSynth 0.29.0); a division of one beat's 1/den is today's x / den exactly.
         const auto beats = coolsynth::parameters::arpStepBeats(currentParameters.rate);
@@ -565,12 +608,13 @@ namespace coolsynth::synth
         return outEventCount;
     }
 
-    void Arpeggiator::addNoteToHeld(int noteNumber, float velocity, int blockOffset) noexcept
+    void Arpeggiator::addNoteToHeld(int noteNumber, float velocity, int blockOffset, bool audition) noexcept
     {
         for (int i = 0; i < heldNoteCount; ++i)
         {
             if (heldNotes[static_cast<size_t>(i)].noteNumber == noteNumber)
             {
+                (audition ? heldNotes[static_cast<size_t>(i)].audition : heldNotes[static_cast<size_t>(i)].player) = true;
                 heldNotes[static_cast<size_t>(i)].velocity = velocity;
                 heldNotes[static_cast<size_t>(i)].order = ++nextHeldOrder;
                 heldNotes[static_cast<size_t>(i)].blockOffset = blockOffset;
@@ -592,7 +636,7 @@ namespace coolsynth::synth
             melodicStepIndex = 0;
 
         heldNotes[static_cast<size_t>(heldNoteCount)] =
-            HeldEntry { noteNumber, velocity, ++nextHeldOrder, blockOffset };
+            HeldEntry { noteNumber, velocity, ++nextHeldOrder, blockOffset, ! audition, audition };
         ++heldNoteCount;
         resetPatternWalkState();
     }
@@ -647,9 +691,8 @@ namespace coolsynth::synth
     {
         clearLatched();
         for (int i = 0; i < heldNoteCount; ++i)
-            addNoteToLatched(heldNotes[static_cast<size_t>(i)].noteNumber,
-                             heldNotes[static_cast<size_t>(i)].velocity,
-                             heldNotes[static_cast<size_t>(i)].blockOffset);
+            if (const auto& entry = heldNotes[static_cast<size_t>(i)]; entry.player)
+                addNoteToLatched(entry.noteNumber, entry.velocity, entry.blockOffset);
     }
 
     void Arpeggiator::emitNoteOffsForAllRinging(EngineMidiEvent* outEvents,
@@ -779,27 +822,26 @@ namespace coolsynth::synth
         return note;
     }
 
+    int Arpeggiator::workingSet(std::array<HeldEntry, maxArpLatchedNotes>& notes) const noexcept
+    {
+        const bool phrase = playsPhrase();
+        if (currentParameters.latch && ! phrase && latchedNoteCount > 0)
+        {
+            std::copy_n(latchedNotes.begin(), latchedNoteCount, notes.begin());
+            return latchedNoteCount;
+        }
+        int count = 0;
+        for (int i = 0; i < heldNoteCount; ++i)
+            if (const auto& entry = heldNotes[static_cast<size_t>(i)]; ! currentParameters.latch || (phrase ? entry.audition : entry.player))
+                notes[static_cast<size_t>(count++)] = entry;
+        return count;
+    }
+
     int Arpeggiator::buildOrderedWorkingSet(std::array<HeldEntry, maxArpLatchedNotes>& ordered, bool lowToHigh) const noexcept
     {
-        const HeldEntry* workingSet = nullptr;
-        int workingSetSize = 0;
-
-        if (currentParameters.latch && latchedNoteCount > 0)
-        {
-            workingSet = latchedNotes.data();
-            workingSetSize = latchedNoteCount;
-        }
-        else if (heldNoteCount > 0)
-        {
-            workingSet = heldNotes.data();
-            workingSetSize = heldNoteCount;
-        }
-
-        if (workingSet == nullptr || workingSetSize <= 0)
+        int workingSetSize = workingSet(ordered);
+        if (workingSetSize <= 0)
             return 0;
-
-        for (int i = 0; i < workingSetSize; ++i)
-            ordered[static_cast<size_t>(i)] = workingSet[static_cast<size_t>(i)];
 
         // The line as pressed, every press of it.
         std::sort(ordered.data(),
@@ -848,12 +890,8 @@ namespace coolsynth::synth
             view.stepSlot = stepSlotOf(lastStep);
 
         // The notes as played: the latched line while latch holds one, else the keys held.
-        const bool latched = currentParameters.latch && latchedNoteCount > 0;
-        const HeldEntry* set = latched ? latchedNotes.data() : heldNotes.data();
-        const int size = latched ? latchedNoteCount : heldNoteCount;
         std::array<HeldEntry, maxArpLatchedNotes> asPlayed {};
-        for (int i = 0; i < size; ++i)
-            asPlayed[static_cast<size_t>(i)] = set[static_cast<size_t>(i)];
+        const int size = workingSet(asPlayed);
         std::sort(asPlayed.data(), asPlayed.data() + size, [](const HeldEntry& a, const HeldEntry& b) noexcept { return a.order < b.order; });
         view.noteCount = size;
         for (int i = 0; i < size; ++i)
@@ -925,10 +963,12 @@ namespace coolsynth::synth
         nextLatchedOrder = 0;
     }
 
-    void Arpeggiator::rebuildHeld(int noteNumber, float velocity) noexcept
+    void Arpeggiator::rebuildHeld(int noteNumber, float velocity, bool audition) noexcept
     {
+        if (audition && currentParameters.latch && ! phraseLeads)
+            return; // as onNoteOn
         if (noteNumber >= 0 && noteNumber <= 127)
-            addNoteToHeld(noteNumber, juce::jlimit(0.0f, 1.0f, velocity));
+            addNoteToHeld(noteNumber, juce::jlimit(0.0f, 1.0f, velocity), 0, audition);
     }
 
     void Arpeggiator::rebuildLatched(int noteNumber, float velocity) noexcept

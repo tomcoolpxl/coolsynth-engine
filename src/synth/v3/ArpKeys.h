@@ -19,7 +19,8 @@
     It follows the arp's own rules: the keys of a block go down before any goes up, a key ended and struck again in one
     block stays held; with Hold on a press with no key down starts a new line, and every press is a step of the line,
     a key pressed again too (CoolSynth's D373), but a note the keys down then already hold is not added again. A press
-    remembers which keys were down with it for that. The line keeps the latest maxArpLatchedNotes presses.
+    remembers which keys were down with it for that. The line keeps the latest maxArpLatchedNotes presses. A note of an
+    audition's phrase (EngineMidiEvent::audition, D719) is held as a key is and never pressed into the line.
 
     The line's presses can be handed out and taken in (Line): the only thing of a sound that crosses a sound change
     (EngineV3's carryArpLineSince), never a note, a gate or a unit.
@@ -94,6 +95,8 @@ namespace coolsynth::synth::v3
             for (int i = 0; i < order.count; ++i)
             {
                 const int k = order.keys[static_cast<std::size_t>(i)];
+                if ((keys[static_cast<std::size_t>(k)].arp & player) == 0)
+                    continue;
                 append(k, keys[static_cast<std::size_t>(k)].velocity, down);
                 set(down, k);
             }
@@ -103,18 +106,20 @@ namespace coolsynth::synth::v3
         void arpSwitched(bool on) noexcept
         {
             for (auto& key : keys)
-                key.arp = false;
+                key.arp = 0;
             if (! on)
                 return;
             std::array<std::uint8_t, 128> down {};
             int count = 0;
             for (int k = 0; k < 128; ++k)
-                if (keys[static_cast<std::size_t>(k)].down)
+                if (keys[static_cast<std::size_t>(k)].down != 0)
                     down[static_cast<std::size_t>(count++)] = static_cast<std::uint8_t>(k);
             std::sort(down.begin(), down.begin() + count, [this](std::uint8_t a, std::uint8_t b)
                       { return keys[a].downOrder < keys[b].downOrder; });
             for (int i = 0; i < count; ++i)
-                arpPress(down[static_cast<std::size_t>(i)]);
+                for (const auto by : { player, phrase })
+                    if (const int k = down[static_cast<std::size_t>(i)]; (keys[static_cast<std::size_t>(k)].down & by) != 0)
+                        arpPress(k, by);
         }
 
         /** One block's keys (before chord memory), the presses first and then the releases, as the arp takes them. */
@@ -125,13 +130,14 @@ namespace coolsynth::synth::v3
                 {
                     const int k = event.noteNumber & 127;
                     auto& key = keys[static_cast<std::size_t>(k)];
-                    if (! key.down)
+                    const auto by = event.audition ? phrase : player;
+                    if (key.down == 0)
                         key.downOrder = ++nextOrder;
-                    key.down = true;
+                    key.down = static_cast<std::uint8_t>(key.down | by);
                     key.velocity = std::clamp(event.value, 0.0f, 1.0f);
                     key.hostNote = event.hostNote;
                     if (arpOn)
-                        arpPress(k);
+                        arpPress(k, by);
                 }
             for (std::size_t at = 0; at < events.size(); ++at)
             {
@@ -144,12 +150,12 @@ namespace coolsynth::synth::v3
                     if (again)
                         continue;
                     auto& key = keys[static_cast<std::size_t>(event.noteNumber & 127)];
-                    key.down = key.arp = false;
+                    key.down = key.arp = 0;
                 }
                 else if (event.type == EngineMidiEventType::allNotesOff || event.type == EngineMidiEventType::allSoundOff)
                 {
                     for (auto& key : keys)
-                        key.down = key.arp = false; // the line stays, as the arp's latched notes do
+                        key.down = key.arp = 0; // the line stays, as the arp's latched notes do
                 }
             }
         }
@@ -164,8 +170,10 @@ namespace coolsynth::synth::v3
             {
                 const int k = order.keys[static_cast<std::size_t>(i)];
                 const int count = ChordMemory::notesOf(k, shape, downwards, notes);
-                for (int n = 0; n < count; ++n)
-                    arp.rebuildHeld(notes[static_cast<std::size_t>(n)], keys[static_cast<std::size_t>(k)].velocity);
+                for (const auto by : { player, phrase })
+                    if ((keys[static_cast<std::size_t>(k)].arp & by) != 0)
+                        for (int n = 0; n < count; ++n)
+                            arp.rebuildHeld(notes[static_cast<std::size_t>(n)], keys[static_cast<std::size_t>(k)].velocity, by == phrase);
             }
             if (latch)
                 for (int p = 0; p < pressCount; ++p)
@@ -191,23 +199,26 @@ namespace coolsynth::synth::v3
         /** Whether the arp holds a key or a line it could build again. */
         [[nodiscard]] bool anything() const noexcept
         {
-            return pressCount > 0 || std::any_of(keys.begin(), keys.end(), [](const Key& key) { return key.arp; });
+            return pressCount > 0 || std::any_of(keys.begin(), keys.end(), [](const Key& key) { return key.arp != 0; });
         }
 
         /** The host note key `k` came with, while the arp holds it; 0 otherwise. */
         [[nodiscard]] std::uint32_t arpHostNote(int k) const noexcept
         {
             const auto& key = keys[static_cast<std::size_t>(k & 127)];
-            return key.arp ? key.hostNote : 0u;
+            return key.arp != 0 ? key.hostNote : 0u;
         }
-        [[nodiscard]] bool arpHolds(int k) const noexcept { return keys[static_cast<std::size_t>(k & 127)].arp; }
+        [[nodiscard]] bool arpHolds(int k) const noexcept { return keys[static_cast<std::size_t>(k & 127)].arp != 0; }
         [[nodiscard]] int pressCountForTesting() const noexcept { return pressCount; }
 
     private:
+        // who holds a key, one bit each: the player, an audition's phrase (D719)
+        static constexpr std::uint8_t player = 1, phrase = 2;
+
         struct Key
         {
-            bool down = false;  // the key is down
-            bool arp = false;   // and the arp has it
+            std::uint8_t down = 0; // the key is down, by whom
+            std::uint8_t arp = 0;  // and the arp has it, by whom
             float velocity = 0.0f;
             std::uint32_t hostNote = 0;
             std::uint64_t downOrder = 0, arpOrder = 0;
@@ -224,28 +235,28 @@ namespace coolsynth::synth::v3
         {
             Order order;
             for (int k = 0; k < 128; ++k)
-                if (keys[static_cast<std::size_t>(k)].arp)
+                if (keys[static_cast<std::size_t>(k)].arp != 0)
                     order.keys[static_cast<std::size_t>(order.count++)] = static_cast<std::uint8_t>(k);
             std::sort(order.keys.begin(), order.keys.begin() + order.count, [this](std::uint8_t a, std::uint8_t b)
                       { return keys[a].arpOrder < keys[b].arpOrder; });
             return order;
         }
 
-        void arpPress(int k) noexcept
+        void arpPress(int k, std::uint8_t by) noexcept
         {
             Mask down {};
             bool any = false;
             for (int other = 0; other < 128; ++other)
-                if (keys[static_cast<std::size_t>(other)].arp)
+                if ((keys[static_cast<std::size_t>(other)].arp & player) != 0)
                 {
                     set(down, other);
                     any = true;
                 }
-            if (latchBefore && ! any)
+            if (latchBefore && by == player && ! any)
                 pressCount = 0; // a press with nothing held starts a new line
             auto& key = keys[static_cast<std::size_t>(k)];
-            const bool newPress = ! key.arp;
-            key.arp = true;
+            const bool newPress = by == player && (key.arp & player) == 0;
+            key.arp = static_cast<std::uint8_t>(key.arp | by);
             key.arpOrder = ++nextOrder;
             if (latchBefore && newPress)
                 append(k, key.velocity, down);

@@ -432,8 +432,9 @@ namespace coolsynth::synth::v3
             // Keys already down when the arp switches on now belong to it; the voices they started let go.
             for (int i = 0; i < heldCount; ++i)
             {
-                arpeggiator.onNoteOn(held[static_cast<std::size_t>(i)].note, held[static_cast<std::size_t>(i)].velocity);
-                arpGain = held[static_cast<std::size_t>(i)].gain;
+                const auto& h = held[static_cast<std::size_t>(i)];
+                arpeggiator.onNoteOn(h.note, h.velocity, 0, h.audition);
+                (h.audition && settings.arp.latch ? arpPhraseGain : arpGain) = h.gain;
             }
             heldCount = 0;
             for (std::size_t i = 0; i < voices.size(); ++i)
@@ -495,15 +496,15 @@ namespace coolsynth::synth::v3
                 {
                     keyHostNote[event.noteNumber & 127u] = event.hostNote; // its steps belong to it (0.30.0)
                     arpeggiator.onNoteOn(static_cast<int>(event.noteNumber), std::clamp(event.value, 0.0f, 1.0f),
-                                         std::clamp(event.sampleOffset, 0, n - 1));
-                    arpGain = event.gain;
+                                         std::clamp(event.sampleOffset, 0, n - 1), event.audition);
+                    (event.audition && settings.arp.latch ? arpPhraseGain : arpGain) = event.gain; // the line keeps its own (D719)
                 }
 
         std::array<EngineMidiEvent, coolsynth::synth::maxArpEventsPerBlock> arpEvents {};
         const int arpCount = arpeggiator.generateEventsForBlock(n, hostRate, arpEvents.data(), static_cast<int>(arpEvents.size()));
         // The arp's steps play at the share of the last key it was given in a velocity split (D190); 1 otherwise.
         for (int i = 0; i < arpCount; ++i)
-            arpEvents[static_cast<std::size_t>(i)].gain = arpGain;
+            arpEvents[static_cast<std::size_t>(i)].gain = arpeggiator.playsPhrase() ? arpPhraseGain : arpGain;
 
         if (arpEnabled)
         {
@@ -915,6 +916,7 @@ namespace coolsynth::synth::v3
                     phraseStartPending = true;
                 }
                 startGain = event.gain; // its share in a velocity split (D190); 1 otherwise
+                startAudition = event.audition;
                 if (settings.playMode == PlayMode::poly)
                     polyNoteOn(note, std::clamp(event.value, 0.0f, 1.0f), event.fromArp, settings);
                 else if (settings.playMode == PlayMode::kit)
@@ -1276,11 +1278,12 @@ namespace coolsynth::synth::v3
                 h.velocity = velocity;
                 h.order = ++counter;
                 h.gain = startGain;
+                h.audition = startAudition;
                 return;
             }
         }
         if (heldCount < maxHeldNotes)
-            held[static_cast<std::size_t>(heldCount++)] = { note, velocity, ++counter, startGain };
+            held[static_cast<std::size_t>(heldCount++)] = { note, velocity, ++counter, startGain, startAudition };
     }
 
     void Part::removeHeld(int note) noexcept

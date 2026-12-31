@@ -16,6 +16,7 @@ namespace coolsynth::synth
         bool hostIsPlaying = false;
         double hostBpm = 120.0;
         double hostPpqAtBlockStart = 0.0;
+        bool auditionPlays = false; // a phrase of audition notes plays in this block (EngineMidiEvent::audition, D719)
     };
 
     inline constexpr int maxArpHeldNotes = 16;
@@ -43,8 +44,11 @@ namespace coolsynth::synth
 
         /** A key, at `sampleOffset` in the block generateEventsForBlock makes next (CoolSynth's D416): no step plays it
             before that sample, and the first key on the arp's own clock (no host playing, nothing held, nothing latched
-            playing) starts the clock there, so its first note sounds at once. */
-        void onNoteOn(int noteNumber, float velocity, int sampleOffset = 0) noexcept;
+            playing) starts the clock there, so its first note sounds at once.
+            audition (CoolSynth's D719): the note is a phrase's, not a key of the player's, and never latched. With Hold
+            on the phrase plays in the line's place while the transport's auditionPlays says so, and the line then goes on
+            from its first note; a key pressed under it takes over at once, and the rest of the phrase is not heard. */
+        void onNoteOn(int noteNumber, float velocity, int sampleOffset = 0, bool audition = false) noexcept;
         void onNoteOff(int noteNumber) noexcept;
         void onAllNotesOff() noexcept;
 
@@ -54,7 +58,7 @@ namespace coolsynth::synth
             of its cycle over the new notes (the step k of n is the step k * n' / n of n', whole cycles kept). The
             notes ringing end by their gates. */
         void beginRebuild() noexcept;
-        void rebuildHeld(int noteNumber, float velocity) noexcept;
+        void rebuildHeld(int noteNumber, float velocity, bool audition = false) noexcept;
         void rebuildLatched(int noteNumber, float velocity) noexcept;
         void endRebuild() noexcept;
         /** A latched line just given whole (a rebuild) starts as its first key would start it: the walk and, on the arp's
@@ -65,6 +69,9 @@ namespace coolsynth::synth
         [[nodiscard]] bool isEnabled() const noexcept { return currentParameters.enabled; }
         /** On, with Hold on and a latched line to play. */
         [[nodiscard]] bool holdsLine() const noexcept { return currentParameters.enabled && currentParameters.latch && latchedNoteCount > 0; }
+
+        /** Hold on, and the steps play an audition's phrase in place of the line. */
+        [[nodiscard]] bool playsPhrase() const noexcept { return currentParameters.latch && phraseLeads; }
 
         // Writes up to maxEvents events into outEvents (already sorted by sampleOffset)
         // and advances internal clock by blockSamples. Returns the number written.
@@ -124,6 +131,8 @@ namespace coolsynth::synth
             float velocity = 0.0f;
             uint64_t order = 0;
             int blockOffset = 0; // where in this block the key went down; 0 for a key from an earlier block (D416)
+            bool player = true;    // a key of the player's
+            bool audition = false; // a note of an audition's phrase (D719); both when the two hold the same note
         };
 
         struct RingingEntry
@@ -142,7 +151,7 @@ namespace coolsynth::synth
             int gateSamples = 0;     // from its note-on to its note-off
         };
 
-        void addNoteToHeld(int noteNumber, float velocity, int blockOffset = 0) noexcept;
+        void addNoteToHeld(int noteNumber, float velocity, int blockOffset = 0, bool audition = false) noexcept;
         void removeNoteFromHeld(int noteNumber) noexcept;
         void addNoteToLatched(int noteNumber, float velocity, int blockOffset = 0) noexcept;
         /** After a block: every key's offset is from an earlier block now. */
@@ -166,12 +175,18 @@ namespace coolsynth::synth
                               int blockSamples,
                               int maxEvents) noexcept;
 
+        /** The notes the steps play now, in no order: with Hold the phrase's while it leads, else the line; without Hold
+            every note held. */
+        int workingSet(std::array<HeldEntry, maxArpLatchedNotes>& notes) const noexcept;
         /** lowToHigh: each note once, low to high, whatever the pattern (a step's own note, 0.35.0). */
         int buildOrderedWorkingSet(std::array<HeldEntry, maxArpLatchedNotes>& ordered, bool lowToHigh = false) const noexcept;
         /** A step's own note (0.35.0): the held note `index` from the lowest (round again past the notes held), `octave`
             octaves up or down; -1 with nothing held or past 0..127. */
         int ownStepNote(int index, int octave, float& outVelocity, int& outKeyOffset) const noexcept;
-        [[nodiscard]] bool isHeld(int noteNumber) const noexcept;
+        [[nodiscard]] bool isHeldByPlayer(int noteNumber) const noexcept;
+        [[nodiscard]] bool playerHoldsAny() const noexcept;
+        /** A key of the player's under an audition's phrase, with Hold on: the phrase's notes go. */
+        void endPhrase() noexcept;
         void resetPatternWalkState() noexcept;
         /** The walk's cycle in steps over `notes` notes (liveView's cycle), 0 with none. */
         [[nodiscard]] int cycleOf(int notes) const noexcept;
@@ -226,6 +241,9 @@ namespace coolsynth::synth
         // from the start, a key starts it at once, at the host's tempo.
         bool quietAfterHostStop = false;
         bool previousEnabled = false;
+        // An audition's phrase plays (EngineTransportInfo::auditionPlays) and no key of the player's took over from it.
+        bool phraseLeads = false;
+        bool phraseOver = false; // one did: until the phrase ends
 
         // Pattern walker state.
         int randomWalkIndex = 0;

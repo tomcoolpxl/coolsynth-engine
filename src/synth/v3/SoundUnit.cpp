@@ -388,7 +388,7 @@ namespace coolsynth::synth::v3
     }
 
     void SoundUnit::pushNote(int partIndex, EngineMidiEventType type, int note, float value, int offset, float gain,
-                             std::uint32_t hostNote) noexcept
+                             std::uint32_t hostNote, bool audition) noexcept
     {
         EngineMidiEvent event;
         event.type = type;
@@ -397,6 +397,7 @@ namespace coolsynth::synth::v3
         event.value = value;
         event.gain = gain;
         event.hostNote = hostNote;
+        event.audition = audition;
         pushEvent(partIndex, event);
     }
 
@@ -544,9 +545,9 @@ namespace coolsynth::synth::v3
                         if (plays)
                         {
                             played.push(event);
-                            if (settings.parts[index].arp.enabled)
+                            if (settings.parts[index].arp.enabled && ! event.audition)
                                 played.cut = played.stopped = false; // the arp's own again
-                            pushNote(p, EngineMidiEventType::noteOn, note, event.value, event.sampleOffset, gain, event.hostNote);
+                            pushNote(p, EngineMidiEventType::noteOn, note, event.value, event.sampleOffset, gain, event.hostNote, event.audition);
                             sent = static_cast<std::int8_t>(note);
                         }
                     }

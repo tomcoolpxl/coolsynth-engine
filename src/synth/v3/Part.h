@@ -305,6 +305,7 @@ namespace coolsynth::synth::v3
             float velocity = 0.0f;
             std::uint64_t order = 0;
             float gain = 1.0f; // its share in a velocity split (D190), for when it sounds again
+            bool audition = false; // an audition's (EngineMidiEvent::audition), for an arp switched on over it (D719)
         };
 
         static constexpr int maxHeldNotes = 32;
@@ -410,7 +411,9 @@ namespace coolsynth::synth::v3
         std::array<float, 3> playedValues {}; // the wheel, channel pressure and the pedal for the effects, smoothed as the macros
         bool macrosPrimed = false;
         float startGain = 1.0f; // the note-on being started: its share in a velocity split (D190)
+        bool startAudition = false; // and whether it is an audition's
         float arpGain = 1.0f;   // the share of the last key given to the arp, for its steps
+        float arpPhraseGain = 1.0f; // an audition's under Hold, for the steps that play it
         ModSources effectSourceValues {}; // the part-wide sources at the end of the last render (D179)
         std::array<bool, 128> keyIsDown {};
         int keysDown = 0;

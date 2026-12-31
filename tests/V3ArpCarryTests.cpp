@@ -1238,3 +1238,339 @@ public:
 };
 
 static V3ArpCarryRandomTests v3ArpCarryRandomTests;
+
+/** An audition's notes under a latched arp (CoolSynth's D719): played while they last, never in the line. */
+class V3ArpAuditionTests final : public juce::UnitTest
+{
+public:
+    V3ArpAuditionTests() : juce::UnitTest("V3 arp and an audition's notes: played, never latched", "V3") {}
+
+    static EngineMidiEvent phraseOn(int note, float velocity = 0.8f)
+    {
+        auto e = on(note, velocity);
+        e.audition = true;
+        return e;
+    }
+    /** The notes of the line, or of what the steps play now. */
+    static std::vector<int> playing(Player& p, int part = 0)
+    {
+        const auto view = p.engine->partForTesting(part).arpViewForTesting();
+        return { view.notes.begin(), view.notes.begin() + view.noteCount };
+    }
+    /** `seconds` of a phrase of two notes, then a block with its releases. */
+    static void phrase(Player& p, double seconds, std::vector<EngineMidiEvent> with = {})
+    {
+        p.transport.auditionPlays = true;
+        with.push_back(phraseOn(72));
+        with.push_back(phraseOn(79));
+        p.run(seconds, with);
+    }
+    static void phraseEnds(Player& p)
+    {
+        p.block({ off(72), off(79) });
+        p.transport.auditionPlays = false;
+    }
+
+    void expectPlaying(Player& p, const std::vector<int>& wanted, const juce::String& what)
+    {
+        const auto got = playing(p);
+        expect(got == wanted, what + ": " + list(got) + ", wanted " + list(wanted));
+    }
+    void expectSilent(Player& p, const juce::String& what)
+    {
+        p.run(0.4);
+        const auto at = p.out.size();
+        p.run(0.3);
+        expectEquals(p.voices(), 0, what + ": no voice");
+        expectLessThan(p.peak(at), 1.0e-4, what + ": silence");
+    }
+
+    void runTest() override
+    {
+        for (const int size : { 32, 64, 512 })
+            for (const bool plays : { false, true })
+            {
+                const auto where = juce::String(plays ? ", the host playing" : "") + ", blocks of " + juce::String(size);
+                beginTest("With no line it plays and ends" + where);
+                {
+                    Player p(sound(), size);
+                    p.play(plays);
+                    p.run(0.05);
+                    phrase(p, 0.6);
+                    expectEquals(p.latched(), 0);
+                    expectPlaying(p, { 72, 79 }, "the phrase");
+                    expect(p.notesFrom(0, 3) == std::vector<int> { 72, 79, 72 }, "through the arp: " + list(p.notesFrom(0, 3)));
+                    phraseEnds(p);
+                    expectSilent(p, "after it");
+                    expectEquals(p.latched(), 0);
+                }
+                beginTest("A line waits under it, keeps its keys and goes on from its first note" + where);
+                {
+                    Player p(sound(), size);
+                    p.play(plays);
+                    p.latch({ 48, 55, 60 });
+                    const auto from = p.out.size();
+                    phrase(p, 0.6);
+                    expectEquals(p.latched(), 3, "during it");
+                    for (const int n : p.notesFrom(from + static_cast<std::size_t>(size), 20))
+                        expect(n == 72 || n == 79, "the phrase alone is heard, not " + juce::String(n));
+                    phraseEnds(p);
+                    const auto at = p.out.size();
+                    p.run(0.9);
+                    expectEquals(p.latched(), 3, "after it");
+                    expect(p.notesFrom(at, 6) == std::vector<int> { 48, 55, 60, 48, 55, 60 }, "the line: " + list(p.notesFrom(at, 6)));
+                }
+            }
+
+        beginTest("A key pressed under it starts a new line at once; the rest of the phrase is not heard and not kept");
+        for (const bool line : { false, true })
+        {
+            Player p(sound());
+            if (line)
+                p.latch({ 48, 55 });
+            phrase(p, 0.3);
+            p.run(0.2, { on(40) });
+            expectEquals(p.latched(), 1);
+            expectPlaying(p, { 40 }, "the key");
+            const auto at = p.out.size();
+            p.run(0.3, { phraseOn(76), off(40) });
+            p.run(0.1, { off(76) });
+            for (const int n : p.notesFrom(at, 20))
+                expectEquals(n, 40, "the key alone");
+            phraseEnds(p);
+            p.run(0.3);
+            expectPlaying(p, { 40 }, "after it");
+            p.run(0.2, { on(41), off(41) });
+            expectPlaying(p, { 41 }, "the next key starts a line of its own");
+        }
+
+        beginTest("A key held before it: its line waits, the key let go under it ends nothing");
+        {
+            Player p(sound());
+            p.run(0.2, { on(48) });
+            phrase(p, 0.3);
+            expectPlaying(p, { 72, 79 }, "the phrase");
+            p.run(0.1, { off(48) });
+            phraseEnds(p);
+            p.run(0.2);
+            expectPlaying(p, { 48 }, "the line after it");
+        }
+
+        beginTest("The same note as a key of the line, pressed or in the phrase: neither takes the other's");
+        {
+            Player p(sound());
+            p.latch({ 72 });
+            phrase(p, 0.3);
+            phraseEnds(p);
+            p.run(0.1);
+            expectPlaying(p, { 72 }, "the line's own 72");
+            p.run(0.1, { on(72) }); // held under the phrase
+            phrase(p, 0.3);
+            expectPlaying(p, { 72, 79 }, "the phrase has both its notes");
+            phraseEnds(p);
+            p.run(0.1);
+            expectPlaying(p, { 72 }, "after it");
+            expectEquals(p.latched(), 1);
+        }
+
+        beginTest("Hold switched on under it keeps none of it; the player's held key becomes the line");
+        for (const bool key : { false, true })
+        {
+            Player p(sound(0.4f, true, false));
+            if (key)
+                p.run(0.1, { on(48) });
+            phrase(p, 0.3);
+            p.now.parts[0].arp.latch = true;
+            p.run(0.3);
+            expectEquals(p.latched(), key ? 1 : 0);
+            expectPlaying(p, { 72, 79 }, "the phrase goes on");
+            phraseEnds(p);
+            p.run(0.1, { off(48) });
+            if (key)
+                expectPlaying(p, { 48 }, "the line");
+            else
+                expectSilent(p, "nothing of it");
+        }
+
+        beginTest("The arp switched on, with Hold, over its held notes keeps none of them");
+        {
+            Player p(sound(0.4f, false, false));
+            phrase(p, 0.3);
+            p.now.parts[0].arp.enabled = p.now.parts[0].arp.latch = true;
+            p.run(0.3);
+            expectEquals(p.latched(), 0);
+            expectPlaying(p, { 72, 79 }, "the arp plays them");
+            phraseEnds(p);
+            expectSilent(p, "nothing of it");
+        }
+
+        beginTest("The chord changed under it: the line is built again without it, and it without the line");
+        {
+            Player p(sound());
+            p.latch({ 48 });
+            phrase(p, 0.3);
+            p.now.parts[0].chord.enabled = true;
+            p.now.parts[0].chord.type = chordType::fifth;
+            p.run(0.3);
+            expectEquals(p.latched(), 3);
+            expectPlaying(p, { 72, 84, 79, 86, 91 }, "the phrase's chords, 79 last struck by its second note");
+            phraseEnds(p);
+            p.run(0.1);
+            expectPlaying(p, { 48, 55, 60 }, "the line's chord");
+        }
+
+        beginTest("A strummed chord's later notes are the phrase's too");
+        {
+            Player p(sound());
+            p.now.parts[0].chord.enabled = true;
+            p.now.parts[0].chord.type = chordType::major;
+            p.now.parts[0].chord.strumMs = 30.0f;
+            p.run(0.05);
+            phrase(p, 0.4);
+            expectEquals(p.latched(), 0);
+            phraseEnds(p);
+            expectSilent(p, "after it");
+        }
+
+        beginTest("A sound picked under it: the player's keys cross, none of the phrase's");
+        for (const bool line : { false, true })
+        {
+            Player p(sound());
+            if (line)
+                p.latch({ 48, 55 });
+            phrase(p, 0.3);
+            p.change(sound(0.3f));
+            p.transport.auditionPlays = false;
+            p.run(0.3);
+            expect(p.engine->arpLineGoesOn() == line);
+            if (line)
+                expectPlaying(p, { 48, 55 }, "the line");
+            else
+                expectSilent(p, "nothing");
+        }
+
+        beginTest("After the host's stop it plays, and the stopped line stays quiet after it");
+        {
+            Player p(sound());
+            p.play(true);
+            p.latch({ 48, 55 });
+            p.play(false);
+            p.run(0.2);
+            const auto at = p.out.size();
+            phrase(p, 0.4);
+            const auto notes = p.notesFrom(at, 20);
+            expect(! notes.empty() && std::all_of(notes.begin(), notes.end(), [](int n) { return n == 72 || n == 79; }), "it plays: " + list(notes));
+            phraseEnds(p);
+            expectSilent(p, "the line, stopped by the host");
+            p.run(0.2, { on(50) });
+            expectPlaying(p, { 50 }, "a key starts the arp again");
+        }
+
+        beginTest("Without Hold, and without the arp, an audition's notes play bit for bit as keys");
+        for (const bool arp : { false, true })
+        {
+            Player marked(sound(0.4f, arp, false)), plain(sound(0.4f, arp, false));
+            marked.run(0.1, { on(48) });
+            plain.run(0.1, { on(48) });
+            phrase(marked, 0.5);
+            plain.run(0.5, { on(72), on(79) });
+            phraseEnds(marked);
+            plain.block({ off(72), off(79) });
+            marked.run(0.3);
+            plain.run(0.3);
+            expect(marked.out == plain.out);
+        }
+
+        random();
+    }
+
+    /** Keys, phrases, Hold, chords and picks in any order: the line is the player's presses and nothing else. */
+    void random()
+    {
+        beginTest("Seeded random runs: the line is always the player's own keys, and nothing hangs");
+        int phrases = 0, takenOver = 0;
+        for (int seed = 1; seed <= 60; ++seed)
+        {
+            std::mt19937 random(static_cast<unsigned>(seed));
+            const auto pick = [&](int n) { return static_cast<int>(random() % static_cast<unsigned>(n)); };
+            const std::array<int, 4> sizes { 32, 64, 256, 512 };
+            Player p(sound(), sizes[static_cast<std::size_t>(pick(4))]);
+            std::vector<int> line, down, sounding; // the presses of the line; the player's keys down; the phrase's
+            for (int step = 0; step < 150; ++step)
+            {
+                std::vector<EngineMidiEvent> events;
+                switch (pick(8))
+                {
+                    case 0: case 1: case 2:
+                    {
+                        const int note = 40 + pick(12);
+                        if (const auto it = std::find(down.begin(), down.end(), note); it != down.end())
+                        {
+                            events.push_back(off(note));
+                            down.erase(it);
+                            std::erase(sounding, note);
+                            break;
+                        }
+                        takenOver += p.transport.auditionPlays ? 1 : 0;
+                        if (down.empty())
+                            line.clear();
+                        events.push_back(on(note));
+                        down.push_back(note);
+                        line.push_back(note);
+                        break;
+                    }
+                    case 3: case 4: // the phrase starts, or strikes and ends notes, now and then on the player's
+                        p.transport.auditionPlays = true;
+                        ++phrases;
+                        if (const int note = 46 + pick(12); std::find(sounding.begin(), sounding.end(), note) == sounding.end()
+                                                             && std::find(down.begin(), down.end(), note) == down.end())
+                        {
+                            events.push_back(phraseOn(note));
+                            sounding.push_back(note);
+                        }
+                        break;
+                    case 5:
+                        for (const int note : sounding) // one the player pressed since is let go with it: one key to the synth
+                        {
+                            events.push_back(off(note));
+                            std::erase(down, note);
+                        }
+                        sounding.clear();
+                        p.block(events);
+                        events.clear();
+                        p.transport.auditionPlays = false;
+                        break;
+                    case 6:
+                        p.change(sound(0.1f + 0.05f * static_cast<float>(pick(6))));
+                        down.clear();
+                        sounding.clear();
+                        p.transport.auditionPlays = false;
+                        p.run(0.03);
+                        break;
+                    default:
+                        break;
+                }
+                p.block(events);
+                for (int b = pick(12); b > 0; --b)
+                    p.block();
+                const auto where = "seed " + juce::String(seed) + " step " + juce::String(step);
+                expectEquals(p.latched(), static_cast<int>(line.size()), where);
+                if (! p.transport.auditionPlays && ! line.empty())
+                    expect(playing(p) == line, where + ": " + list(playing(p)) + ", wanted " + list(line));
+            }
+            std::vector<EngineMidiEvent> up;
+            for (const auto& notes : { down, sounding })
+                for (const int n : notes)
+                    up.push_back(off(n));
+            p.block(up);
+            p.transport.auditionPlays = false;
+            p.now.parts[0].arp.latch = false;
+            expectSilent(p, "seed " + juce::String(seed) + ", Hold off");
+        }
+        logMessage("  notes of phrases " + juce::String(phrases) + ", keys pressed under one " + juce::String(takenOver));
+        expectGreaterThan(phrases, 1000);
+        expectGreaterThan(takenOver, 200);
+    }
+};
+
+static V3ArpAuditionTests v3ArpAuditionTests;

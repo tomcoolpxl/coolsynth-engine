@@ -254,7 +254,7 @@ namespace coolsynth::synth::v3
                          const std::array<bool, partCount>& active) noexcept;
         void pushEvent(int partIndex, const EngineMidiEvent& event) noexcept;
         void pushNote(int partIndex, EngineMidiEventType type, int note, float value, int offset, float gain = 1.0f,
-                      std::uint32_t hostNote = 0) noexcept; // hostNote: the host's note it belongs to (0.30.0)
+                      std::uint32_t hostNote = 0, bool audition = false) noexcept; // hostNote: the host's note it belongs to (0.30.0)
     public:
         /** A note-on's share for a layer (0 A, 1 B) in Velocity mode (D190): soft A, hard B, an equal-power crossfade. */
         [[nodiscard]] static float velocityShare(int layer, int velocity, int split, int fade) noexcept;
