@@ -111,7 +111,9 @@ namespace coolsynth::synth::v3
         float tuneSemitones = 0.0f; // the part's fine detune, on every voice
         ChordSettings chord {};
         ArpParametersV2 arp {};
-        /** Counts up at every preset or state loaded: the engine keeps the sound before ringing for its notes (D158). */
+        /** The count of the sound this layer plays: one count for both layers, up at every load, so a whole sound loaded
+            gives both the new count and a sound loaded into one layer that layer alone. A new count is a sound change
+            whether or not a setting differs (EngineV3::followSoundChange). */
         std::uint32_t soundGeneration = 0;
 
         bool operator==(const PartSettings&) const = default;
@@ -171,6 +173,18 @@ namespace coolsynth::synth::v3
         void setFollower(float value) noexcept { followerNow = value; }
         /** Every random number of the layer back to where prepare left it: a defined start (D222). */
         void reseed() noexcept;
+        /** The arp's latched line from the sound before (EngineV3's carryArpLineSince), as this part's keys: the next
+            render's arp plays it from its first step, as if the keys had been pressed and let go here. Only with the arp
+            and Hold on and no key or line of the arp's own; else it is dropped. `gain`: the last key's share in a
+            velocity split. */
+        void startArpLine(const ArpKeys::Line& line, float gain) noexcept
+        {
+            arpLineToStart = line;
+            arpLineGain = gain;
+            arpLineStarts = true;
+        }
+        /** The arp plays a latched line: on, with Hold on, as of the last render. */
+        [[nodiscard]] bool arpHoldsLine() const noexcept { return arpeggiator.holdsLine(); }
         /** The live emergency (D222): the quietest voice whose key is up and not held by the pedal, and its level;
             -1 if there is none. fadeOutVoice lets it go over the steal fade. */
         [[nodiscard]] int quietestReleased(float& level) const noexcept;
@@ -368,6 +382,9 @@ namespace coolsynth::synth::v3
         Arpeggiator arpeggiator;
         // The keys the arp was given and the chord it last built from them (0.43.0): a changed chord rebuilds its line.
         ArpKeys arpKeys;
+        ArpKeys::Line arpLineToStart; // startArpLine's, for the next render
+        float arpLineGain = 1.0f;
+        bool arpLineStarts = false;
         ChordShape arpShape {};
         bool arpShapeKnown = false;
         bool chordLearnBefore = false;

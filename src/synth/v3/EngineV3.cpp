@@ -92,7 +92,10 @@ namespace coolsynth::synth::v3
         soundOffWaiting = false;
         switchWaiting = false;
         waitingCount = 0;
+        waitingMissed = {};
         layerSwap = -1;
+        dropArpLine();
+        transportPlayed = false;
         sum.setSize(2, block, false, true, true);
         for (int u = 0; u < unitsHeld; ++u)
             unitOut[static_cast<std::size_t>(u)].setSize(2, block, false, true, true);
@@ -103,6 +106,7 @@ namespace coolsynth::synth::v3
             s.phase = Phase::idle;
             s.keysHeld = 0;
             s.fade = 1.0f;
+            s.layerFading = -1;
         }
         current = 0;
         state[0].phase = Phase::playing;
@@ -126,7 +130,9 @@ namespace coolsynth::synth::v3
         soundOffWaiting = false;
         switchWaiting = false;
         waitingCount = 0;
+        waitingMissed = {};
         layerSwap = -1; // the unit's panic ended its layer's fade
+        dropArpLine();
     }
 
     int EngineV3::onlyLayerChanged(const EngineSettings& a, const EngineSettings& b) noexcept
@@ -159,6 +165,76 @@ namespace coolsynth::synth::v3
         else
             killStart = 0; // All Sound Off's fade, running already: it goes on, and ends as a Stop
         killKind = Kill::panic;
+        dropArpLine();
+    }
+
+    void EngineV3::takeArpLine(int layer, const EngineSettings& next) noexcept
+    {
+        if (arpLineWaits && static_cast<std::int32_t>(arpLineFrom - arpCarrySince) < 0)
+            dropArpLine(); // a load since was no pick
+        if (arpLineWaits && layerSwap < 0 && units[static_cast<std::size_t>(current)]->hasArpLine(arpLineLayer))
+            dropArpLine(); // keys latched since in the sound it waited for: they are its line now
+        if (arpLineWaits)
+        {
+            // Still waiting from the change before (its instrument not read in yet, or its layer still fades): the newest
+            // sound gets it.
+            if (layer < 0)
+                arpLineLayer = -1;
+            arpLineWaited = 0.0;
+        }
+        if (layer >= 0 && layer == layerSwap)
+            return; // loaded again while it fades: what it played was taken or left when the fade began
+        const auto& playing = state[static_cast<std::size_t>(current)];
+        const auto& pedal = controllers[controllerSustain];
+        if (! arpCarryOn || static_cast<std::int32_t>(playing.generation - arpCarrySince) < 0 || transportStops
+            || killKind != Kill::none || soundOffWaiting || (pedal.seen && pedal.event.value >= 0.5f))
+            return;
+        bool taken = false;
+        for (int p = 0; p < partCount; ++p)
+            taken = taken || ((layer < 0 || p == layer) && SoundUnit::takesArpLine(next.parts[static_cast<std::size_t>(p)]));
+        if (! taken)
+            return;
+        const auto line = units[static_cast<std::size_t>(current)]->arpLine(layerSwap >= 0 ? 1 - layerSwap : layer);
+        if (line.count == 0)
+            return;
+        if (arpLineWaits)
+        {
+            arpLine.addMissing(line); // the other layer's own keys go with them; the older count stays the mark
+            if (arpLineLayer != layer)
+                arpLineLayer = -1;
+            return;
+        }
+        arpLine = line;
+        arpLineWaits = true;
+        arpLineLayer = layer;
+        arpLineFrom = playing.generation;
+        arpLineWaited = 0.0;
+    }
+
+    void EngineV3::passArpLine(std::span<const EngineMidiEvent> events, const EngineSettings& settings, int numSamples) noexcept
+    {
+        if (! arpLineWaits)
+            return;
+        // What ends a line before its notes start: the same as would have kept it from crossing.
+        bool ends = transportStops || killKind != Kill::none || soundOffWaiting || ! arpCarryOn
+                    || static_cast<std::int32_t>(arpLineFrom - arpCarrySince) < 0 || arpLineWaited > arpLineWaitSeconds;
+        for (const auto& event : events)
+            ends = ends || event.type == EngineMidiEventType::allNotesOff || event.type == EngineMidiEventType::allSoundOff
+                   || event.type == EngineMidiEventType::resetControllers
+                   || (event.type == EngineMidiEventType::sustainPedal && event.value >= 0.5f);
+        bool taken = false;
+        for (int p = 0; p < partCount; ++p)
+            taken = taken || ((arpLineLayer < 0 || p == arpLineLayer) && SoundUnit::takesArpLine(settings.parts[static_cast<std::size_t>(p)]));
+        if (ends || ! taken)
+        {
+            dropArpLine();
+            return;
+        }
+        arpLineWaited += static_cast<double>(numSamples) / hostRate;
+        if (switchWaiting || layerSwap >= 0 || arpLineHeldForTesting || sampledInstrumentPending(settings))
+            return;
+        units[static_cast<std::size_t>(current)]->startArpLine(arpLine, arpLineLayer);
+        arpLineWaits = false;
     }
 
     void EngineV3::takeCutUnit() noexcept
@@ -171,6 +247,7 @@ namespace coolsynth::synth::v3
         units[static_cast<std::size_t>(current)]->reseed(); // the new sound from its seeds (D222)
         s.phase = Phase::playing;
         s.fade = 1.0f;
+        s.layerFading = -1;
         s.generation = generation;
         switchWaiting = false;
         controllersToCurrent = true;
@@ -200,6 +277,7 @@ namespace coolsynth::synth::v3
         s.phase = Phase::idle;
         s.keysHeld = 0;
         s.fade = 1.0f;
+        s.layerFading = -1;
         for (auto& owner : keyOwner)
             if (owner == u)
                 owner = -1;
@@ -215,7 +293,7 @@ namespace coolsynth::synth::v3
 
     void EngineV3::followSoundChange(const EngineSettings& settings) noexcept
     {
-        const auto incoming = settings.parts[0].soundGeneration;
+        const auto incoming = newestCount(settings);
         if (! generationPrimed)
         {
             generation = incoming;
@@ -223,42 +301,58 @@ namespace coolsynth::synth::v3
             generationPrimed = true;
             return;
         }
-        // A layer still fading for its own new sound: a later change waits for its end (killFadeSeconds at most).
-        if (layerSwap >= 0)
-            return;
         if (incoming == generation)
             return;
         generation = incoming;
-        // A sound already waiting for its unit: the newest takes the unit when it comes free, with the settings then.
-        if (switchWaiting)
-            return;
-
-        // The same settings loaded again change nothing: a host restoring the state, a preset chosen twice.
-        *compareScratch = settings;
-        for (auto& part : compareScratch->parts)
-            part.soundGeneration = lastSettings->parts[0].soundGeneration;
         auto& playing = state[static_cast<std::size_t>(current)];
-        if (! engineShape.earlierSounds || *compareScratch == *lastSettings)
+        const auto letKeysGo = [&]
         {
-            // Nothing changed, or the shape keeps one unit only (D270): the same unit plays on. A sound in silence
-            // starts from its seeds, as it would in another unit (D222). (Before 0.10.4 a sound
-            // with no voice sounding also played on in its unit: a latched arp between its steps and the effects'
-            // tails went on into the new sound, until Stop.)
+            playing.keysHeld = 0;
+            for (auto& owner : keyOwner)
+                if (owner == current)
+                    owner = -1;
+            waitingCount = 0;
+            waitingMissed = {};
+        };
+        // A sound already waiting for its unit: the newest takes the unit when it comes free, with the settings then. The
+        // keys pressed for the one before are not its own.
+        if (switchWaiting)
+        {
+            letKeysGo();
+            return;
+        }
+
+        // A load is a sound change whatever it changed: the same sound loaded again, by a host restoring its state or by
+        // Revert, ends what plays as another sound does. (Until CoolSynth's D714 one that changed no setting played on.)
+        if (! engineShape.earlierSounds)
+        {
+            // The shape keeps one unit only (D270): it plays on. A sound in silence starts from its seeds, as it would in
+            // another unit (D222).
             if (! units[static_cast<std::size_t>(current)]->isSounding() && playing.keysHeld == 0)
                 units[static_cast<std::size_t>(current)]->reseed();
             playing.generation = incoming;
             return;
         }
 
-        // 0.23.0: one layer's sound alone changed (a sound loaded into a layer) while the other layer sounds: in this
-        // unit, that layer fades out with the settings it had and ends; the other's held notes, arp and tails play on
-        // (before, the whole unit faded and they were cut).
-        if (const int layer = onlyLayerChanged(*compareScratch, *lastSettings);
-            layer >= 0 && units[static_cast<std::size_t>(current)]->layerSounding(1 - layer))
+        // 0.23.0: one layer's sound alone changed (a sound loaded into a layer: its count alone is new) while the other
+        // layer sounds: in this unit, that layer fades out with the settings it had and ends; the other's held notes, arp
+        // and tails play on (before, the whole unit faded and they were cut).
+        const int layer = onlyLayerChanged(settings, *lastSettings);
+        if (layer >= 0 && layer == layerSwap)
+        {
+            // Loaded again while it fades: the fade goes on and ends in the newest sound, which hears no key from before.
+            takeArpLine(layer, settings);
+            waitingMissed[static_cast<std::size_t>(layer)] = waitingCount;
+            playing.generation = incoming;
+            return;
+        }
+        if (layer >= 0 && layerSwap < 0 && units[static_cast<std::size_t>(current)]->layerSounding(1 - layer))
         {
             *layerSwapSettings = *lastSettings;
+            takeArpLine(layer, settings);
             layerSwap = layer;
             layerSwapFade = 1.0f;
+            waitingMissed[static_cast<std::size_t>(layer)] = waitingCount;
             playing.generation = incoming;
             return;
         }
@@ -267,13 +361,14 @@ namespace coolsynth::synth::v3
         // notes held, released or on the pedal, its arp and its effects' tails, so nothing of it needs Stop (CoolSynth
         // 0.10.4; before, D158 let it ring on while its keys or the pedal were down and five seconds after). Its keys are
         // let go here: their releases, when they come, reach the new sound, which has no note of theirs.
-        *playing.settings = *lastSettings;
+        // A layer that was fading for a sound of its own goes on fading inside it, and that sound never starts.
+        takeArpLine(-1, settings);
+        *playing.settings = layerSwap >= 0 ? *layerSwapSettings : *lastSettings;
+        playing.layerFading = std::exchange(layerSwap, -1);
+        playing.layerFade = layerSwapFade;
         playing.phase = Phase::fading;
         playing.fade = 1.0f;
-        playing.keysHeld = 0;
-        for (auto& owner : keyOwner)
-            if (owner == current)
-                owner = -1;
+        letKeysGo();
 
         // A unit for the new sound: an idle one, else, after quick changes, the fading one furthest down when it has
         // faded out, its events kept meanwhile (C20: never cut at once).
@@ -356,6 +451,9 @@ namespace coolsynth::synth::v3
         if (! switchWaiting && layerSwap < 0 && waitingCount > 0)
         {
             // What came while the new sound waited for its unit, first.
+            for (auto& missed : waitingMissed)
+                missed += missed > 0 ? unitEventCount[static_cast<std::size_t>(current)] : 0;
+            units[static_cast<std::size_t>(current)]->missNotes(std::exchange(waitingMissed, {}));
             for (int i = 0; i < waitingCount; ++i)
                 pushEvent(current, waitingEvents[static_cast<std::size_t>(i)]);
             waitingCount = 0;
@@ -519,7 +617,9 @@ namespace coolsynth::synth::v3
     {
         const int n = buffer.getNumSamples();
         slowest = {};
+        transportStops = std::exchange(transportPlayed, transport.hostIsPlaying) && ! transport.hostIsPlaying;
         followSoundChange(settings);
+        passArpLine(events, settings, n);
         // The live tap goes with the sound being played (LiveTap.h): only that unit publishes.
         if (liveTap != nullptr && liveHolder != current && ! switchWaiting)
         {
@@ -547,6 +647,12 @@ namespace coolsynth::synth::v3
             const bool fading = s.phase == Phase::fading;
             if (fading)
                 s.fade = std::max(0.0f, s.fade - static_cast<float>(seconds / killFadeSeconds));
+            if (fading && s.layerFading >= 0)
+            {
+                const float from = s.layerFade;
+                s.layerFade = std::max(0.0f, from - static_cast<float>(seconds / killFadeSeconds));
+                units[static_cast<std::size_t>(u)]->fadeLayer(s.layerFading, from, s.layerFade); // silent once it is down
+            }
             // A fading unit the new sound waits for plays its own sound to the end of its fade.
             const bool playsTheSound = u == current && ! switchWaiting;
             // A fading unit renders at full level; its fade's shape is laid on as the units are added up.

@@ -80,6 +80,11 @@ ctest --test-dir coolsynth-engine/build -C Debug --output-on-failure
   - Chord off: the line becomes the keys themselves.
   - Not while Learn is on or in the block after; not without the arp (held chords keep their notes then, as before).
   - With the chord unchanged nothing reaches the arp: a sound plays bit for bit as before.
+- A sound change is a new `PartSettings::soundGeneration`: on both layers for a whole sound, on one for a sound loaded
+  into it, whether or not a setting differs (CoolSynth's D714; before, the same settings loaded again played on).
+- A latched arp's key presses may go on in the next sound (CoolSynth's D712), and only while the program calls
+  `EngineV3::carryArpLineSince` before each render: a program that never calls it hears every sound change end the arp,
+  as before. No voice, gate or unit crosses; the class comment in `EngineV3.h` lists what ends the line.
 - `src/sync`: the beat sync (CoolSynth's D361), our own code that keeps one tempo, beat grid and play state with
   other programs on the local network, wire-compatible with the protocol DAWs speak. Its own target,
   `coolsynth_sync`, which the engine links; an app uses `BeatSync` on the message thread and `BeatSyncAudio` on the

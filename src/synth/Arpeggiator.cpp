@@ -979,6 +979,18 @@ namespace coolsynth::synth
             pendingDraws = juce::jmax(pendingDraws, 1);
     }
 
+    void Arpeggiator::startLine() noexcept
+    {
+        melodicStepIndex = 0;
+        resetPatternWalkState();
+        if (useHostSync(currentTransport) && currentTransport.hostIsPlaying)
+            return;
+        samplesUntilNextStep = 0.0f;
+        internalClockArmed = true;
+        clockStep = 0;
+        notesByStep = arpStepsAll(-1);
+    }
+
     int Arpeggiator::stepSlotOf(long long k) const noexcept
     {
         return loopIndex(k, 0, juce::jlimit(1, maxArpSteps, currentParameters.steps));

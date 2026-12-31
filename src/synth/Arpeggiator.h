@@ -57,8 +57,14 @@ namespace coolsynth::synth
         void rebuildHeld(int noteNumber, float velocity) noexcept;
         void rebuildLatched(int noteNumber, float velocity) noexcept;
         void endRebuild() noexcept;
+        /** A latched line just given whole (a rebuild) starts as its first key would start it: the walk and, on the arp's
+            own clock, the clock and the loops from their first step at the next block's start. With a host playing the
+            steps stay on its beat. */
+        void startLine() noexcept;
 
         [[nodiscard]] bool isEnabled() const noexcept { return currentParameters.enabled; }
+        /** On, with Hold on and a latched line to play. */
+        [[nodiscard]] bool holdsLine() const noexcept { return currentParameters.enabled && currentParameters.latch && latchedNoteCount > 0; }
 
         // Writes up to maxEvents events into outEvents (already sorted by sampleOffset)
         // and advances internal clock by blockSamples. Returns the number written.

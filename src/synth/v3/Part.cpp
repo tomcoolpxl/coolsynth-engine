@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
 
 namespace coolsynth::synth::v3
 {
@@ -107,6 +108,7 @@ namespace coolsynth::synth::v3
         chordMemory.reset();
         arpeggiator.panic();
         arpKeys.reset();
+        arpLineStarts = false;
         arpShapeKnown = false;
         chordLearnBefore = false;
         decimatorLeft.reset();
@@ -466,6 +468,17 @@ namespace coolsynth::synth::v3
             arpShape = shape;
             arpShapeKnown = true;
             chordLearnBefore = settings.chord.learn;
+        }
+
+        // The line of the sound before (startArpLine), after Hold and the switch above, which empty a line, and before
+        // this block's keys, which start a new one.
+        if (std::exchange(arpLineStarts, false) && arpEnabled && settings.arp.latch && ! arpKeys.anything())
+        {
+            arpKeys.takeLine(arpLineToStart);
+            arpKeys.rebuild(arpeggiator, arpShape, settings.chord.strumMs < 0.0f, true);
+            arpeggiator.startLine();
+            arpGain = arpLineGain;
+            globalEnvelope.noteOn(1.0f, 0.0f); // open while the arp holds the line, as its keys left it
         }
 
         // Chord memory first: from here on the notes are what the keys play, offsets relative to the chunk.

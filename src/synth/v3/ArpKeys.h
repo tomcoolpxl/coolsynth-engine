@@ -20,6 +20,9 @@
     block stays held; with Hold on a press with no key down starts a new line, and every press is a step of the line,
     a key pressed again too (CoolSynth's D373), but a note the keys down then already hold is not added again. A press
     remembers which keys were down with it for that. The line keeps the latest maxArpLatchedNotes presses.
+
+    The line's presses can be handed out and taken in (Line): the only thing of a sound that crosses a sound change
+    (EngineV3's carryArpLineSince), never a note, a gate or a unit.
     Real-time safe: fixed arrays only.
 */
 namespace coolsynth::synth::v3
@@ -27,6 +30,48 @@ namespace coolsynth::synth::v3
     class ArpKeys final
     {
     public:
+        using Mask = std::array<std::uint64_t, 2>;
+        static void set(Mask& mask, int k) noexcept { mask[static_cast<std::size_t>(k >> 6)] |= std::uint64_t { 1 } << (k & 63); }
+        [[nodiscard]] static bool has(const Mask& mask, int k) noexcept { return ((mask[static_cast<std::size_t>(k >> 6)] >> (k & 63)) & 1u) != 0; }
+
+        struct Press
+        {
+            std::uint8_t key = 0;
+            float velocity = 0.0f;
+            Mask with {}; // the keys the arp held when it was pressed
+        };
+
+        /** A latched line as its key presses, in the order pressed. */
+        struct Line
+        {
+            std::array<Press, maxArpLatchedNotes> presses {};
+            int count = 0;
+            void add(const Press& press) noexcept
+            {
+                if (count < static_cast<int>(presses.size()))
+                    presses[static_cast<std::size_t>(count++)] = press;
+            }
+            /** The presses of `other` whose keys this line has not. */
+            void addMissing(const Line& other) noexcept
+            {
+                Mask in {};
+                for (int i = 0; i < count; ++i)
+                    set(in, presses[static_cast<std::size_t>(i)].key);
+                for (int i = 0; i < other.count; ++i)
+                    if (const auto& press = other.presses[static_cast<std::size_t>(i)]; ! has(in, press.key))
+                        add(press);
+            }
+        };
+        [[nodiscard]] Line line() const noexcept { return { presses, pressCount }; }
+        [[nodiscard]] bool hasLine() const noexcept { return pressCount > 0; }
+        /** `line` as this arp's latched line, with no key of it down: a later key starts a new line. */
+        void takeLine(const Line& line) noexcept
+        {
+            presses = line.presses;
+            pressCount = line.count;
+            latchBefore = true;
+        }
+
         void reset() noexcept
         {
             keys.fill({});
@@ -159,10 +204,6 @@ namespace coolsynth::synth::v3
         [[nodiscard]] int pressCountForTesting() const noexcept { return pressCount; }
 
     private:
-        using Mask = std::array<std::uint64_t, 2>;
-        static void set(Mask& mask, int k) noexcept { mask[static_cast<std::size_t>(k >> 6)] |= std::uint64_t { 1 } << (k & 63); }
-        [[nodiscard]] static bool has(const Mask& mask, int k) noexcept { return ((mask[static_cast<std::size_t>(k >> 6)] >> (k & 63)) & 1u) != 0; }
-
         struct Key
         {
             bool down = false;  // the key is down
@@ -170,13 +211,6 @@ namespace coolsynth::synth::v3
             float velocity = 0.0f;
             std::uint32_t hostNote = 0;
             std::uint64_t downOrder = 0, arpOrder = 0;
-        };
-
-        struct Press
-        {
-            std::uint8_t key = 0;
-            float velocity = 0.0f;
-            Mask with {}; // the keys the arp held when it was pressed
         };
 
         struct Order

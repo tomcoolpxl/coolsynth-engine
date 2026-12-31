@@ -2717,8 +2717,7 @@ private:
             before.mix[1].transpose = 7;
             auto after = before;
             after.parts[0].voice.generators[0].level = 0.4f;
-            for (auto& part : after.parts)
-                part.soundGeneration = before.parts[0].soundGeneration + 1;
+            after.parts[0].soundGeneration = before.parts[0].soundGeneration + 1; // loaded into layer A
             auto engine = std::make_unique<EngineV3>();
             engine->prepare(kRate, block, 1);
             const auto x = playEngineStages(*engine, { { before, at(0.2), { on(45) } },
@@ -2734,8 +2733,7 @@ private:
             for (auto& p : bBefore.parts[0].voice.processors)
                 p.type = processorType::off;
             auto bAfter = bBefore;
-            for (auto& part : bAfter.parts)
-                part.soundGeneration = before.parts[0].soundGeneration + 1;
+            bAfter.parts[0].soundGeneration = before.parts[0].soundGeneration + 1;
             auto alone = std::make_unique<EngineV3>();
             alone->prepare(kRate, block, 1);
             const auto y = playEngineStages(*alone, { { bBefore, at(0.2), { on(45) } }, { bAfter, at(0.4), {} } }, block);

@@ -22,6 +22,17 @@
     where the pedal, the bend and the wheels are; a key still down from before plays it when pressed again. Nothing of
     the sound before ever needs Stop. The engine keeps four units, so quick changes each fade on their own: the one
     being played and up to three fading out.
+
+    The program says what was loaded by the layers' counts (PartSettings::soundGeneration): both new for a whole sound,
+    one for a sound loaded into that layer, which ends alone while the other layer plays on. The counts decide, not the
+    settings: the same sound loaded again ends what plays too, and so does a load while a layer still fades.
+
+    One thing may cross, and only on the program's word (carryArpLineSince): the key presses of a latched arp's line,
+    at most 64, when the player picks another sound whose arp and Hold are on too. The new sound's arp plays them from
+    its first step, every note its own with its own gate's end; no voice, gate or unit of the sound before crosses. The
+    presses live in the unit that plays them and die with it; the one copy here lives between the change and the new
+    sound's first block, or until its sampled instrument is read in, and Stop, All Notes Off, All Sound Off, Reset
+    Controllers, the pedal, the transport's stop and any other load empty it.
 */
 namespace coolsynth::synth::v3
 {
@@ -181,6 +192,28 @@ namespace coolsynth::synth::v3
         /** Every random number from its seed, the sound as it is: the transport starting (D222). */
         void reseed() noexcept;
 
+        /** The arp's latched line may cross a sound change (above) from a sound of this count (PartSettings::
+            soundGeneration) or a later one: every sound loaded since was picked by the player. Without it, the default,
+            no line crosses. Audio thread, before a render, with that render's settings. */
+        void carryArpLineSince(std::uint32_t oldestCount) noexcept
+        {
+            arpCarryOn = true;
+            arpCarrySince = oldestCount;
+        }
+        /** The count of the sound the engine has taken up, and whether a latched arp line plays in it now or waits for it:
+            right after a sound change, one that came from the sound before. Audio thread, after a render. */
+        [[nodiscard]] std::uint32_t soundCount() const noexcept { return generation; }
+        [[nodiscard]] bool arpLineGoesOn() const noexcept
+        {
+            return arpLineWaits || (! switchWaiting && units[static_cast<std::size_t>(current)]->hasArpLine(layerSwap >= 0 ? 1 - layerSwap : -1));
+        }
+        [[nodiscard]] bool arpLineWaitingForTesting() const noexcept { return arpLineWaits; }
+        /** For tests: a line waits as if the sound's sampled instrument were still being read. */
+        void holdArpLineForTesting(bool hold) noexcept { arpLineHeldForTesting = hold; }
+        /** A line waits this long for a sampled instrument, then it is dropped: one that finds no room in the sample
+            memory is asked for again and again, and a line starting much later would come out of nowhere. */
+        static constexpr double arpLineWaitSeconds = 20.0;
+
         /** The share of its time the last block took, 0 to 1 or more: a released voice gives way when it is high. */
         void setLoad(float shareOfBlockTime) noexcept { load = shareOfBlockTime; }
         /** Several sounding units render on several cores (D164: Auto, the default); false: all on the audio thread.
@@ -253,6 +286,8 @@ namespace coolsynth::synth::v3
             std::uint32_t generation = 0; // the sound count it plays
             int keysHeld = 0;             // keys it took that are still down
             float fade = 1.0f;            // a fading unit's raised cosine, the part left (1 to 0)
+            int layerFading = -1;         // a fading unit's layer that was fading for a sound of its own already, or -1
+            float layerFade = 1.0f;       // and the part left of that fade
             // a fading sound's settings, as they were when the sound changed (on the heap: tests keep engines on the stack)
             std::unique_ptr<EngineSettings> settings = std::make_unique<EngineSettings>();
         };
@@ -261,6 +296,18 @@ namespace coolsynth::synth::v3
         void renderBlock(juce::AudioBuffer<float>& buffer, std::span<const EngineMidiEvent> events,
                          const EngineSettings& settings, const EngineTransportInfo& transport) noexcept;
         void followSoundChange(const EngineSettings& settings) noexcept;
+        /** The count of the sound loaded last, the newer of the two layers' (PartSettings::soundGeneration). */
+        [[nodiscard]] static std::uint32_t newestCount(const EngineSettings& settings) noexcept
+        {
+            const auto a = settings.parts[0].soundGeneration, b = settings.parts[1].soundGeneration;
+            return static_cast<std::int32_t>(b - a) > 0 ? b : a;
+        }
+        /** At a sound change, before the unit fades: the line of layer `layer` (-1: both) kept for the new sound, unless
+            something above ended it. A line that waits still goes with it, a newer one of its own layer in its place. */
+        void takeArpLine(int layer, const EngineSettings& next) noexcept;
+        /** Each block, after the change: a waiting line dropped if it may no longer cross, or given to the unit. */
+        void passArpLine(std::span<const EngineMidiEvent> events, const EngineSettings& settings, int numSamples) noexcept;
+        void dropArpLine() noexcept { arpLineWaits = false; }
         void routeEvents(std::span<const EngineMidiEvent> events) noexcept;
         void pushEvent(int unit, const EngineMidiEvent& event) noexcept;
         void endUnit(int unit) noexcept;
@@ -281,16 +328,17 @@ namespace coolsynth::synth::v3
         std::uint32_t generation = 0;
         bool generationPrimed = false;
         std::unique_ptr<EngineSettings> lastSettings = std::make_unique<EngineSettings>();   // the last block's
-        std::unique_ptr<EngineSettings> compareScratch = std::make_unique<EngineSettings>(); // a change compared with it
         // 0.23.0: a sound change of one layer alone while the other layer sounds: in the same unit, that layer fades out
         // over killFadeSeconds with its old settings (layerSwapSettings) and ends; the other plays on, its held notes
-        // with it; the events meanwhile wait, as for a unit (waitingEvents), and the new sound starts with them.
+        // with it; the events meanwhile wait, as for a unit (waitingEvents), and the new sound starts with them. Another
+        // load meanwhile into the same layer is that layer's newest sound; any other ends the whole unit.
         int layerSwap = -1;
         float layerSwapFade = 1.0f;
+        std::array<int, partCount> waitingMissed {}; // per layer, the waiting events from before its newest load
         std::unique_ptr<EngineSettings> layerSwapSettings = std::make_unique<EngineSettings>();
     public:
-        /** 0.23.0: the layer (0 A, 1 B) whose settings alone differ between `a` and `b`, the other layer's, its mix
-            and inserts and every setting of the sound the same; -1 when none or both differ. */
+        /** 0.23.0: the layer (0 A, 1 B) whose settings, or the count of its sound, alone differ between `a` and `b`, the
+            other layer's, its mix and inserts and every setting of the sound the same; -1 when none or both differ. */
         [[nodiscard]] static int onlyLayerChanged(const EngineSettings& a, const EngineSettings& b) noexcept;
         /** A layer fading out for a sound of its own (0 or 1), or -1. */
         [[nodiscard]] int layerChangingForTesting() const noexcept { return layerSwap; }
@@ -306,6 +354,17 @@ namespace coolsynth::synth::v3
                                      controllerPressure = 3, controllerExpression = 4;
         std::array<HeldController, 5> controllers {};
         bool controllersToCurrent = false;
+
+        // The arp's line between two sounds (carryArpLineSince).
+        bool arpCarryOn = false;
+        std::uint32_t arpCarrySince = 0;
+        ArpKeys::Line arpLine;
+        bool arpLineWaits = false;       // arpLine is kept for the new sound
+        int arpLineLayer = -1;           // the layer it is for, -1 for both
+        std::uint32_t arpLineFrom = 0;   // the count of the sound that played it
+        double arpLineWaited = 0.0;      // seconds
+        bool arpLineHeldForTesting = false;
+        bool transportPlayed = false, transportStops = false; // in the last block; since it, in this one
 
         // The kill fade (killFadeSeconds): Stop's ends in a panic, All Sound Off's in the sound being played hearing it
         // at the next block's start, every earlier sound ended.

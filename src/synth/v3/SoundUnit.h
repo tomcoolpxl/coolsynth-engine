@@ -146,6 +146,35 @@ namespace coolsynth::synth::v3
         /** The layer faded out: its voices, held keys, arp, modulators and insert tails end, its random numbers from
             their seeds, its mix taken at once when it plays again (the new sound). The other layer goes on. */
         void endLayer(int layer) noexcept;
+        /** That many of the next render's first events came before each layer's sound was loaded: a key among them does
+            not play that layer. */
+        void missNotes(const std::array<int, partCount>& counts) noexcept { missedEvents = counts; }
+        /** The latched line its arp plays, as the keys the player pressed (before transpose, split and chord), of layer
+            `layer`, or with -1 of both layers, layer A's first; empty when it may not go on in another sound: the arp or
+            Hold off, no line, the transport stopped or All Notes Off, All Sound Off or Reset Controllers came since the
+            line's last key. */
+        [[nodiscard]] ArpKeys::Line arpLine(int layer) const noexcept;
+        [[nodiscard]] bool hasArpLine(int layer) const noexcept
+        {
+            for (int p = 0; p < partsHeld; ++p)
+                if ((layer < 0 || p == layer) && lineGoesOn(p))
+                    return true;
+            return false;
+        }
+        /** The line of the sound before, for the layers (`layer`, or -1 for both) whose arp and Hold are on in the next
+            render's settings: each plays the presses its keys, velocities and transpose let through. */
+        void startArpLine(const ArpKeys::Line& line, int layer) noexcept
+        {
+            lineToStart = line;
+            lineLayer = layer;
+            lineStarts = true;
+        }
+        /** Whether layer `layer`'s arp takes a line in these settings: the layer plays, with the arp and Hold on. */
+        [[nodiscard]] static bool takesArpLine(const PartSettings& settings) noexcept
+        {
+            return ! layerEmpty(settings) && settings.arp.enabled && settings.arp.latch;
+        }
+
         /** A voice of the layer plays, or its inserts still ring (tailQuietSeconds after its last voice). */
         [[nodiscard]] bool layerSounding(int layer) const noexcept
         {
@@ -235,7 +264,52 @@ namespace coolsynth::synth::v3
         int partsHeld = partCount; // 1 without layer B: parts[1] is then null
         std::array<std::unique_ptr<Part>, partCount> parts; // large: each a pool of voices with their slot arenas
         std::array<PartSettings, partCount> resolved {};   // the patch as this block plays it: voices, arp, tuning
+        [[nodiscard]] bool lineGoesOn(int layer) const noexcept
+        {
+            const auto p = static_cast<std::size_t>(layer);
+            const auto& played = playedLines[p];
+            return wasActive[p] && ! played.cut && ! played.stopped && played.keys.hasLine() && parts[p]->arpHoldsLine();
+        }
+        /** A key's velocity and place against a layer's: its share, 0 when the layer does not play it. */
+        [[nodiscard]] static float keyShare(int layer, int key, float value, bool both, const EngineSettings& settings) noexcept;
+
         std::array<std::array<std::int8_t, 128>, partCount> sentNote {}; // per played key: the note the part was sent, or -1
+        // Each layer's keys as its arp was given them, but as the player pressed them (before the transpose): the line
+        // that may go on in the next sound (arpLine). It dies with the unit.
+        struct PlayedLine
+        {
+            ArpKeys keys;
+            bool arpOn = false;
+            bool cut = false;     // All Notes Off, All Sound Off or Reset Controllers since the arp's last key
+            bool stopped = false; // the transport stopped since the arp's last key
+            std::vector<EngineMidiEvent> events; // this block's keys that reached the layer
+            int eventCount = 0;
+            void reset() noexcept
+            {
+                keys.reset();
+                arpOn = cut = stopped = false;
+                eventCount = 0;
+            }
+            void push(const EngineMidiEvent& event) noexcept
+            {
+                if (eventCount < static_cast<int>(events.size()))
+                    events[static_cast<std::size_t>(eventCount++)] = event;
+            }
+        };
+        std::array<PlayedLine, partCount> playedLines;
+        ArpKeys::Line lineToStart; // startArpLine's, for the next render
+        int lineLayer = -1;
+        bool lineStarts = false;
+        bool transportPlayed = false; // in the last render
+        /** After routeEvents: the played lines follow this block's settings and keys, and a line to start goes to its layers. */
+        void followArpLines(const EngineSettings& settings, const std::array<bool, partCount>& active, const EngineTransportInfo& transport) noexcept;
+        void clearArpLines() noexcept
+        {
+            for (auto& line : playedLines)
+                line.reset();
+            lineStarts = false;
+            transportPlayed = false;
+        }
         std::array<bool, partCount> wasActive { true, false };
         std::array<std::vector<EngineMidiEvent>, partCount> partEvents;
         std::array<int, partCount> partEventCount {};
@@ -267,6 +341,7 @@ namespace coolsynth::synth::v3
         std::array<bool, partCount> mixSnap {}; // 0.23.0: a layer that took a new sound takes its mix at once
         int fadingLayer = -1;                   // 0.23.0: fadeLayer's
         float layerFadeFrom = 1.0f, layerFadeTo = 1.0f;
+        std::array<int, partCount> missedEvents {}; // missNotes'
 
         // The effect slots' values as played (TODO 49, "Effect values bound to the host's block"): each moves to a new
         // value in a straight line over effectValueGlideSeconds of the host's samples, carried from block to block, as

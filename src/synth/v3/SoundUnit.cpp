@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
 
 namespace coolsynth::synth::v3
 {
@@ -137,6 +138,9 @@ namespace coolsynth::synth::v3
             events.assign(static_cast<std::size_t>(2 * coolsynth::synth::maxEngineEventsPerBlock + 2), {});
         for (auto& events : pieceEvents)
             events.assign(static_cast<std::size_t>(2 * coolsynth::synth::maxEngineEventsPerBlock + 2), {});
+        for (auto& line : playedLines)
+            line.events.assign(static_cast<std::size_t>(2 * coolsynth::synth::maxEngineEventsPerBlock + 2), {});
+        clearArpLines();
         // The followers' cell: one frame in host samples at this quality (16 at Standard under 70 kHz, 8 at High).
         followerCell = std::max(1, Voice::maxSubBlock / parts[0]->oversampling());
         for (auto& f : followers)
@@ -241,6 +245,8 @@ namespace coolsynth::synth::v3
             sent.fill(-1);
         clearEffects();
         partEventCount.fill(0);
+        missedEvents = {};
+        clearArpLines();
         wasActive = { true, false };
         mixPrimed = false;
         tailing = {};
@@ -267,6 +273,7 @@ namespace coolsynth::synth::v3
         parts[p]->reseed();
         sentNote[p].fill(-1);
         partEventCount[p] = 0;
+        playedLines[p].reset();
         if (unitShape.effects)
             for (auto& slot : inserts[p])
             {
@@ -405,6 +412,83 @@ namespace coolsynth::synth::v3
         return layer == 0 ? std::cos(quarter) : std::sin(quarter);
     }
 
+    float SoundUnit::keyShare(int layer, int key, float value, bool both, const EngineSettings& settings) noexcept
+    {
+        if (! both)
+            return 1.0f;
+        const auto& mix = settings.mix[static_cast<std::size_t>(layer)];
+        const int velocity = std::clamp(static_cast<int>(std::lround(value * 127.0f)), 1, 127);
+        if (velocity < mix.velocityLow || velocity > mix.velocityHigh
+            || (settings.partMode == PartMode::split && (key < mix.keyLow || key > mix.keyHigh)))
+            return 0.0f;
+        if (settings.partMode != PartMode::velocity)
+            return 1.0f;
+        const float gain = velocityShare(layer, velocity, settings.velocitySplit, settings.velocityFade);
+        return gain > 1.0e-4f ? gain : 0.0f;
+    }
+
+    ArpKeys::Line SoundUnit::arpLine(int layer) const noexcept
+    {
+        ArpKeys::Line line;
+        // Stacked, both layers were given the same keys: layer B adds those layer A did not get (a split's other hand)
+        for (int p = 0; p < partsHeld; ++p)
+            if ((layer < 0 || p == layer) && lineGoesOn(p))
+                line.addMissing(playedLines[static_cast<std::size_t>(p)].keys.line());
+        return line;
+    }
+
+    void SoundUnit::followArpLines(const EngineSettings& settings, const std::array<bool, partCount>& active,
+                                   const EngineTransportInfo& transport) noexcept
+    {
+        const bool stops = transportPlayed && ! transport.hostIsPlaying;
+        transportPlayed = transport.hostIsPlaying;
+        const bool starts = std::exchange(lineStarts, false);
+        for (int p = 0; p < partsHeld; ++p)
+        {
+            const auto index = static_cast<std::size_t>(p);
+            const auto& arp = settings.parts[index].arp;
+            auto& played = playedLines[index];
+            // as Part::renderChunk has its own: Hold, the switch, a line to start, then the block's keys
+            played.keys.followLatch(arp.latch);
+            if (std::exchange(played.arpOn, arp.enabled) != arp.enabled)
+                played.keys.arpSwitched(arp.enabled);
+            if (starts && (lineLayer < 0 || lineLayer == p) && active[index] && takesArpLine(settings.parts[index]) && ! played.keys.anything())
+            {
+                const int transpose = settings.mix[index].transpose;
+                ArpKeys::Line asPlayed, asSent;
+                ArpKeys::Mask taken {};
+                float gain = 1.0f;
+                for (int i = 0; i < lineToStart.count; ++i)
+                {
+                    const auto& press = lineToStart.presses[static_cast<std::size_t>(i)];
+                    const int note = press.key + transpose;
+                    const float share = keyShare(p, press.key, press.velocity, active[0] && active[1], settings);
+                    if (share <= 0.0f || note < 0 || note > 127)
+                        continue;
+                    gain = share;
+                    ArpKeys::set(taken, press.key);
+                    auto sent = press;
+                    sent.key = static_cast<std::uint8_t>(note);
+                    sent.with = {};
+                    for (int k = 0; k < 128; ++k)
+                        if (ArpKeys::has(press.with, k) && ArpKeys::has(taken, k))
+                            ArpKeys::set(sent.with, k + transpose);
+                    asPlayed.add(press);
+                    asSent.add(sent);
+                }
+                if (asSent.count > 0)
+                {
+                    parts[index]->startArpLine(asSent, gain);
+                    played.keys.takeLine(asPlayed);
+                }
+            }
+            played.keys.follow(std::span<const EngineMidiEvent>(played.events.data(), static_cast<std::size_t>(played.eventCount)), arp.enabled);
+            played.eventCount = 0;
+            // after the keys: a key in the block of the transport's stop does not start the arp again there either
+            played.stopped = stops || (played.stopped && ! transport.hostIsPlaying);
+        }
+    }
+
     void SoundUnit::routeEvents(std::span<const EngineMidiEvent> events, const EngineSettings& settings,
                                 const std::array<bool, partCount>& active) noexcept
     {
@@ -424,8 +508,11 @@ namespace coolsynth::synth::v3
         }
 
         const bool both = active[0] && active[1];
+        const auto missed = std::exchange(missedEvents, {});
+        int at = -1;
         for (const auto& event : events)
         {
+            ++at;
             const int key = std::min(127, static_cast<int>(event.noteNumber));
             switch (event.type)
             {
@@ -433,32 +520,32 @@ namespace coolsynth::synth::v3
                     for (int p = 0; p < partCount; ++p)
                     {
                         const auto index = static_cast<std::size_t>(p);
+                        if (at < missed[index])
+                            continue; // pressed before this layer's sound was loaded
                         const auto& mix = settings.mix[index];
                         auto& sent = sentNote[index][static_cast<std::size_t>(key)];
+                        auto& played = playedLines[index];
 
-                        bool plays = active[index];
-                        float gain = 1.0f;
-                        if (plays && both)
-                        {
-                            const int velocity = std::clamp(static_cast<int>(std::lround(event.value * 127.0f)), 1, 127);
-                            plays = velocity >= mix.velocityLow && velocity <= mix.velocityHigh
-                                    && (settings.partMode != PartMode::split || (key >= mix.keyLow && key <= mix.keyHigh));
-                            if (settings.partMode == PartMode::velocity)
-                            {
-                                gain = velocityShare(p, velocity, settings.velocitySplit, settings.velocityFade);
-                                plays = plays && gain > 1.0e-4f;
-                            }
-                        }
+                        const float gain = active[index] ? keyShare(p, key, event.value, both, settings) : 0.0f;
                         const int note = key + mix.transpose;
-                        plays = plays && note >= 0 && note <= 127;
+                        const bool plays = gain > 0.0f && note >= 0 && note <= 127;
 
                         if (sent >= 0 && (! plays || sent != note))
                         {
                             pushNote(p, EngineMidiEventType::noteOff, sent, 0.0f, event.sampleOffset);
                             sent = -1;
+                            if (! plays)
+                            {
+                                auto up = event;
+                                up.type = EngineMidiEventType::noteOff;
+                                played.push(up);
+                            }
                         }
                         if (plays)
                         {
+                            played.push(event);
+                            if (settings.parts[index].arp.enabled)
+                                played.cut = played.stopped = false; // the arp's own again
                             pushNote(p, EngineMidiEventType::noteOn, note, event.value, event.sampleOffset, gain, event.hostNote);
                             sent = static_cast<std::int8_t>(note);
                         }
@@ -473,6 +560,7 @@ namespace coolsynth::synth::v3
                         {
                             pushNote(p, EngineMidiEventType::noteOff, sent, event.value, event.sampleOffset);
                             sent = -1;
+                            playedLines[static_cast<std::size_t>(p)].push(event);
                         }
                     }
                     break;
@@ -492,6 +580,13 @@ namespace coolsynth::synth::v3
                 default:
                     for (int p = 0; p < partCount; ++p)
                         pushEvent(p, event);
+                    if (event.type == EngineMidiEventType::allNotesOff || event.type == EngineMidiEventType::allSoundOff
+                        || event.type == EngineMidiEventType::resetControllers)
+                        for (auto& played : playedLines)
+                        {
+                            played.push(event);
+                            played.cut = true;
+                        }
                     break;
             }
         }
@@ -547,6 +642,7 @@ namespace coolsynth::synth::v3
         const std::array<bool, partCount> active { ! layerEmpty(settings.parts[0]),
                                                    parts[1] != nullptr && ! layerEmpty(settings.parts[1]) };
         routeEvents(events, settings, active);
+        followArpLines(settings, active, transport);
 
         std::array<int, partCount> voices { voicesWanted(settings.parts[0]), voicesWanted(settings.parts[1]) };
         if (active[0] && active[1])
@@ -659,6 +755,7 @@ namespace coolsynth::synth::v3
             if (broken > 0)
             {
                 part.reset();
+                playedLines[p].reset();
                 reportBroken(p == 0 ? 1 : 2, broken);
             }
             soundOff = part.consumeSoundOff() || soundOff;
