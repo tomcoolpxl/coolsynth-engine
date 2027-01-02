@@ -139,6 +139,9 @@ namespace coolsynth::synth::v3
         frameDone = Voice::maxSubBlock; // the next span begins a frame
         keyIsDown.fill(false);
         keysDown = 0;
+        keyPresses.fill(0);
+        pressedKeys = 0;
+        firstKeyPending = false;
         effectSourceValues = {}; // the effect routes' starting point, as a fresh part's (D222)
     }
 
@@ -229,6 +232,46 @@ namespace coolsynth::synth::v3
             default:
                 break;
         }
+    }
+
+    void Part::followPhrase(std::span<const EngineMidiEvent> together, const PartSettings& settings) noexcept
+    {
+        const bool noneDown = pressedKeys == 0;
+        bool pressed = false;
+        for (const auto& event : together)
+        {
+            auto& presses = keyPresses[static_cast<std::size_t>(std::clamp(static_cast<int>(event.noteNumber), 0, 127))];
+            switch (event.type)
+            {
+                case EngineMidiEventType::noteOn:
+                    pressed = true;
+                    if (presses++ == 0)
+                        ++pressedKeys;
+                    break;
+                case EngineMidiEventType::noteOff:
+                    if (presses > 0 && --presses == 0)
+                        --pressedKeys;
+                    break;
+                case EngineMidiEventType::allNotesOff:
+                case EngineMidiEventType::resetControllers:
+                case EngineMidiEventType::allSoundOff:
+                    keyPresses.fill(0);
+                    pressedKeys = 0;
+                    break;
+                default:
+                    break;
+            }
+        }
+        // counted only among events on one sample: a held key struck again needs one release, as any key
+        for (const auto& event : together)
+            if (event.type == EngineMidiEventType::noteOn)
+            {
+                auto& presses = keyPresses[static_cast<std::size_t>(std::clamp(static_cast<int>(event.noteNumber), 0, 127))];
+                presses = std::min(presses, 1);
+            }
+        // A latched arp's line goes on with every key up: a key given to it starts no phrase for the modulators.
+        if (noneDown && pressed && ! (settings.arp.enabled && settings.arp.latch))
+            firstKeyPending = true;
     }
 
     void Part::closeGlobalEnvelopeIfUnheld(const PartSettings& settings) noexcept
@@ -547,6 +590,7 @@ namespace coolsynth::synth::v3
         // event it caused, or at its own offset if it caused none.
         int rendered = 0;
         std::size_t keyIndex = 0;
+        std::size_t phraseIndex = 0; // the same keys again, a sample's at once (followPhrase)
         int chordIndex = 0;
         int arpIndex = 0;
         while (keyIndex < events.size() || chordIndex < chordCount || arpIndex < arpCount)
@@ -568,6 +612,16 @@ namespace coolsynth::synth::v3
             {
                 renderSpan(rendered, next - rendered, settings);
                 rendered = next;
+            }
+
+            // Whether a phrase starts here, from all this sample's keys, before the first note they cause.
+            const auto offsetOf = [&](std::size_t i) { return std::clamp(events[i].sampleOffset - offsetBase, 0, n - 1); };
+            while (phraseIndex < events.size() && offsetOf(phraseIndex) <= next)
+            {
+                const auto from = phraseIndex;
+                while (phraseIndex < events.size() && offsetOf(phraseIndex) == offsetOf(from))
+                    ++phraseIndex;
+                followPhrase(events.subspan(from, phraseIndex - from), settings);
             }
 
             // An arp step's note-off at this offset goes before a coincident note-on.
@@ -906,6 +960,8 @@ namespace coolsynth::synth::v3
         switch (event.type)
         {
             case EngineMidiEventType::noteOn:
+            {
+                const bool firstKey = std::exchange(firstKeyPending, false);
                 if (! anyVoiceActive())
                 {
                     // The first note after silence restarts the global LFOs and the step modulator.
@@ -914,6 +970,17 @@ namespace coolsynth::synth::v3
                     if (settings.step.retrigger)
                         stepModulator.restart();
                     phraseStartPending = true;
+                }
+                else if (firstKey)
+                {
+                    // So does the first note of the first key after every key was up, over a release or a pedal that
+                    // still rings, for those with Retrigger on (or One Shot, which implies it, as Lfo::restart has it):
+                    // keys count, not voices. The LFOs glide there.
+                    for (std::size_t k = 0; k < globalLfos.size(); ++k)
+                        if (settings.globalLfos[k].retrigger || settings.globalLfos[k].oneShot)
+                            globalLfos[k].restartRinging(settings.globalLfos[k]);
+                    if (settings.step.retrigger)
+                        stepModulator.restart();
                 }
                 startGain = event.gain; // its share in a velocity split (D190); 1 otherwise
                 startAudition = event.audition;
@@ -925,6 +992,7 @@ namespace coolsynth::synth::v3
                     monoNoteOn(note, std::clamp(event.value, 0.0f, 1.0f), event.fromArp, settings);
                 startGain = 1.0f; // a note the part starts on its own (a held key coming back) plays whole
                 break;
+            }
 
             case EngineMidiEventType::noteOff:
                 if (settings.playMode == PlayMode::poly)

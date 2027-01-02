@@ -37,7 +37,9 @@
 
     The global LFOs, the step modulator, the chaos source and the smoothed macros run whether or
     not anything sounds, one value per voice sub-block; the LFOs and the step modulator restart
-    at the first note after silence. The global envelope's gate follows the keys as played,
+    at the first note after silence and, with Retrigger (or an LFO's One Shot) on, at the first key after every key was
+    up for a sample at least, whatever still rings (a release, the pedal): notes end to end are one phrase, in
+    whichever order a sample's note-off and note-on come. The global envelope's gate follows the keys as played,
     before chord memory and the arpeggiator: it opens with the first key of a phrase (or every key) and closes when
     the last key and the pedal are up and no latched arp notes remain. Synced, its times are
     written as at 120 BPM and scale with the tempo. Tempo is the host's when it reports one, otherwise
@@ -317,6 +319,9 @@ namespace coolsynth::synth::v3
         void updateGlobals(const PartSettings& settings) noexcept;
         [[nodiscard]] bool anyVoiceActive() const noexcept;
         void trackKeys(const EngineMidiEvent& event, const PartSettings& settings) noexcept;
+        /** One sample's events, all at once: sets firstKeyPending where a key goes down after a sample with none down. A
+            key up and a key down on one sample are tied, in either order. */
+        void followPhrase(std::span<const EngineMidiEvent> together, const PartSettings& settings) noexcept;
         void closeGlobalEnvelopeIfUnheld(const PartSettings& settings) noexcept;
 
         void polyNoteOn(int note, float velocity, bool fromArp, const PartSettings& settings) noexcept;
@@ -417,6 +422,9 @@ namespace coolsynth::synth::v3
         ModSources effectSourceValues {}; // the part-wide sources at the end of the last render (D179)
         std::array<bool, 128> keyIsDown {};
         int keysDown = 0;
+        std::array<int, 128> keyPresses {}; // the keys as followPhrase counts them, apart from the envelope's keyIsDown
+        int pressedKeys = 0;
+        bool firstKeyPending = false; // a key went down with every other up: its first note restarts what has Retrigger on
 
         std::uint64_t counter = 0;
         int lastNote = -1;

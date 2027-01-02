@@ -13,7 +13,8 @@
 
     STEP plays 16 values (-1..1) at a tempo division, over a length of 1 to 16 steps. A step with
     slide on glides from the previous step's value, over a share of the step. With retrigger on
-    it restarts at the first note after silence and runs at the tempo; off, it follows the host's
+    it restarts at the first note after silence, and at the first key after every key was up though
+    notes still ring (Part::handleEvent), and runs at the tempo; off, it follows the host's
     song position while the transport plays (and runs freely otherwise), so a pattern sits on the
     beat of a song.
 

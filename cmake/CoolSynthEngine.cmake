@@ -112,6 +112,7 @@ if(BUILD_TESTING AND COOLSYNTH_ENGINE_TESTS)
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3ProcessorTests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3QualityFollowerTests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3ResonatorTests.cpp"
+            "${COOLSYNTH_ENGINE_ROOT}/tests/V3RetriggerTests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3SampleTests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3ShaperTests.cpp"
             "${COOLSYNTH_ENGINE_ROOT}/tests/V3StringTests.cpp"

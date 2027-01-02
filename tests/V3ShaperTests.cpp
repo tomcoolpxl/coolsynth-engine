@@ -223,6 +223,29 @@ public:
             expectWithinAbsoluteError(out.generators[1].pitchSemitones, 4.0f, 1.0e-5f);
             expectWithinAbsoluteError(out.processors[0].p[0], 1.0f / 16.0f, 1.0e-6f);
         }
+
+        // the editor reads a step's note with it, so it says what the voice plays
+        beginTest("one_slots_contribution_rounds_after_its_amount_and_its_via");
+        {
+            MatrixSlot slot;
+            slot.source = ModSource::step;
+            slot.destination = modDestination::pitch;
+            slot.amount = 0.25f;
+            slot.curve = ModCurve::quantized;
+            expectWithinAbsoluteError(slotContribution(slot, 0.58f, 0.0f) * matrixPitchSemitones, 7.0f, 1.0e-4f, "no via: its value is not read");
+            slot.via = ModSource::macro1;
+            expectWithinAbsoluteError(slotContribution(slot, 0.58f, 0.5f) * matrixPitchSemitones, 3.0f, 1.0e-4f, "3.48 st, rounded last");
+            slot.curve = ModCurve::linear;
+            expectWithinAbsoluteError(slotContribution(slot, 0.58f, 0.5f) * matrixPitchSemitones, 3.48f, 1.0e-4f);
+
+            expect(isPitchDestination(modDestination::pitch));
+            for (int g = 0; g < 3; ++g)
+            {
+                expect(isPitchDestination(modDestination::generator(g, modDestination::generatorField::pitch)));
+                expect(! isPitchDestination(modDestination::generator(g, modDestination::generatorField::level)));
+            }
+            expect(! isPitchDestination(0) && ! isPitchDestination(modDestination::processorParameter(0, 0)));
+        }
     }
 };
 

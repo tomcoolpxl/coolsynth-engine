@@ -15,7 +15,8 @@
     sample-and-hold takes a new value at every cycle start and smoothed random glides there along
     a raised cosine.
 
-    restart() runs at a note (local) or at the first note after silence (global). The delay and
+    restart() runs at a note (local) or at the first note after silence (global); a global one with
+    Retrigger or One Shot on also restarts at the first key after every key was up (restartRinging). The delay and
     the fade always start again; with retrigger (or one-shot) on, the phase starts at its start
     phase and waits for the delay, so the first cycle begins when the LFO is heard. Off, the
     phase runs freely. One-shot runs a single cycle from the restart and holds its last value.
@@ -296,6 +297,13 @@ namespace coolsynth::synth::v3
             {
                 waitForDelay = false;
             }
+        }
+
+        /** A shared LFO restarted while other notes still ring: they hear it, so it always glides to its start. */
+        void restartRinging(const LfoSettings& s) noexcept
+        {
+            restart(s, true);
+            startGlide();
         }
 
         [[nodiscard]] static double cyclesPerSecond(const LfoSettings& s, double bpm) noexcept

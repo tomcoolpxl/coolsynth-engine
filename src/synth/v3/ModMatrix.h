@@ -109,6 +109,15 @@ namespace coolsynth::synth::v3
         }
     }
 
+    /** Whether a destination is a pitch, in semitones: the whole layer's or a generator's. */
+    [[nodiscard]] constexpr bool isPitchDestination(int destination) noexcept
+    {
+        namespace d = modDestination;
+        return destination == d::pitch
+               || (destination >= d::generatorBase && destination < d::processorBase
+                   && (destination - d::generatorBase) % d::generatorFields == d::generatorField::pitch);
+    }
+
     struct MatrixSlot
     {
         ModSource source = ModSource::none;
@@ -237,12 +246,18 @@ namespace coolsynth::synth::v3
     /** Whole semitones on a pitch destination, sixteenths of the range elsewhere. */
     [[nodiscard]] inline float quantizeContribution(int destination, float value) noexcept
     {
-        namespace d = modDestination;
-        const bool pitch = destination == d::pitch
-                           || (destination >= d::generatorBase && destination < d::processorBase
-                               && (destination - d::generatorBase) % d::generatorFields == d::generatorField::pitch);
-        const float steps = pitch ? matrixPitchSemitones : 16.0f;
+        const float steps = isPitchDestination(destination) ? matrixPitchSemitones : 16.0f;
         return std::round(value * steps) / steps;
+    }
+
+    /** What a slot adds to its destination now, in the amount's unit (a pitch's 1 is matrixPitchSemitones), from its
+        source's and its via's values; the via's value is read only when the slot has one. */
+    [[nodiscard]] inline float slotContribution(const MatrixSlot& slot, float source, float via) noexcept
+    {
+        float value = applyCurve(slot.curve, source) * slot.amount;
+        if (slot.via != ModSource::none)
+            value *= via;
+        return slot.curve == ModCurve::quantized ? quantizeContribution(slot.destination, value) : value;
     }
 
     /** True when a row that does something goes to `destination`. */
@@ -261,12 +276,7 @@ namespace coolsynth::synth::v3
         for (int i = 0; i < matrix.count; ++i)
         {
             const auto& slot = matrix.slots[static_cast<std::size_t>(i)];
-            float value = applyCurve(slot.curve, sources.get(slot.source)) * slot.amount;
-            if (slot.via != ModSource::none)
-                value *= sources.get(slot.via);
-            if (slot.curve == ModCurve::quantized)
-                value = quantizeContribution(slot.destination, value);
-            addToDestination(slot.destination, value, out);
+            addToDestination(slot.destination, slotContribution(slot, sources.get(slot.source), sources.get(slot.via)), out);
         }
     }
 }
